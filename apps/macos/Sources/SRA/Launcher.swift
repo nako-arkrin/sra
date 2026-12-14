@@ -211,6 +211,12 @@ struct Launcher: View {
     }
 
     private func pairingSheet(_ prompt: PairingPrompt) -> some View {
+        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+            pairingContent(prompt, seconds: prompt.secondsRemaining())
+        }
+    }
+
+    private func pairingContent(_ prompt: PairingPrompt, seconds: Int) -> some View {
         VStack(spacing: 15) {
             Image(systemName: "lock.shield")
                 .font(.system(size: 36, weight: .light))
@@ -225,11 +231,15 @@ struct Launcher: View {
                 .font(.system(size: 40, weight: .medium, design: .monospaced))
                 .tracking(5)
                 .privacySensitive()
+            Text("Code expires in \(seconds) s")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
             HStack {
                 Button("Cancel", role: .cancel) { core.answer(false) }
                     .keyboardShortcut(.cancelAction)
                 Button(prompt.host ? "Approve Pairing" : "Codes Match") { core.answer(true) }
                     .buttonStyle(.borderedProminent)
+                    .disabled(seconds == 0)
             }
         }
         .frame(width: 390)

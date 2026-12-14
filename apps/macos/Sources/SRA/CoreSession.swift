@@ -2,11 +2,20 @@ import CSRA
 import Foundation
 
 struct PairingPrompt: Identifiable {
+    static let lifetime: Duration = .seconds(30)
+
     let id: UInt64
     let peer: String
     let device: String
     let code: String
     let host: Bool
+    let deadline: ContinuousClock.Instant
+
+    func secondsRemaining(at now: ContinuousClock.Instant = .now) -> Int {
+        guard now < deadline else { return 0 }
+        let remaining = now.duration(to: deadline).components
+        return Int(remaining.seconds) + (remaining.attoseconds > 0 ? 1 : 0)
+    }
 }
 
 private final class PlatformResponse: @unchecked Sendable {
@@ -151,6 +160,7 @@ final class CoreSession: ObservableObject {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(300))
                     guard !Task.isCancelled, let self else { return }
+                    self.expirePairingPrompts()
                     self.pollTrust()
                 }
             }
@@ -186,14 +196,38 @@ final class CoreSession: ObservableObject {
 
     func answer(_ approved: Bool) {
         guard let handle, let prompt else { return }
+        guard prompt.secondsRemaining() > 0 else {
+            expirePairingPrompts()
+            return
+        }
         if approved && prompt.host {
-            approvedHostPeers[prompt.peer] = .now.advanced(by: .seconds(30))
+            approvedHostPeers[prompt.peer] = .now.advanced(by: PairingPrompt.lifetime)
             updateHostPolicy(for: prompt.peer)
         }
         self.prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
         if sra_pair_approve(handle, prompt.id, approved) != 0 {
-            error = CoreError.failed.localizedDescription
+            approvedHostPeers.removeValue(forKey: prompt.peer)
+            if approved { showPairingExpired() }
         }
+    }
+
+    private func expirePairingPrompts() {
+        guard let handle else { return }
+        let now = ContinuousClock.now
+        promptQueue.removeAll { pending in
+            guard pending.secondsRemaining(at: now) == 0 else { return false }
+            _ = sra_pair_approve(handle, pending.id, false)
+            return true
+        }
+        guard let prompt, prompt.secondsRemaining(at: now) == 0 else { return }
+        self.prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
+        if !prompt.host { explicitlyPairing = false }
+        _ = sra_pair_approve(handle, prompt.id, false)
+        showPairingExpired()
+    }
+
+    private func showPairingExpired() {
+        error = String(localized: "The pairing code expired. Start pairing again.")
     }
 
     func updateHostPolicies() {
@@ -289,7 +323,8 @@ final class CoreSession: ObservableObject {
                 _ = sra_pair_approve(handle, token, false)
                 return
             }
-            let request = PairingPrompt(id: token, peer: peer, device: displayName(peer), code: code, host: host)
+            let request = PairingPrompt(id: token, peer: peer, device: displayName(peer), code: code, host: host,
+                                        deadline: .now.advanced(by: PairingPrompt.lifetime))
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
         case "connected":
             connected = connecting ?? connected
@@ -320,7 +355,13 @@ final class CoreSession: ObservableObject {
                let peer = connecting ?? lastDisconnectedHost {
                 automaticHosts.forget(peer)
             }
-            if explicitlyPairing && !disconnecting { error = envelope["data"] as? String ?? CoreError.failed.localizedDescription }
+            if explicitlyPairing && !disconnecting {
+                if prompt?.host == false {
+                    prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
+                }
+                promptQueue.removeAll { !$0.host }
+                error = envelope["data"] as? String ?? CoreError.failed.localizedDescription
+            }
             disconnecting = false
             connecting = nil
             explicitlyPairing = false
