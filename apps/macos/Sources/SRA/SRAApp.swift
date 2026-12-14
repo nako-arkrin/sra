@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @main
@@ -86,7 +87,6 @@ struct Onboarding: View {
                 Button("Back") {
                     if let index = steps.firstIndex(of: step), index > 0 { step = steps[index - 1] }
                 }
-                .keyboardShortcut(.cancelAction)
                 .disabled(step == .welcome)
                 Spacer()
                 HStack(spacing: 7) {
@@ -208,6 +208,19 @@ struct SharingPicker: View {
     @Binding var sharing: SharingMode
     @State private var query = ""
 
+    private var filtered: [InstalledApp] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.installed.filter { term.isEmpty || $0.name.localizedCaseInsensitiveContains(term) }
+    }
+
+    private var duplicateBundles: Set<String> {
+        Set(Dictionary(grouping: model.installed, by: \.bundleID).filter { $0.value.count > 1 }.keys)
+    }
+
+    private var selectedCount: Int {
+        InstalledApp.availableSelection(model.selected, in: model.installed).count
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             Picker("Share", selection: $sharing) {
@@ -216,33 +229,115 @@ struct SharingPicker: View {
                 }
             }
             .pickerStyle(.segmented)
-            if sharing == .selected {
-                TextField("Find installed apps", text: $query)
-                List {
-                    ForEach(model.installed.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { app in
-                        Toggle(isOn: Binding(get: { model.selected.contains(app.id) }, set: { selected in
-                            if selected { model.selected.insert(app.id) } else { model.selected.remove(app.id) }
-                        })) {
-                            Label {
-                                Text(app.name)
-                            } icon: {
-                                Image(nsImage: app.icon).resizable().frame(width: 24, height: 24)
+            VStack(alignment: .leading, spacing: 9) {
+                if sharing == .selected {
+                    AppSearchField(query: $query).frame(height: 25)
+                    Group {
+                        if filtered.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: query.isEmpty ? "square.grid.2x2" : "magnifyingglass")
+                                    .font(.title2)
+                                Text(query.isEmpty ? "No installed apps found" : "No matching applications")
+                                    .font(.headline)
+                                if !query.isEmpty {
+                                    Button("Clear Search") { query = "" }
+                                        .buttonStyle(.link)
+                                }
                             }
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            appList
                         }
-                        .toggleStyle(.checkbox)
                     }
+                    .frame(height: 181)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
+                    if selectedCount == 0 {
+                        Text("No apps selected. Paired Macs won’t see any apps.").font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("\(selectedCount) selected").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Paired Macs can see all eligible apps in Applications, your Applications folder, and System Applications.")
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
                 }
-                .frame(height: 170)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                Text("\(model.selected.count) selected")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Text("All installed apps in Applications and System Applications are visible to paired Macs.")
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 8)
             }
+            .frame(maxWidth: .infinity, minHeight: 250, maxHeight: 250, alignment: .topLeading)
         }
         .onAppear { model.reloadApps() }
+    }
+
+    private var appList: some View {
+        let duplicates = duplicateBundles
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(filtered) { app in
+                    Toggle(isOn: Binding(get: { model.selected.contains(app.id) }, set: { selected in
+                        if selected { model.selected.insert(app.id) } else { model.selected.remove(app.id) }
+                    })) {
+                        HStack(spacing: 8) {
+                            Image(nsImage: app.icon).resizable().frame(width: 24, height: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.name)
+                                if duplicates.contains(app.bundleID) {
+                                    Text([app.version, app.url.path].compactMap { $0 }.joined(separator: " · "))
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .toggleStyle(.checkbox)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    Divider().padding(.leading, 33)
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct AppSearchField: NSViewRepresentable {
+    @Binding var query: String
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.placeholderString = String(localized: "Find installed apps")
+        field.setAccessibilityLabel(field.placeholderString)
+        field.delegate = context.coordinator
+        field.sendsSearchStringImmediately = true
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        if field.stringValue != query { field.stringValue = query }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(query: $query) }
+
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        @Binding var query: String
+
+        init(query: Binding<String>) { _query = query }
+
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSSearchField { query = field.stringValue }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+            textView.string = ""
+            control.stringValue = ""
+            query = ""
+            return true
+        }
     }
 }
 

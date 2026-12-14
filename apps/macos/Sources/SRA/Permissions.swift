@@ -8,7 +8,7 @@ final class Permissions: ObservableObject {
     static let serviceType = "_sra._udp"
 
     enum NetworkStatus {
-        case unchecked, checking, available, blocked, unavailable
+        case unchecked, checking, unverified, blocked, unavailable
     }
 
     @Published private(set) var screen = false
@@ -31,7 +31,7 @@ final class Permissions: ObservableObject {
             Task { @MainActor in
                 guard let self, self.browser === browser else { return }
                 switch state {
-                case .ready: self.network = .available
+                case .ready: self.network = .unverified
                 case .waiting(.dns(let error)), .failed(.dns(let error)):
                     self.network = error == kDNSServiceErr_PolicyDenied ? .blocked : .unavailable
                 case .waiting, .failed: self.network = .unavailable
@@ -73,7 +73,7 @@ struct PermissionSteps: View {
                 Divider().padding(.leading, 48)
             }
             row("Local Network", icon: "network", detail: "Find and connect to nearby Macs on your network.",
-                status: networkLabel, allowed: permissions.network == .available, pane: "LocalNetwork",
+                status: networkLabel, allowed: false, pane: "LocalNetwork",
                 prepare: permissions.checkNetwork)
         }
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
@@ -90,7 +90,7 @@ struct PermissionSteps: View {
         switch permissions.network {
         case .unchecked: "Not checked"
         case .checking: "Checking…"
-        case .available: "Browsing"
+        case .unverified: "Permission not verified"
         case .blocked: "Blocked"
         case .unavailable: "Unavailable"
         }
