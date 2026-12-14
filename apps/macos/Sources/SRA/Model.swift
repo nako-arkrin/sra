@@ -40,7 +40,7 @@ struct InstalledApp: Identifiable {
     let version: String?
     let url: URL
 
-    var icon: NSImage { NSWorkspace.shared.icon(forFile: url.path) }
+    let icon: NSImage
 
     var launchURL: URL? {
         guard url.resolvingSymlinksInPath() == url,
@@ -74,7 +74,8 @@ struct InstalledApp: Identifiable {
                     let id = SHA256.hash(data: Data("\(bundleID)\u{0}\(target.path)".utf8))
                         .map { String(format: "%02x", $0) }.joined()
                     apps[id] = Self(id: id, bundleID: bundleID, name: fm.displayName(atPath: url.path),
-                                    version: info["CFBundleShortVersionString"] as? String, url: target)
+                                    version: info["CFBundleShortVersionString"] as? String, url: target,
+                                    icon: NSWorkspace.shared.icon(forFile: target.path))
                 } else if (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true {
                     files.skipDescendants()
                 }
@@ -159,6 +160,12 @@ struct RemoteApp: Identifiable, Equatable {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var installed: [InstalledApp] = []
+    @Published var sharing: SharingMode {
+        didSet {
+            defaults.set(sharing.rawValue, forKey: "sharingMode")
+            core.updateHostPolicies()
+        }
+    }
     @Published var selected: Set<String> {
         didSet {
             defaults.set(selected.sorted(), forKey: "selectedApps")
@@ -177,8 +184,7 @@ final class AppModel: ObservableObject {
     private var scanTask: Task<Void, Never>?
 
     var policy: HostPolicy {
-        let mode = defaults.string(forKey: "sharingMode").flatMap(SharingMode.init(rawValue:)) ?? .selected
-        return HostPolicy(mode: mode, selected: selected, openWindowPeers: openWindowPeers)
+        HostPolicy(mode: sharing, selected: selected, openWindowPeers: openWindowPeers)
     }
 
     func trusts(_ peer: AuthenticatedPeer) -> Bool {
@@ -191,6 +197,7 @@ final class AppModel: ObservableObject {
         var name = name ?? Host.current().localizedName ?? "Mac"
         while name.utf8.count > 120 { name.removeLast() }
         core = CoreSession(profile: profile, name: name.isEmpty ? "Mac" : name, defaults: defaults)
+        sharing = defaults.string(forKey: "sharingMode").flatMap(SharingMode.init(rawValue:)) ?? .selected
         selected = Set(defaults.stringArray(forKey: "selectedApps") ?? [])
         openWindowPeers = Set(defaults.stringArray(forKey: "openWindowPeers") ?? [])
         core.model = self

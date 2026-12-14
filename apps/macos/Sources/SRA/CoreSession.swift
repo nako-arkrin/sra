@@ -127,7 +127,7 @@ final class CoreSession: ObservableObject {
                     let response = PlatformResponse()
                     Task { @MainActor in
                         if let session = eventContext.session, session.generation == eventContext.generation {
-                            response.bytes = session.hostBackend?.request(operation, body: request)
+                            response.bytes = await session.hostBackend?.request(operation, body: request)
                         }
                         response.completed.signal()
                     }

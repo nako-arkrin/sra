@@ -5,7 +5,6 @@ import SwiftUI
 struct SRAApp: App {
     @AppStorage("setupComplete") private var setupComplete = false
     @AppStorage("role") private var role: DeviceRole = .both
-    @AppStorage("sharingMode") private var sharing: SharingMode = .selected
     @StateObject private var model: AppModel
     @StateObject private var permissions = Permissions()
     @FocusedValue(\.findApplications) private var findApplications
@@ -20,7 +19,6 @@ struct SRAApp: App {
         let defaults = profile.flatMap { UserDefaults(suiteName: "io.github.nako-arkrin.sra.profile.\($0)") } ?? .standard
         _setupComplete = AppStorage(wrappedValue: false, "setupComplete", store: defaults)
         _role = AppStorage(wrappedValue: .both, "role", store: defaults)
-        _sharing = AppStorage(wrappedValue: .selected, "sharingMode", store: defaults)
         _model = StateObject(wrappedValue: AppModel(defaults: defaults, profile: profile ?? "default", name: profile))
     }
 
@@ -30,7 +28,7 @@ struct SRAApp: App {
                 if setupComplete {
                     Launcher(model: model, core: model.core, role: role)
                 } else {
-                    Onboarding(model: model, permissions: permissions, role: $role, sharing: $sharing) {
+                    Onboarding(model: model, permissions: permissions, role: $role, sharing: $model.sharing) {
                         setupComplete = true
                     }
                 }
@@ -43,7 +41,6 @@ struct SRAApp: App {
             .onChange(of: setupComplete) { _, complete in
                 if complete { model.core.start(role: role) }
             }
-            .onChange(of: sharing) { _, _ in model.core.updateHostPolicies() }
         }
         .defaultSize(width: 860, height: 610)
         .commands {
@@ -55,7 +52,7 @@ struct SRAApp: App {
         }
 
         Settings {
-            SettingsView(model: model, core: model.core, permissions: permissions, role: $role, sharing: $sharing)
+            SettingsView(model: model, core: model.core, permissions: permissions, role: $role, sharing: $model.sharing)
         }
     }
 }
