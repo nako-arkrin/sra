@@ -143,6 +143,7 @@ impl Host {
                                 | Capability::Zstd
                                 | Capability::Input
                                 | Capability::Clipboard
+                                | Capability::WindowContext
                         )
                     })
                     .collect::<Vec<_>>(),
@@ -200,6 +201,8 @@ impl Host {
             qoi: caps(Capability::Qoi),
             input_cap: caps(Capability::Input),
             clipboard_cap: caps(Capability::Clipboard),
+            window_context_cap: caps(Capability::WindowContext),
+            last_window_context: None,
             compression,
         };
         let policy = runtime.policy()?;
@@ -320,6 +323,8 @@ struct Runtime<'a> {
     qoi: bool,
     input_cap: bool,
     clipboard_cap: bool,
+    window_context_cap: bool,
+    last_window_context: Option<Instant>,
     compression: Compression,
 }
 
@@ -358,6 +363,11 @@ impl Runtime<'_> {
                     let policy = self.policy()?;
                     let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
                     sra_input::validate(&event)?;
+                    if matches!(event.event, Some(input_event::Event::Text(_) | input_event::Event::MenuAction(_)))
+                        && (!self.window_context_cap || !event.window.is_some_and(|id| self.active_input_windows.contains(&id.value)))
+                    {
+                        continue;
+                    }
                     let allowed = self.input_cap && self.host.platform.remote_input_allowed();
                     let local = allowed && self.host.platform.local_input_active();
                     self.set_local_input_pause(local, &policy, &mut control.tx).await?;
@@ -382,7 +392,7 @@ impl Runtime<'_> {
                     if allowed
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
-                        match self.host.platform.inject(&event) {
+                        match self.host.platform.inject_for_peer(&event, &self.peer) {
                             Ok(()) => self.record_input(&event),
                             Err(error) if error.is::<sra_platform_api::LocalInputActive>() => {
                                 self.set_local_input_pause(true, &policy, &mut control.tx).await?;
@@ -650,6 +660,36 @@ impl Runtime<'_> {
                     && self.host.platform.remote_input_allowed()
                 {
                     self.host.platform.focus(window.value)?;
+                }
+            }
+            Body::WindowContextRequest(reference) => {
+                let Some(id) = reference.window.map(|id| id.value) else {
+                    return Ok(());
+                };
+                if !self.window_context_cap
+                    || !self.input_cap
+                    || !self.active_input_windows.contains(&id)
+                    || !self
+                        .windows
+                        .get(&id)
+                        .is_some_and(|entry| self.visible(entry, &policy))
+                    || self
+                        .last_window_context
+                        .is_some_and(|last| last.elapsed() < Duration::from_millis(200))
+                {
+                    return Ok(());
+                }
+                self.last_window_context = Some(Instant::now());
+                if let Ok(Some(mut context)) = self.host.platform.window_context(id, &self.peer) {
+                    let policy = self.policy()?;
+                    if self
+                        .windows
+                        .get(&id)
+                        .is_some_and(|entry| self.visible(entry, &policy))
+                    {
+                        context.window = reference.window;
+                        tx.send(Body::WindowContext(context)).await?;
+                    }
                 }
             }
             Body::WindowMinimize(reference) => {
@@ -1020,6 +1060,8 @@ mod tests {
             qoi: true,
             input_cap: false,
             clipboard_cap: false,
+            window_context_cap: false,
+            last_window_context: None,
             compression: Compression::None,
         }
     }

@@ -153,6 +153,7 @@ impl Client {
                     Capability::Zstd,
                     Capability::Input,
                     Capability::Clipboard,
+                    Capability::WindowContext,
                 ],
             )
             .await?;

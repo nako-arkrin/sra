@@ -30,6 +30,7 @@ enum Capability {
   CAPABILITY_UNSPECIFIED = 0;
   QOI = 1; LZ4 = 2; ZSTD = 3; INPUT = 4; CLIPBOARD = 5;
   AUDIO = 6; FILES = 7; VIRTUAL_DISPLAY = 8; HARDWARE_VIDEO = 9;
+  WINDOW_CONTEXT = 10;
 }
 message App { AppId app = 1; string name = 2; bytes icon_png = 3; }
 message AppList { bool response = 1; repeated App apps = 2; }
@@ -59,8 +60,14 @@ message Stream { WindowId window = 1; StreamId stream = 2; }
 message InputEvent {
   WindowId window = 1;
   uint32 modifiers = 2;
-  oneof event { Key key = 3; Pointer pointer = 4; Scroll scroll = 5; string text = 6; }
+  oneof event { Key key = 3; Pointer pointer = 4; Scroll scroll = 5; string text = 6; string menu_action = 7; }
 }
+message MenuItem {
+  string id = 1; string title = 2; bool enabled = 3; bool checked = 4;
+  string shortcut = 5; uint32 modifiers = 6; repeated MenuItem children = 7;
+}
+message Caret { double x = 1; double y = 2; double width = 3; double height = 4; }
+message WindowContext { WindowId window = 1; repeated MenuItem menus = 2; Caret caret = 3; }
 message Key { uint32 usage = 1; bool pressed = 2; }
 message Pointer { double x = 1; double y = 2; uint32 buttons = 3; optional uint32 click_count = 4; }
 message Scroll { double dx = 1; double dy = 2; }
@@ -107,5 +114,7 @@ message Envelope {
     ClipboardSync clipboard_sync = 52;
     FileTransfer file_transfer = 53;
     ClipboardPermission clipboard_permission = 54;
+    WindowRef window_context_request = 55;
+    WindowContext window_context = 56;
   }
 }

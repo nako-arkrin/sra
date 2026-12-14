@@ -97,6 +97,10 @@ pub fn validate(event: &InputEvent) -> Result<()> {
         ),
         Some(Event::Scroll(s)) => ensure!(s.dx.is_finite() && s.dy.is_finite(), "invalid scroll"),
         Some(Event::Text(text)) => ensure!(text.len() <= 4096, "input text too long"),
+        Some(Event::MenuAction(id)) => ensure!(
+            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid menu item id"
+        ),
         None => anyhow::bail!("missing input event"),
     }
     Ok(())
