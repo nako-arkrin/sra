@@ -37,6 +37,28 @@ struct AutomaticHostSelection {
     }
 }
 
+/// The last session ID reported by each trusted Host, resumed on the next automatic connection.
+struct ResumableSessions: Equatable {
+    private(set) var sessions: [String: String]
+
+    init(_ stored: [String: String] = [:]) {
+        sessions = stored.filter { Self.valid($0.value) }
+    }
+
+    func session(for host: String) -> String? { sessions[host] }
+
+    mutating func record(_ session: String?, for host: String) {
+        guard let session, Self.valid(session) else { return }
+        sessions[host] = session
+    }
+
+    mutating func forget(_ host: String) { sessions.removeValue(forKey: host) }
+
+    private static func valid(_ session: String) -> Bool {
+        session.utf8.count == 64 && session.allSatisfy(\.isHexDigit)
+    }
+}
+
 private final class EventContext {
     weak var session: CoreSession?
     let generation: UUID
@@ -99,6 +121,11 @@ final class CoreSession: ObservableObject {
             }
         }
     }
+    private var resumableSessions: ResumableSessions {
+        didSet {
+            if oldValue != resumableSessions { defaults.set(resumableSessions.sessions, forKey: "resumableSessions") }
+        }
+    }
     private var explicitlyPairing = false
     private var lastDisconnectedHost: String?
     private var role: DeviceRole?
@@ -117,6 +144,7 @@ final class CoreSession: ObservableObject {
         self.defaults = defaults
         names = defaults.dictionary(forKey: "pairedDeviceNames") as? [String: String] ?? [:]
         automaticHosts = AutomaticHostSelection(manualHosts: Set(defaults.stringArray(forKey: "requiresManualPairing") ?? []))
+        resumableSessions = ResumableSessions(defaults.dictionary(forKey: "resumableSessions") as? [String: String] ?? [:])
     }
 
     func start(role: DeviceRole?, keepTrustWhenInactive: Bool) {
@@ -351,6 +379,12 @@ final class CoreSession: ObservableObject {
             windowSurfaces.removeValue(forKey: id)
             detachedWindows.remove(id)
             removeRemoteWindow(id)
+        } else if let minimize = payload["WindowMinimize"] as? [String: Any],
+                  let id = (minimize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
+                  remoteWindows[id] == nil, let surface = windowSurfaces[id] {
+            // A resumed session reports windows this device had closed; keep them closed until relaunched.
+            pendingWindows.removeValue(forKey: id)
+            detachedWindows.insert(surface)
         } else if let resize = payload["WindowResize"] as? [String: Any],
                   let id = (resize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
                   let bounds = resize["bounds"] as? [String: Int], let w = bounds["width"], let h = bounds["height"] {
@@ -485,6 +519,7 @@ final class CoreSession: ObservableObject {
             return
         }
         automaticHosts.forget(device.id)
+        resumableSessions.forget(device.id)
         approvedHostPeers.removeValue(forKey: device.id)
         if connected == device.id || connecting == device.id {
             disconnect(pauseAutomaticConnections: false)
@@ -497,9 +532,14 @@ final class CoreSession: ObservableObject {
             if explicitly { error = CoreError.failed.localizedDescription }
             return
         }
-        let result = explicitly
-            ? sra_start_client(handle, address, device.id)
-            : sra_start_client_trusted(handle, address, device.id)
+        let result: Int32
+        if explicitly {
+            result = sra_start_client(handle, address, device.id)
+        } else if let session = resumableSessions.session(for: device.id) {
+            result = sra_start_client_resume(handle, address, device.id, session)
+        } else {
+            result = sra_start_client_trusted(handle, address, device.id)
+        }
         if result == 0 {
             connecting = device.id
             lastDisconnectedHost = nil
@@ -561,7 +601,10 @@ final class CoreSession: ObservableObject {
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
         case "connected":
             connected = connecting ?? connected
-            if let connected { automaticHosts.manualHosts.remove(connected) }
+            if let connected {
+                automaticHosts.manualHosts.remove(connected)
+                resumableSessions.record(payload["session"] as? String, for: connected)
+            }
             connecting = nil
             explicitlyPairing = false
             pollTrust()

@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sra_discovery::Discovery;
 use sra_platform_api::{HostPlatform, MockPlatform};
+use sra_protocol::SessionId;
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_session::{Approval, ApprovalRequest, Host, NotPaired, Trust};
 use tokio::{runtime::Runtime, sync::oneshot};
@@ -434,7 +435,7 @@ pub unsafe extern "C" fn sra_start_client(
     address: *const c_char,
     peer_hex: *const c_char,
 ) -> i32 {
-    unsafe { start_client(handle, address, peer_hex, false) }
+    unsafe { start_client(handle, address, peer_hex, false, None) }
 }
 
 pub const SRA_ERR_NOT_PAIRED: i32 = -2;
@@ -449,7 +450,29 @@ pub unsafe extern "C" fn sra_start_client_trusted(
     address: *const c_char,
     peer_hex: *const c_char,
 ) -> i32 {
-    unsafe { start_client(handle, address, peer_hex, true) }
+    unsafe { start_client(handle, address, peer_hex, true, None) }
+}
+
+/// Like `sra_start_client_trusted`, but first asks the Host to resume the session whose 64-digit
+/// hex ID an earlier `connected` event reported. The Host opens a new session if it no longer has
+/// that one; the `connected` event's `resumed` field tells which happened.
+///
+/// # Safety
+/// Handle must be live and strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_start_client_resume(
+    handle: *const SraHandle,
+    address: *const c_char,
+    peer_hex: *const c_char,
+    session_hex: *const c_char,
+) -> i32 {
+    let Some(session) = (unsafe { string(session_hex) }).and_then(parse_id) else {
+        return -1;
+    };
+    let session = SessionId {
+        value: session.to_vec(),
+    };
+    unsafe { start_client(handle, address, peer_hex, true, Some(session)) }
 }
 
 unsafe fn start_client(
@@ -457,6 +480,7 @@ unsafe fn start_client(
     address: *const c_char,
     peer_hex: *const c_char,
     trusted_only: bool,
+    resume: Option<SessionId>,
 ) -> i32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return -1;
@@ -484,6 +508,7 @@ unsafe fn start_client(
         callbacks: handle.callbacks,
         address,
         host,
+        resume,
     };
     handle.runtime.spawn(async move {
         if let Err(error) = node.run(rx).await {
@@ -556,6 +581,7 @@ pub unsafe extern "C" fn sra_revoke_peer(handle: *const SraHandle, peer_hex: *co
     }
     if let Some(host) = handle.host.lock().unwrap().as_ref() {
         host.host.set_policy(peer, PeerPolicy::default());
+        host.host.forget_session(&peer);
     }
     0
 }

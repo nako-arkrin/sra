@@ -228,3 +228,95 @@ fn check_trusted_client(
     }
     anyhow::bail!("missing not-paired error")
 }
+
+#[test]
+fn saved_session_resumes_on_a_later_connection() -> anyhow::Result<()> {
+    with_event_handle(|handle, events| {
+        let client = unsafe { &*handle };
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let identity = Identity::generate();
+        let host_id = identity.id();
+        let address = client.runtime.block_on(async {
+            let endpoint = sra_transport::listen(local, &identity)?;
+            let address = endpoint.local_addr()?;
+            let host = Arc::new(Host::new(
+                identity.clone(),
+                Trust::default(),
+                Arc::new(MockPlatform::default()),
+            ));
+            tokio::spawn(async move {
+                let approval: Approval = Arc::new(|_| Box::pin(async { true }));
+                while let Some(incoming) = endpoint.accept().await {
+                    if let Ok(connection) = incoming.await {
+                        let _ = host.serve(connection, approval.clone()).await;
+                    }
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let endpoint = sra_transport::client(local)?;
+                let paired = sra_session::Client::connect(
+                    &endpoint,
+                    address,
+                    host_id,
+                    &client.identity,
+                    &client.trust,
+                    Arc::new(|_| Box::pin(async { true })),
+                    None,
+                )
+                .await?;
+                paired.close();
+                anyhow::Ok(())
+            })
+            .await??;
+            anyhow::Ok(address)
+        })?;
+        let address = CString::new(address.to_string())?;
+        let peer = CString::new(hex::encode(host_id))?;
+        let until = |event: &str| -> anyhow::Result<Value> {
+            for _ in 0..20 {
+                let value = events.recv_timeout(Duration::from_secs(5))?;
+                if value["event"] == event {
+                    return Ok(value);
+                }
+            }
+            anyhow::bail!("missing {event}")
+        };
+        let disconnect = || {
+            assert_eq!(
+                unsafe { sra_client_send(handle, c"{\"command\":\"disconnect\"}".as_ptr()) },
+                0
+            );
+            until("disconnected")
+        };
+        let resume = |session: &str| {
+            let session = CString::new(session).unwrap();
+            unsafe {
+                sra_start_client_resume(handle, address.as_ptr(), peer.as_ptr(), session.as_ptr())
+            }
+        };
+
+        assert_eq!(resume("not a session"), -1);
+        assert_eq!(
+            unsafe { sra_start_client_trusted(handle, address.as_ptr(), peer.as_ptr()) },
+            0
+        );
+        let first = until("connected")?;
+        assert_eq!(first["data"]["resumed"], false);
+        let session = first["data"]["session"].as_str().unwrap().to_owned();
+        assert_eq!(session.len(), 64);
+        disconnect()?;
+
+        assert_eq!(resume(&session), 0);
+        let resumed = until("connected")?;
+        assert_eq!(resumed["data"]["resumed"], true);
+        assert_eq!(resumed["data"]["session"], session.as_str());
+        disconnect()?;
+
+        assert_eq!(resume(&"ab".repeat(32)), 0);
+        let fresh = until("connected")?;
+        assert_eq!(fresh["data"]["resumed"], false);
+        assert_ne!(fresh["data"]["session"], session.as_str());
+        disconnect()?;
+        Ok(())
+    })
+}

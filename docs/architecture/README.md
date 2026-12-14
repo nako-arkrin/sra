@@ -18,7 +18,7 @@ Pairing is explicit on first connection: match the six-digit code displayed on b
 
 A paired device defaults to **Selected apps** (initially empty); **Open** lists and permits launching all discovered apps. The separate **Existing windows** switch defaults off: by default, windows already open at launch are not shared. With the switch enabled, clients can attach to already-open windows of shared apps only. Users can configure this before reconnecting to an unattended Host; no headless setting, prompt bypass or priority change exists. Plain-text clipboard synchronization is bidirectional only when enabled for the peer; it is off by default.
 
-The native UI retains client windows in a reconnecting state for 30 seconds, as directed by the bindings events. Host apps continue running. Resume is scoped to the paired peer and session token, with fresh TLS and frame baselines. Client minimize pauses that window's capture without minimizing the Host window.
+The native UI retains client windows in a reconnecting state for 30 seconds, as directed by the bindings events. Host apps continue running. Resume is scoped to the paired peer and session token, with fresh TLS and frame baselines. After the grace period the Host keeps each trusted peer's last session (launch provenance and minimized windows, at most 16 peers, cleared on revocation) until the Host process exits, and the macOS client saves each Host's session ID so its next automatic connection, including after a relaunch, reopens the previous windows; minimized windows stay closed until the app is launched again. Client minimize pauses that window's capture without minimizing the Host window.
 
 ## Current limits
 
