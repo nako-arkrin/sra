@@ -80,7 +80,8 @@ impl Host {
     }
 
     pub async fn serve(&self, connection: quinn::Connection, approval: Approval) -> Result<()> {
-        self.serve_with_status(connection, approval, |_, _| {}).await
+        self.serve_with_status(connection, approval, |_, _| {})
+            .await
     }
 
     pub async fn serve_with_status(
