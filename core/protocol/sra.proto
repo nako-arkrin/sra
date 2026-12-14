@@ -63,7 +63,15 @@ message ScrollRect {
   sint32 dx = 5; sint32 dy = 6;
 }
 enum VideoCodec { VIDEO_CODEC_UNSPECIFIED = 0; H264 = 1; HEVC = 2; }
-message VideoFrame { VideoCodec codec = 1; bool keyframe = 2; bytes data = 3; }
+message VideoFrame {
+  VideoCodec codec = 1;
+  bool keyframe = 2;
+  bytes data = 3;
+  uint32 x = 4;
+  uint32 y = 5;
+  uint32 width = 6;
+  uint32 height = 7;
+}
 message FrameUpdate {
   WindowId window = 1; StreamId stream = 2; uint64 number = 3;
   uint32 width = 4; uint32 height = 5; bool full = 6; repeated Tile tiles = 7;
