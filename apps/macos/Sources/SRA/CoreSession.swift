@@ -67,7 +67,8 @@ final class CoreSession: ObservableObject {
     @Published private(set) var prompt: PairingPrompt?
     @Published private(set) var connected: String?
     @Published private(set) var disconnecting = false
-    @Published private(set) var applications: [RemoteApp] = []
+    @Published private(set) var library = RemoteAppLibrary()
+    @Published private(set) var catalogRequests: [String: RemoteDevice] = [:]
     @Published private(set) var remoteInputPaused = false
     @Published var error: String?
 
@@ -101,6 +102,8 @@ final class CoreSession: ObservableObject {
     }
     private var explicitlyPairing = false
     private var lastDisconnectedHost: String?
+    private var activeApplications: [RemoteApp] = []
+    private var catalogRefresh: [String: ContinuousClock.Instant] = [:]
     private var role: DeviceRole?
     private var timer: Task<Void, Never>?
     @Published private var promptQueue: [PairingPrompt] = []
@@ -318,8 +321,30 @@ final class CoreSession: ObservableObject {
         _ = sra_client_send(handle, #"{"command":"list_apps"}"#)
     }
 
+    private func refreshLibrary() {
+        guard let handle, automaticHosts.enabled else { return }
+        let trusted = trust?.trustedIDs ?? []
+        let now = ContinuousClock.now
+        for device in devices where trusted.contains(device.id) && !automaticHosts.manualHosts.contains(device.id) {
+            let peer = device.id
+            guard catalogRequests.count < 4 else { break }
+            guard peer != connected, peer != connecting, catalogRequests[peer] == nil,
+                  catalogRefresh[peer].map({ $0 <= now }) ?? true, let address = addresses[peer] else { continue }
+            catalogRefresh[peer] = now.advanced(by: .seconds(15))
+            if sra_fetch_catalog(handle, address, peer) == 0 {
+                catalogRequests[peer] = device
+            }
+        }
+    }
+
+    func isCatalogAvailable(_ peer: String) -> Bool {
+        (connected == peer && !disconnecting) ||
+            (automaticHosts.enabled && addresses[peer] != nil && library.availablePeers.contains(peer))
+    }
+
     func launch(_ app: RemoteApp) {
-        guard Self.experimentalRemoteWindows, connected == app.device.id, applications.contains(app) else { return }
+        guard Self.experimentalRemoteWindows, connected == app.device.id, !disconnecting,
+              activeApplications.contains(app) else { return }
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         let detached = detachedWindows.take(appID: app.id)
         if !detached.isEmpty {
@@ -394,7 +419,7 @@ final class CoreSession: ObservableObject {
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
     private func openPendingWindow(_ id: UInt64) {
         guard let (surface, pendingFrame) = pendingWindows[id], let frame = pendingFrame,
-              let app = applications.first(where: { $0.id == surface.app?.value }) else { return }
+              let app = activeApplications.first(where: { $0.id == surface.app?.value }) else { return }
         pendingWindows.removeValue(forKey: id)
         do {
             if proxies[app.id] == nil {
@@ -493,7 +518,8 @@ final class CoreSession: ObservableObject {
     }
 
     private func connect(_ device: RemoteDevice, explicitly: Bool) {
-        guard let handle, let address = addresses[device.id], connecting == nil, connected == nil, !disconnecting else {
+        guard let handle, let address = addresses[device.id], connecting == nil, connected == nil,
+              !disconnecting, catalogRequests[device.id] == nil else {
             if explicitly { error = CoreError.failed.localizedDescription }
             return
         }
@@ -535,10 +561,16 @@ final class CoreSession: ObservableObject {
             devices = found.values.map(\.0).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             addresses = found.mapValues(\.1)
             found = [:]
-            if let known = automaticHosts.nextHost(in: devices, trusted: trust?.trustedIDs ?? []) {
+            for peer in library.availablePeers where addresses[peer] == nil && peer != connected {
+                library.markUnavailable(peer)
+                catalogRefresh.removeValue(forKey: peer)
+            }
+            if let known = automaticHosts.nextHost(in: devices.filter { catalogRequests[$0.id] == nil },
+                                                   trusted: trust?.trustedIDs ?? []) {
                 connect(known, explicitly: false)
             }
             requestCatalog()
+            refreshLibrary()
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, self.generation == generation, let handle = self.handle else { return }
@@ -562,29 +594,50 @@ final class CoreSession: ObservableObject {
         case "connected":
             connected = connecting ?? connected
             if let connected { automaticHosts.manualHosts.remove(connected) }
+            if explicitlyPairing { automaticHosts.enabled = true }
             connecting = nil
             explicitlyPairing = false
             pollTrust()
             requestCatalog()
+        case "catalog":
+            guard let peer = payload["peer"] as? String,
+                  let device = catalogRequests.removeValue(forKey: peer),
+                  sra_peer_is_trusted(handle, peer) else { return }
+            if let list = payload["list"] as? [String: Any], let apps = RemoteApp.catalog(from: list, device: device),
+               addresses[peer] != nil, automaticHosts.enabled {
+                var updated = library
+                updated.replace(apps, for: peer)
+                if updated != library { library = updated }
+            } else {
+                library.markUnavailable(peer)
+                if payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED {
+                    automaticHosts.forget(peer)
+                    library.retainPaired((trust?.trustedIDs ?? []).subtracting([peer]))
+                }
+            }
         case "protocol":
             if Self.experimentalRemoteWindows, connected != nil { applyWindowEvent(payload) }
-            if let id = connected, let list = payload["AppList"] as? [String: Any],
+            if let id = connected, !disconnecting, sra_peer_is_trusted(handle, id),
+               let list = payload["AppList"] as? [String: Any],
                let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))),
-               catalog != applications {
-                applications = catalog
+               catalog != activeApplications || !library.availablePeers.contains(id) {
+                activeApplications = catalog
+                library.replace(catalog, for: id)
                 #if DEBUG || SRA_EXPERIMENTAL_TRIAL
                 for id in Array(pendingWindows.keys) { openPendingWindow(id) }
                 #endif
             }
         case "reconnecting":
             closeRemoteWindows()
+            if let connected { library.markUnavailable(connected) }
             connecting = connected
             connected = nil
             explicitlyPairing = false
         case "disconnected":
             closeRemoteWindows()
             lastDisconnectedHost = connecting ?? connected
-            applications = []
+            if let lastDisconnectedHost { library.markUnavailable(lastDisconnectedHost) }
+            activeApplications = []
             disconnecting = false
             connecting = nil
             connected = nil
@@ -593,6 +646,7 @@ final class CoreSession: ObservableObject {
             if payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED,
                let peer = connecting ?? lastDisconnectedHost {
                 automaticHosts.forget(peer)
+                library.retainPaired((trust?.trustedIDs ?? []).subtracting([peer]))
             }
             if explicitlyPairing && !disconnecting {
                 if prompt?.host == false {
@@ -623,7 +677,10 @@ final class CoreSession: ObservableObject {
     }
 
     private func publishPaired() {
-        paired = (trust?.trustedIDs ?? []).map { RemoteDevice(id: $0, name: displayName($0)) }
+        let trusted = trust?.trustedIDs ?? []
+        library.retainPaired(trusted)
+        catalogRefresh = catalogRefresh.filter { trusted.contains($0.key) }
+        paired = trusted.map { RemoteDevice(id: $0, name: displayName($0)) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         updateHostPolicies()
         for peer in paired { approvedHostPeers.removeValue(forKey: peer.id) }
@@ -652,7 +709,10 @@ final class CoreSession: ObservableObject {
         prompt = nil
         promptQueue = []
         approvedHostPeers = [:]
-        applications = []
+        library = RemoteAppLibrary()
+        catalogRequests = [:]
+        catalogRefresh = [:]
+        activeApplications = []
         hostBackend = nil
         connected = nil
         connecting = nil

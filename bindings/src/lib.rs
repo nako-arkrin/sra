@@ -439,6 +439,62 @@ pub unsafe extern "C" fn sra_start_client(
 
 pub const SRA_ERR_NOT_PAIRED: i32 = -2;
 
+/// Request a catalog from a paired host without changing the interactive client.
+/// Completion arrives as a `catalog` event carrying the peer and either apps or an error code.
+///
+/// # Safety
+/// Handle must be live and strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_fetch_catalog(
+    handle: *const SraHandle,
+    address: *const c_char,
+    peer_hex: *const c_char,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(host) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
+        return -1;
+    };
+    let Some(address) = (unsafe { string(address) }).and_then(|v| v.parse::<SocketAddr>().ok())
+    else {
+        return -1;
+    };
+    if !handle.trust.knows(&host) {
+        return SRA_ERR_NOT_PAIRED;
+    }
+    let identity = handle.identity.clone();
+    let trust = handle.trust.clone();
+    let callbacks = handle.callbacks;
+    handle.runtime.spawn(async move {
+        let request = async {
+            let bind = SocketAddr::new(
+                if address.is_ipv4() {
+                    std::net::Ipv4Addr::UNSPECIFIED.into()
+                } else {
+                    std::net::Ipv6Addr::UNSPECIFIED.into()
+                },
+                0,
+            );
+            let endpoint = sra_transport::client(bind)?;
+            let result =
+                sra_session::Client::catalog(&endpoint, address, host, &identity, &trust).await;
+            endpoint.wait_idle().await;
+            result
+        };
+        let peer = hex::encode(host);
+        let payload = match tokio::time::timeout(Duration::from_secs(5), request).await {
+            Ok(Ok(list)) => json!({ "peer": peer, "list": list }),
+            Ok(Err(error)) if error.is::<NotPaired>() => {
+                json!({ "peer": peer, "code": SRA_ERR_NOT_PAIRED })
+            }
+            _ => json!({ "peer": peer, "code": -1 }),
+        };
+        callbacks.event("catalog", payload);
+    });
+    0
+}
+
 /// Start a client only if both peers already trust each other. Never prompts for pairing.
 ///
 /// # Safety

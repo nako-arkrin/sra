@@ -2,6 +2,46 @@ import XCTest
 @testable import SRA
 
 final class CatalogTests: XCTestCase {
+    func testLibraryMergesCatalogsWithoutCollapsingTheSameAppAcrossDevices() {
+        let desk = RemoteDevice(id: "desk", name: "Desk Mac")
+        let studio = RemoteDevice(id: "studio", name: "Studio Mac")
+        let deskEditor = RemoteApp(id: "editor", name: "Editor", icon: nil, device: desk)
+        let studioEditor = RemoteApp(id: "editor", name: "Editor", icon: nil, device: studio)
+        let studioPainter = RemoteApp(id: "paint", name: "Painter", icon: nil, device: studio)
+        var library = RemoteAppLibrary()
+        library.replace([studioPainter, studioEditor], for: studio.id)
+        library.replace([deskEditor], for: desk.id)
+
+        let editors = library.apps(for: nil, matching: "EDITOR")
+        XCTAssertEqual(editors.map(\.device.name), ["Desk Mac", "Studio Mac"])
+        XCTAssertEqual(Set(editors.map(\.libraryID)).count, 2)
+        XCTAssertEqual(library.apps(for: studio.id), [studioEditor, studioPainter])
+        XCTAssertEqual(library.apps(for: desk.id), [deskEditor])
+    }
+
+    func testLibraryRetainsUnavailableAppsButRemovesUnpairedOrUnsharedApps() {
+        let device = RemoteDevice(id: "host", name: "Host Mac")
+        let editor = RemoteApp(id: "editor", name: "Editor", icon: nil, device: device)
+        var library = RemoteAppLibrary()
+        library.replace([editor], for: device.id)
+        XCTAssertTrue(library.availablePeers.contains(device.id))
+
+        library.markUnavailable(device.id)
+        XCTAssertFalse(library.availablePeers.contains(device.id))
+        XCTAssertEqual(library.apps(for: nil), [editor])
+        XCTAssertEqual(library.devices, [device])
+
+        library.replace([], for: device.id)
+        XCTAssertTrue(library.availablePeers.contains(device.id))
+        XCTAssertTrue(library.apps(for: nil).isEmpty)
+
+        library.replace([editor], for: device.id)
+        library.retainPaired([])
+        XCTAssertTrue(library.apps(for: nil).isEmpty)
+        XCTAssertTrue(library.devices.isEmpty)
+        XCTAssertTrue(library.availablePeers.isEmpty)
+    }
+
     func testCatalogPreservesExactIDsAndOptionalIcons() throws {
         let device = RemoteDevice(id: "host", name: "Host")
         let catalog = try XCTUnwrap(RemoteApp.catalog(from: [
