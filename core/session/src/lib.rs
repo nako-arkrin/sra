@@ -19,6 +19,18 @@ pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(30);
+const NOT_PAIRED_CLOSE_CODE: u32 = 1;
+
+#[derive(Debug)]
+pub struct NotPaired;
+
+impl std::fmt::Display for NotPaired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connection requires existing paired trust")
+    }
+}
+
+impl std::error::Error for NotPaired {}
 
 #[derive(Clone)]
 pub struct Trust(Arc<TrustStore>);
@@ -70,7 +82,7 @@ impl Trust {
         Ok(())
     }
 
-    fn knows(&self, peer: &DeviceId) -> bool {
+    pub fn knows(&self, peer: &DeviceId) -> bool {
         self.0.allowlist.lock().unwrap().knows(peer)
     }
 }
@@ -90,6 +102,11 @@ pub struct Client {
     pub negotiated: CapabilitiesExchange,
 }
 
+enum ConnectionMode {
+    Pair(Approval),
+    Trusted(Option<SessionId>),
+}
+
 impl Client {
     pub async fn connect(
         endpoint: &quinn::Endpoint,
@@ -100,19 +117,79 @@ impl Client {
         approval: Approval,
         resume: Option<SessionId>,
     ) -> Result<Self> {
+        if resume.is_some() {
+            Self::connect_trusted(endpoint, address, host, identity, trust, resume).await
+        } else {
+            Self::connect_inner(
+                endpoint,
+                address,
+                host,
+                identity,
+                trust,
+                ConnectionMode::Pair(approval),
+            )
+            .await
+        }
+    }
+
+    /// Open or resume a session without prompting for pairing on either side.
+    pub async fn connect_trusted(
+        endpoint: &quinn::Endpoint,
+        address: SocketAddr,
+        host: DeviceId,
+        identity: &Identity,
+        trust: &Trust,
+        resume: Option<SessionId>,
+    ) -> Result<Self> {
+        if !trust.knows(&host) {
+            return Err(NotPaired.into());
+        }
+        Self::connect_inner(
+            endpoint,
+            address,
+            host,
+            identity,
+            trust,
+            ConnectionMode::Trusted(resume),
+        )
+        .await
+    }
+
+    async fn connect_inner(
+        endpoint: &quinn::Endpoint,
+        address: SocketAddr,
+        host: DeviceId,
+        identity: &Identity,
+        trust: &Trust,
+        mode: ConnectionMode,
+    ) -> Result<Self> {
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let connection = sra_transport::connect(endpoint, address, host).await?;
             let mut channels = Channels::establish(&connection, false).await?;
-            auth::authenticate(
+            let (approval, known_only, resume) = match mode {
+                ConnectionMode::Pair(approval) => (Some(approval), false, None),
+                ConnectionMode::Trusted(resume) => (None, true, resume),
+            };
+            let auth = auth::authenticate(
                 &mut channels.control,
                 identity,
                 trust,
                 Some(host),
                 &sra_transport::binding(&connection)?,
                 approval,
-                resume.is_some(),
             )
-            .await?;
+            .await;
+            if known_only
+                && auth.is_err()
+                && matches!(
+                    connection.close_reason(),
+                    Some(quinn::ConnectionError::ApplicationClosed(close))
+                        if close.error_code == NOT_PAIRED_CLOSE_CODE.into()
+                )
+            {
+                return Err(NotPaired.into());
+            }
+            auth?;
             let negotiated = exchange(
                 &mut channels,
                 &[

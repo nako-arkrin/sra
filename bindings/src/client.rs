@@ -12,7 +12,7 @@ use sra_protocol::{
     WindowRef,
 };
 use sra_security::{DeviceId, Identity};
-use sra_session::{Approval, Client, RECONNECT_GRACE, Trust};
+use sra_session::{Approval, Client, NotPaired, RECONNECT_GRACE, Trust};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -89,7 +89,7 @@ impl CommandReceiver {
 pub(crate) struct Node {
     pub identity: Identity,
     pub trust: Trust,
-    pub approval: Approval,
+    pub approval: Option<Approval>,
     pub callbacks: Callbacks,
     pub address: SocketAddr,
     pub host: DeviceId,
@@ -103,8 +103,35 @@ impl Node {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
         let endpoint = sra_transport::client(bind)?;
+        let connect = async {
+            match &self.approval {
+                Some(approval) => {
+                    Client::connect(
+                        &endpoint,
+                        self.address,
+                        self.host,
+                        &self.identity,
+                        &self.trust,
+                        approval.clone(),
+                        None,
+                    )
+                    .await
+                }
+                None => {
+                    Client::connect_trusted(
+                        &endpoint,
+                        self.address,
+                        self.host,
+                        &self.identity,
+                        &self.trust,
+                        None,
+                    )
+                    .await
+                }
+            }
+        };
         let mut client = tokio::select! {
-            result = Client::connect(&endpoint, self.address, self.host, &self.identity, &self.trust, self.approval.clone(), None) => result?,
+            result = connect => result?,
             _ = commands.disconnect.changed() => {
                 self.callbacks.event("disconnected", Value::Null);
                 return Ok(());
@@ -126,29 +153,36 @@ impl Node {
                 json!({ "seconds": RECONNECT_GRACE.as_secs(), "reason": error.to_string() }),
             );
             let deadline = Instant::now() + RECONNECT_GRACE;
-            let approval: Approval = Arc::new(|_| Box::pin(async { false }));
             let recover = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     let wait = Duration::from_secs(2)
                         .min(deadline.saturating_duration_since(Instant::now()));
-                    let attempt = Client::connect(
+                    let attempt = Client::connect_trusted(
                         &endpoint,
                         self.address,
                         self.host,
                         &self.identity,
                         &self.trust,
-                        approval.clone(),
                         Some(session.clone()),
                     );
-                    if let Ok(Ok(client)) = tokio::time::timeout(wait, attempt).await {
-                        return client;
+                    match tokio::time::timeout(wait, attempt).await {
+                        Ok(Ok(client)) => return Ok(client),
+                        Ok(Err(error)) if error.is::<NotPaired>() => return Err(error),
+                        _ => {}
                     }
                 }
             };
             client = tokio::select! {
                 result = tokio::time::timeout_at(deadline, recover) => {
-                    match result { Ok(client) => client, Err(_) => break }
+                    match result {
+                        Ok(Ok(client)) => client,
+                        Ok(Err(error)) => {
+                            self.callbacks.event("disconnected", Value::Null);
+                            return Err(error);
+                        }
+                        Err(_) => break,
+                    }
                 },
                 _ = commands.disconnect.changed() => break,
             };

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use sra_protocol::{Body, DeviceId, DevicePair};
 use sra_security::{Identity, Nonce, device_id, proof, random, sas, verify};
 
-use crate::{Approval, ApprovalRequest, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, Trust};
+use crate::{Approval, ApprovalRequest, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, Trust};
 
 pub(crate) async fn authenticate(
     stream: &mut sra_transport::Stream,
@@ -10,10 +10,10 @@ pub(crate) async fn authenticate(
     trust: &Trust,
     expected_host: Option<sra_security::DeviceId>,
     binding: &[u8; 32],
-    approve: Approval,
-    known_only: bool,
+    approve: Option<Approval>,
 ) -> Result<sra_security::DeviceId> {
     let is_host = expected_host.is_none();
+    let known_only = approve.is_none();
     let nonce: Nonce = random();
     let key = identity.public_key();
     let (peer_key, peer_nonce, peer_id, trusted, both_trusted) =
@@ -93,10 +93,9 @@ pub(crate) async fn authenticate(
                 anyhow::bail!("expected peer trust state")
             };
             let both_trusted = trusted && state.known.context("missing peer trust state")?;
-            ensure!(
-                both_trusted || !(known_only || state.known_only),
-                "reconnect requires paired trust"
-            );
+            if !both_trusted && (known_only || state.known_only) {
+                return Err(NotPaired.into());
+            }
             Ok::<_, anyhow::Error>((peer_key, peer_nonce, peer_id, trusted, both_trusted))
         })
         .await
@@ -106,12 +105,17 @@ pub(crate) async fn authenticate(
     } else {
         ((&key, &nonce), (&peer_key, &peer_nonce))
     };
-    let approved = both_trusted
-        || approve(ApprovalRequest {
+    let approved = if both_trusted {
+        true
+    } else if let Some(approve) = approve {
+        approve(ApprovalRequest {
             peer: peer_id,
             code: sas(binding, client, host),
         })
-        .await;
+        .await
+    } else {
+        return Err(NotPaired.into());
+    };
     stream
         .tx
         .send(Body::DevicePair(DevicePair {
