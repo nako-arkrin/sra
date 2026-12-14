@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
@@ -35,20 +34,20 @@ pub(crate) enum Command {
 pub(crate) struct Commands {
     tx: mpsc::Sender<Command>,
     disconnect: watch::Sender<bool>,
-    connected: Arc<AtomicBool>,
+    connected: Arc<Mutex<bool>>,
 }
 
 pub(crate) struct CommandReceiver {
     rx: mpsc::Receiver<Command>,
     disconnect: watch::Receiver<bool>,
-    connected: Arc<AtomicBool>,
+    connected: Arc<Mutex<bool>>,
 }
 
 impl Commands {
     pub fn new() -> (Self, CommandReceiver) {
         let (tx, rx) = mpsc::channel(64);
         let (disconnect, stop) = watch::channel(false);
-        let connected = Arc::new(AtomicBool::new(false));
+        let connected = Arc::new(Mutex::new(false));
         (
             Self {
                 tx,
@@ -71,9 +70,18 @@ impl Commands {
         if matches!(command, Command::Disconnect) {
             self.disconnect.send(true).is_ok()
         } else {
-            self.connected.load(Ordering::Acquire)
-                && !*self.disconnect.borrow()
-                && self.tx.try_send(command).is_ok()
+            let connected = self.connected.lock().unwrap();
+            *connected && !*self.disconnect.borrow() && self.tx.try_send(command).is_ok()
+        }
+    }
+}
+
+impl CommandReceiver {
+    fn set_connected(&mut self, ready: bool) {
+        let mut connected = self.connected.lock().unwrap();
+        *connected = ready;
+        if !ready {
+            while self.rx.try_recv().is_ok() {}
         }
     }
 }
@@ -103,11 +111,11 @@ impl Node {
             }
         };
         loop {
-            commands.connected.store(true, Ordering::Release);
+            commands.set_connected(true);
             self.callbacks
                 .event("connected", json!({ "capabilities": client.negotiated }));
             let outcome = self.interact(&mut client, &mut commands).await;
-            commands.connected.store(false, Ordering::Release);
+            commands.set_connected(false);
             client.close();
             let Err(error) = outcome else {
                 break;
@@ -266,10 +274,12 @@ mod tests {
         let (commands, mut worker) = Commands::new();
         assert!(!commands.submit(Command::ListApps));
         assert!(worker.rx.try_recv().is_err());
-        worker.connected.store(true, Ordering::Release);
+        worker.set_connected(true);
         assert!(commands.submit(Command::ListApps));
         assert!(matches!(worker.rx.try_recv(), Ok(Command::ListApps)));
-        worker.connected.store(false, Ordering::Release);
+        assert!(commands.submit(Command::ListApps));
+        worker.set_connected(false);
+        assert!(worker.rx.try_recv().is_err());
         assert!(!commands.submit(Command::ListApps));
         assert!(commands.submit(Command::Disconnect));
         assert!(*worker.disconnect.borrow());
