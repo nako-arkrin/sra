@@ -149,6 +149,7 @@ impl Host {
             launched,
             windows: BTreeMap::new(),
             encoders: BTreeMap::new(),
+            capture_cursor: None,
             paused: BTreeSet::new(),
             input: InputState::default(),
             last_clipboard: None,
@@ -241,6 +242,7 @@ struct Runtime<'a> {
     launched: BTreeMap<u64, Launched>,
     windows: BTreeMap<u64, ManagedWindow>,
     encoders: BTreeMap<u64, Encoder>,
+    capture_cursor: Option<u64>,
     paused: BTreeSet<u64>,
     input: InputState,
     last_clipboard: Option<ClipboardSync>,
@@ -551,16 +553,23 @@ impl Runtime<'_> {
     }
 
     fn capture(&mut self) -> Result<()> {
-        for (&window, encoder) in &mut self.encoders {
+        let mut order: Vec<_> = self.encoders.keys().copied().collect();
+        if let Some(last) = self.capture_cursor {
+            let next = order.partition_point(|window| *window <= last);
+            order.rotate_left(next);
+        }
+        for window in order {
             if self.paused.contains(&window) {
                 continue;
             }
             let Ok(slot) = self.frames.try_reserve() else {
                 break;
             };
+            self.capture_cursor = Some(window);
             let Some(image) = self.host.platform.capture(window)? else {
                 continue;
             };
+            let encoder = self.encoders.get_mut(&window).unwrap();
             if let Some(mut frame) = encoder.update(image, self.compression)? {
                 frame.window = Some(WindowId { value: window });
                 frame.stream = Some(StreamId { value: window });
@@ -642,6 +651,53 @@ mod tests {
             Trust::default(),
             Arc::new(MockPlatform::default()),
         )
+    }
+
+    fn capture_runtime<'a>(
+        host: &'a Host,
+        frames: mpsc::Sender<Body>,
+        windows: &[u64],
+    ) -> Runtime<'a> {
+        Runtime {
+            host,
+            peer: [1; 32],
+            launched: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            encoders: windows
+                .iter()
+                .map(|window| (*window, Encoder::default()))
+                .collect(),
+            capture_cursor: None,
+            paused: BTreeSet::new(),
+            input: InputState::default(),
+            last_clipboard: None,
+            clipboard_enabled: false,
+            frames,
+            qoi: true,
+            input_cap: false,
+            clipboard_cap: false,
+            compression: Compression::None,
+        }
+    }
+
+    #[test]
+    fn capture_rotates_when_first_windows_fill_the_queue() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2, 3]);
+        for (shade, expected) in [(1, vec![1, 2]), (2, vec![3, 1])] {
+            for id in 1..=3 {
+                platform.set_image(id, sra_graphics::Image::new(1, 1, vec![shade; 4])?);
+            }
+            runtime.capture()?;
+            let mut sent = Vec::new();
+            while let Ok(Body::FrameUpdate(frame)) = rx.try_recv() {
+                sent.push(frame.window.unwrap().value);
+            }
+            assert_eq!(sent, expected);
+        }
+        Ok(())
     }
 
     #[test]
