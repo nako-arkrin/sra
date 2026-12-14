@@ -453,9 +453,10 @@ pub unsafe extern "C" fn sra_start_client_trusted(
     unsafe { start_client(handle, address, peer_hex, true, None) }
 }
 
-/// Like `sra_start_client_trusted`, but first asks the Host to resume the session whose 64-digit
-/// hex ID an earlier `connected` event reported. The Host opens a new session if it no longer has
-/// that one; the `connected` event's `resumed` field tells which happened.
+/// Like `sra_start_client` (`allow_pairing`) or `sra_start_client_trusted`, but first asks the Host
+/// to resume the session whose 64-digit hex ID an earlier `connected` event reported. The Host
+/// opens a new session if it no longer has that one; the `connected` event's `resumed` field tells
+/// which happened.
 ///
 /// # Safety
 /// Handle must be live and strings must be NUL-terminated UTF-8.
@@ -465,6 +466,7 @@ pub unsafe extern "C" fn sra_start_client_resume(
     address: *const c_char,
     peer_hex: *const c_char,
     session_hex: *const c_char,
+    allow_pairing: bool,
 ) -> i32 {
     let Some(session) = (unsafe { string(session_hex) }).and_then(parse_id) else {
         return -1;
@@ -472,7 +474,7 @@ pub unsafe extern "C" fn sra_start_client_resume(
     let session = SessionId {
         value: session.to_vec(),
     };
-    unsafe { start_client(handle, address, peer_hex, true, Some(session)) }
+    unsafe { start_client(handle, address, peer_hex, !allow_pairing, Some(session)) }
 }
 
 unsafe fn start_client(

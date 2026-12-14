@@ -533,10 +533,10 @@ final class CoreSession: ObservableObject {
             return
         }
         let result: Int32
-        if explicitly {
+        if let session = resumableSessions.session(for: device.id) {
+            result = sra_start_client_resume(handle, address, device.id, session, explicitly)
+        } else if explicitly {
             result = sra_start_client(handle, address, device.id)
-        } else if let session = resumableSessions.session(for: device.id) {
-            result = sra_start_client_resume(handle, address, device.id, session)
         } else {
             result = sra_start_client_trusted(handle, address, device.id)
         }
