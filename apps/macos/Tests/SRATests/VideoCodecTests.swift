@@ -120,4 +120,21 @@ final class VideoCodecTests: XCTestCase {
         XCTAssertNil(codec.handleRequest("video_decode", body: Data([1, 2, 3])))
         XCTAssertNil(codec.handleRequest("unknown_op", body: Data()))
     }
+
+    func testDecodeRejectsExcessiveNALUCount() {
+        let codec = VideoToolboxCodec()
+        var crafted = Data()
+        crafted.reserveCapacity((VideoToolboxCodec.maxNALUCount + 10) * 4)
+        for _ in 0..<(VideoToolboxCodec.maxNALUCount + 10) {
+            crafted.append(contentsOf: [0x00, 0x00, 0x01, 0x65])
+        }
+        XCTAssertNil(codec.decode(
+            window: 99,
+            width: 64,
+            height: 64,
+            codec: VideoToolboxCodec.codecH264,
+            keyframe: true,
+            bitstream: crafted
+        ))
+    }
 }
