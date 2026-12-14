@@ -88,6 +88,11 @@
 "This preview supports pairing and browsing shared apps." = "此预览版支持配对和浏览共享应用。";
 "Browse apps shared by another Mac." = "浏览其他 Mac 共享的应用。";
 "Sharing Status" = "共享状态";
+"Setup Summary" = "设置摘要";
+"Not needed for this role" = "当前角色无需此权限";
+"Sharing service running" = "共享服务正在运行";
+"Waiting for permission or a network result" = "正在等待授权或网络检查结果";
+"Done" = "完成";
 "SRA Sharing" = "SRA 共享";
 "Sharing Stopped" = "已停止共享";
 "Sharing in Background" = "共享服务正在运行";

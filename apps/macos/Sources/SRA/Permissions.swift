@@ -30,6 +30,16 @@ final class Permissions: ObservableObject {
     @Published private(set) var network: NetworkStatus = .unchecked
     private var browser: NWBrowser?
 
+    var networkLabel: LocalizedStringKey {
+        switch network {
+        case .unchecked: "Not checked"
+        case .checking: "Waiting for permission or a network result"
+        case .unverified: "Permission not verified"
+        case .blocked: "Blocked"
+        case .unavailable: "Unavailable"
+        }
+    }
+
     func refresh() {
         screen = CGPreflightScreenCaptureAccess()
         accessibility = AXIsProcessTrusted()
@@ -111,7 +121,7 @@ struct PermissionSteps: View {
                 Divider().padding(.leading, 48)
             }
             row("Local Network", icon: "network", detail: networkDetail,
-                status: networkLabel, allowed: false, pane: "LocalNetwork",
+                status: permissions.networkLabel, allowed: false, pane: "LocalNetwork",
                 actionLabel: "Open System Settings for Local Network",
                 prepare: permissions.checkNetwork)
         }
@@ -123,16 +133,6 @@ struct PermissionSteps: View {
             return "Allow SRA in System Settings › Privacy & Security › Local Network, then check again."
         }
         return "Allow access in the macOS prompt to find nearby Macs."
-    }
-
-    private var networkLabel: LocalizedStringKey {
-        switch permissions.network {
-        case .unchecked: "Not checked"
-        case .checking: "Checking…"
-        case .unverified: "Permission not verified"
-        case .blocked: "Blocked"
-        case .unavailable: "Unavailable"
-        }
     }
 
     private func row(_ title: LocalizedStringKey, icon: String, detail: LocalizedStringKey,
