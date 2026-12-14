@@ -719,3 +719,219 @@ async fn scenario() -> Result<()> {
     accept.abort();
     Ok(())
 }
+
+struct LoopbackVideoCodec;
+
+impl sra_graphics::VideoEncoder for LoopbackVideoCodec {
+    fn encode(
+        &self,
+        _window: u64,
+        image: &Image,
+        force_keyframe: bool,
+    ) -> Result<sra_graphics::EncodedVideo> {
+        Ok(sra_graphics::EncodedVideo {
+            codec: sra_protocol::VideoCodec::H264,
+            keyframe: force_keyframe,
+            data: image.rgba.clone(),
+        })
+    }
+}
+
+impl sra_graphics::VideoDecoder for LoopbackVideoCodec {
+    fn decode(
+        &self,
+        _window: u64,
+        width: u32,
+        height: u32,
+        video: &sra_protocol::VideoFrame,
+    ) -> Result<Image> {
+        Image::new(width, height, video.data.clone())
+    }
+}
+
+#[tokio::test]
+async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> {
+    let host_key = Identity::generate();
+    let client_key = Identity::generate();
+    let host_trust = Trust::default();
+    let client_trust = Trust::default();
+    let approve: sra_session::Approval = Arc::new(|_| Box::pin(async { true }));
+
+    let platform = Arc::new(MockPlatform::default());
+    platform.add_app("player", "Player");
+    let codec = Arc::new(LoopbackVideoCodec);
+    platform.set_video_encoder(Some(codec.clone()));
+
+    let host = Arc::new(Host::new(host_key.clone(), host_trust, platform.clone()));
+    host.set_policy(
+        client_key.id(),
+        PeerPolicy {
+            apps: AppAccessPolicy::Open,
+            clipboard: false,
+            allow_existing_windows: true,
+            files: false,
+        },
+    );
+
+    let listener = sra_transport::listen((Ipv4Addr::LOCALHOST, 0).into(), &host_key)?;
+    let address = listener.local_addr()?;
+    let serving = host.clone();
+    let host_approve = approve.clone();
+    let accept = tokio::spawn(async move {
+        if let Some(incoming) = listener.accept().await
+            && let Ok(connection) = incoming.await
+        {
+            let _ = serving.serve(connection, host_approve).await;
+        }
+    });
+
+    let endpoint = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
+    let mut client = Client::connect_with_capabilities(
+        &endpoint,
+        address,
+        host_key.id(),
+        &client_key,
+        &client_trust,
+        approve,
+        None,
+        &[
+            sra_protocol::Capability::Qoi,
+            sra_protocol::Capability::Lz4,
+            sra_protocol::Capability::HardwareVideo,
+        ],
+    )
+    .await?;
+    assert!(
+        client
+            .negotiated
+            .capabilities
+            .contains(&(sra_protocol::Capability::HardwareVideo as i32))
+    );
+
+    until(&mut client, |b| matches!(b, Body::SessionReady(_))).await?;
+    client.channels.control.tx.send(launch("player")).await?;
+    let Body::WindowCreate(window) =
+        until(&mut client, |b| matches!(b, Body::WindowCreate(_))).await?
+    else {
+        unreachable!()
+    };
+    let window = window.window.unwrap().value;
+
+    let mut decoder = Decoder::default();
+    // Consume initial 64x64 baseline frame.
+    let Body::FrameUpdate(first) =
+        tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
+    else {
+        panic!("expected baseline frame");
+    };
+    assert_eq!(
+        decoder.apply_with_video(window, &first, Some(codec.as_ref()))?,
+        FrameStatus::Applied
+    );
+
+    // 1. Scroll reuse over QUIC session.
+    let make_doc = |offset: u32| -> Result<Image> {
+        let (w, h) = (256u32, 320u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let wy = y + offset;
+                let line = wy / 16;
+                let seed = line
+                    .wrapping_mul(2654435761)
+                    .wrapping_add(x.wrapping_mul(2246822519));
+                if (wy % 16) < 8 && ((seed >> 16) & 7) < 3 {
+                    let idx = ((y * w + x) * 4) as usize;
+                    rgba[idx..idx + 4].copy_from_slice(&[20, 30, 40, 255]);
+                }
+            }
+        }
+        Image::new(w, h, rgba)
+    };
+    let doc0 = make_doc(0)?;
+    platform.set_image(window, doc0.clone());
+    let Body::FrameUpdate(base) =
+        tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
+    else {
+        panic!("expected resized baseline");
+    };
+    assert!(base.full);
+    assert_eq!(
+        decoder.apply_with_video(window, &base, Some(codec.as_ref()))?,
+        FrameStatus::Applied
+    );
+
+    let doc1 = make_doc(40)?;
+    platform.set_image(window, doc1.clone());
+    let Body::FrameUpdate(scrolled) =
+        tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
+    else {
+        panic!("expected scrolled frame");
+    };
+    assert!(!scrolled.copies.is_empty());
+    assert!(scrolled.video.is_none());
+    assert_eq!(
+        decoder.apply_with_video(window, &scrolled, Some(codec.as_ref()))?,
+        FrameStatus::Applied
+    );
+    assert_eq!(decoder.image().unwrap(), &doc1);
+
+    // 2. Sustained dynamic video -> hardware video frame -> lossless recovery after quiet ticks.
+    let make_video = |phase: u32| -> Result<Image> {
+        let (w, h) = (256u32, 256u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let r = ((x.wrapping_mul(3) + y.wrapping_mul(5) + phase * 37) & 0xff) as u8;
+                let g = ((x.wrapping_mul(7) ^ y.wrapping_mul(11)).wrapping_add(phase * 53) & 0xff)
+                    as u8;
+                let b = ((x.wrapping_mul(13) + y.wrapping_mul(17) + phase * 71) & 0xff) as u8;
+                rgba[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        Image::new(w, h, rgba)
+    };
+    let mut saw_video = false;
+    let mut last_video_image = None;
+    for phase in 1..=5 {
+        let img = make_video(phase)?;
+        platform.set_image(window, img.clone());
+        let Body::FrameUpdate(frame) =
+            tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
+        else {
+            panic!("expected video/delta frame");
+        };
+        if frame.video.is_some() {
+            saw_video = true;
+        }
+        assert_eq!(
+            decoder.apply_with_video(window, &frame, Some(codec.as_ref()))?,
+            FrameStatus::Applied
+        );
+        assert_eq!(decoder.image().unwrap(), &img);
+        last_video_image = Some(img);
+    }
+    assert!(
+        saw_video,
+        "expected hardware video mode during sustained animation"
+    );
+
+    // Leave the window static: host should emit a full lossless recovery frame.
+    let Body::FrameUpdate(recovery) =
+        tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
+    else {
+        panic!("expected lossless recovery frame");
+    };
+    assert!(recovery.full);
+    assert!(recovery.video.is_none());
+    assert_eq!(
+        decoder.apply_with_video(window, &recovery, Some(codec.as_ref()))?,
+        FrameStatus::Applied
+    );
+    assert_eq!(decoder.image().unwrap(), last_video_image.as_ref().unwrap());
+
+    client.close();
+    accept.abort();
+    Ok(())
+}

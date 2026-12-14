@@ -5,22 +5,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use sra_graphics::Encoder;
+use sra_graphics::{Encoder, VideoEncoder};
 use sra_input::InputState;
 use sra_platform_api::{FileAction, HostPlatform, ManagedWindow};
 use sra_protocol::{
     AUDIO_PCM_BYTES, AppId, AppInstanceId, AppList, AppStateChanged, AudioBlock, Body, Capability,
-    ClipboardPermission, ClipboardSync, Compression, Envelope, FilePermission, FileTransfer, FileTransferAction, FileTransferResult, RequestRejected, SessionId,
-    SessionOpen, SessionReady, Stream, StreamId, WindowGeometry, WindowId, WindowParent, WindowRef,
-    WindowTitle, input_event,
+    ClipboardPermission, ClipboardSync, Compression, Envelope, FilePermission, FileTransfer,
+    FileTransferAction, FileTransferResult, RequestRejected, SessionId, SessionOpen, SessionReady,
+    Stream, StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle, input_event,
 };
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_transport::{Channels, Sender};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
-    Approval, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, RECONNECT_GRACE,
-    Trust, auth, exchange, files::FileStaging, valid_clipboard,
+    Approval, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, Trust, auth,
+    exchange, files::FileStaging, valid_clipboard,
 };
 
 const MAX_SHARED_WINDOWS: usize = 8;
@@ -139,6 +139,7 @@ impl Host {
             })
             .await?;
         let (request, support) = tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
+            let has_video = self.platform.video_encoder().is_some();
             let platform_caps = self.platform.capabilities();
             let support = exchange(
                 &mut channels,
@@ -155,7 +156,7 @@ impl Host {
                                 | Capability::WindowContext
                                 | Capability::Audio
                                 | Capability::Files
-                        )
+                        ) || (*cap == Capability::HardwareVideo && has_video)
                     })
                     .collect::<Vec<_>>(),
             )
@@ -231,6 +232,9 @@ impl Host {
             file_staging: FileStaging::new(&id),
             frames,
             qoi: caps(Capability::Qoi),
+            video_encoder: caps(Capability::HardwareVideo)
+                .then(|| self.platform.video_encoder())
+                .flatten(),
             input_cap: caps(Capability::Input),
             clipboard_cap: caps(Capability::Clipboard),
             window_context_cap: caps(Capability::WindowContext),
@@ -399,6 +403,7 @@ struct Runtime<'a> {
     frames: mpsc::Sender<PendingFrame>,
     stale: BTreeMap<u64, Option<Arc<AtomicBool>>>,
     qoi: bool,
+    video_encoder: Option<Arc<dyn VideoEncoder>>,
     input_cap: bool,
     clipboard_cap: bool,
     window_context_cap: bool,
@@ -422,6 +427,11 @@ impl Drop for Runtime<'_> {
             let _ = self.host.platform.audio_blocks(&self.peer, &[]);
         }
         self.release_input();
+        if let Some(video) = &self.video_encoder {
+            for &window in self.encoders.keys() {
+                video.reset(window);
+            }
+        }
     }
 }
 
@@ -839,6 +849,9 @@ impl Runtime<'_> {
                         && let Some(encoder) = self.encoders.get_mut(&window.value)
                     {
                         encoder.resync();
+                        if let Some(video) = &self.video_encoder {
+                            video.reset(window.value);
+                        }
                     }
                 }
             }
@@ -848,6 +861,9 @@ impl Runtime<'_> {
                     && let Some(encoder) = self.encoders.get_mut(&window.value)
                 {
                     encoder.resync();
+                    if let Some(video) = &self.video_encoder {
+                        video.reset(window.value);
+                    }
                 }
             }
             _ => return reject(tx, "message is not supported on the control channel").await,
@@ -970,6 +986,9 @@ impl Runtime<'_> {
         }
         for id in removed {
             self.encoders.remove(&id);
+            if let Some(video) = &self.video_encoder {
+                video.reset(id);
+            }
             self.stale.remove(&id);
             self.paused.remove(&id);
             self.deactivate_input_window(id);
@@ -1082,8 +1101,14 @@ impl Runtime<'_> {
                 continue;
             }
             let encoder = self.encoders.get_mut(&window).unwrap();
+            let video = self.video_encoder.as_deref();
             let frame = image.and_then(|image| {
-                encoder.update(image.context("no captured image")?, self.compression)
+                encoder.update_adaptive(
+                    window,
+                    image.context("no captured image")?,
+                    self.compression,
+                    video,
+                )
             });
             match frame {
                 Ok(Some(mut frame)) => {
@@ -1105,6 +1130,9 @@ impl Runtime<'_> {
                 Ok(None) => {}
                 Err(_) => {
                     encoder.resync();
+                    if let Some(video) = &self.video_encoder {
+                        video.reset(window);
+                    }
                     if !matches!(self.stale.insert(window, None), Some(None)) {
                         slot.send(PendingFrame {
                             body: Body::StreamResync(stream_for(window)),
@@ -1409,6 +1437,7 @@ mod tests {
             file_staging: FileStaging::new(&SessionId { value: vec![1; 32] }),
             frames,
             qoi: true,
+            video_encoder: None,
             input_cap: false,
             clipboard_cap: false,
             window_context_cap: false,

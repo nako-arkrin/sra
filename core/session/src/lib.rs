@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use sra_protocol::{
-    AppList, AudioBlock, Body, CapabilitiesExchange, Capability, SessionId, SessionOpen, SessionResume,
+    AppList, AudioBlock, Body, CapabilitiesExchange, Capability, SessionId, SessionOpen,
+    SessionResume,
 };
 use sra_security::{DeviceId, Identity};
 use sra_transport::Channels;
@@ -66,6 +67,17 @@ impl AudioReceiver {
         Ok(sra_protocol::decode_audio(&self.0.read_datagram().await?))
     }
 }
+
+const DEFAULT_CLIENT_CAPABILITIES: &[Capability] = &[
+    Capability::Qoi,
+    Capability::Lz4,
+    Capability::Zstd,
+    Capability::Input,
+    Capability::Clipboard,
+    Capability::WindowContext,
+    Capability::Audio,
+    Capability::Files,
+];
 impl Client {
     /// Fetch a policy-filtered app list without pairing or negotiating streaming, input, or clipboard.
     pub async fn catalog(
@@ -109,8 +121,41 @@ impl Client {
         approval: Approval,
         resume: Option<SessionId>,
     ) -> Result<Self> {
-        let approval = resume.is_none().then_some(approval);
-        Self::connect_at(endpoint, address, host, identity, trust, approval, resume).await
+        Self::connect_with_capabilities(
+            endpoint,
+            address,
+            host,
+            identity,
+            trust,
+            approval,
+            resume,
+            DEFAULT_CLIENT_CAPABILITIES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_with_capabilities(
+        endpoint: &quinn::Endpoint,
+        address: SocketAddr,
+        host: DeviceId,
+        identity: &Identity,
+        trust: &Trust,
+        approval: Approval,
+        resume: Option<SessionId>,
+        capabilities: &[Capability],
+    ) -> Result<Self> {
+        Self::connect_at(
+            endpoint,
+            address,
+            host,
+            identity,
+            trust,
+            Some(approval),
+            resume,
+            capabilities,
+        )
+        .await
     }
 
     /// Open or resume a session without prompting for pairing on either side.
@@ -122,9 +167,41 @@ impl Client {
         trust: &Trust,
         resume: Option<SessionId>,
     ) -> Result<Self> {
-        Self::connect_at(endpoint, address, host, identity, trust, None, resume).await
+        Self::connect_trusted_with_capabilities(
+            endpoint,
+            address,
+            host,
+            identity,
+            trust,
+            resume,
+            DEFAULT_CLIENT_CAPABILITIES,
+        )
+        .await
     }
 
+    pub async fn connect_trusted_with_capabilities(
+        endpoint: &quinn::Endpoint,
+        address: SocketAddr,
+        host: DeviceId,
+        identity: &Identity,
+        trust: &Trust,
+        resume: Option<SessionId>,
+        capabilities: &[Capability],
+    ) -> Result<Self> {
+        Self::connect_at(
+            endpoint,
+            address,
+            host,
+            identity,
+            trust,
+            None,
+            resume,
+            capabilities,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn connect_at(
         endpoint: &quinn::Endpoint,
         address: SocketAddr,
@@ -133,10 +210,11 @@ impl Client {
         trust: &Trust,
         approval: Option<Approval>,
         resume: Option<SessionId>,
+        capabilities: &[Capability],
     ) -> Result<Self> {
         let open = async { Ok((sra_transport::connect(endpoint, address, host).await?, ())) };
         Ok(
-            Self::connect_via(host, identity, trust, approval, resume, open)
+            Self::connect_via(host, identity, trust, approval, resume, capabilities, open)
                 .await?
                 .0,
         )
@@ -149,6 +227,7 @@ impl Client {
         trust: &Trust,
         approval: Option<Approval>,
         resume: Option<SessionId>,
+        capabilities: &[Capability],
         route: impl Future<Output = Result<(quinn::Connection, T)>>,
     ) -> Result<(Self, T)> {
         let epoch = trust.epoch();
@@ -181,20 +260,7 @@ impl Client {
                 return Err(NotPaired.into());
             }
             auth?;
-            let negotiated = exchange(
-                &mut channels,
-                &[
-                    Capability::Qoi,
-                    Capability::Lz4,
-                    Capability::Zstd,
-                    Capability::Input,
-                    Capability::Clipboard,
-                    Capability::WindowContext,
-                    Capability::Audio,
-                    Capability::Files,
-                ],
-            )
-            .await?;
+            let negotiated = exchange(&mut channels, capabilities).await?;
             let request = if let Some(session) = resume {
                 Body::SessionResume(SessionResume {
                     session: Some(session),

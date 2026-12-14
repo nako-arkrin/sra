@@ -68,6 +68,7 @@ private final class EventContext {
     let generation: UUID
     let frames = RemoteFrameInbox()
     let audio = RemoteAudioInbox()
+    let videoCodec = VideoToolboxCodec()
 
     init(_ session: CoreSession, generation: UUID) {
         self.session = session
@@ -278,6 +279,21 @@ final class CoreSession: ObservableObject {
                     }
                 }
             }
+            if Self.experimentalRemoteWindows && VideoToolboxCodec.isAvailable {
+                _ = sra_set_video_decoder(handle, { context, op, opSize, body, bodySize, reply, replyContext in
+                    guard let context, let op, let body, opSize <= 128,
+                          bodySize <= VideoToolboxCodec.maxDecodeRequestBytes else { return -1 }
+                    let eventContext = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
+                    let operation = String(decoding: UnsafeBufferPointer(start: op, count: Int(opSize)), as: UTF8.self)
+                    let request = Data(bytes: body, count: Int(bodySize))
+                    guard let bytes = eventContext.videoCodec.handleRequest(operation, body: request) else { return -1 }
+                    if bytes.isEmpty { return 0 }
+                    guard let reply else { return -1 }
+                    return bytes.withUnsafeBytes {
+                        reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count))
+                    }
+                }, context)
+            }
             publishPaired()
             if role?.hosts == true { startHost(handle, context: context) }
             if connects { _ = sra_discover(handle, 1_500) }
@@ -305,10 +321,22 @@ final class CoreSession: ObservableObject {
             return sra_peer_is_trusted(handle, peer)
         })
         let result = sra_start_host(handle, 0, name, { context, op, opSize, body, bodySize, reply, replyContext in
-            guard let context, let op, let body, opSize <= 128, bodySize <= 64 * 1024,
+            guard let context, let op, let body, opSize <= 128,
                   !Thread.isMainThread else { return -1 }
             let eventContext = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
             let operation = String(decoding: UnsafeBufferPointer(start: op, count: Int(opSize)), as: UTF8.self)
+            if operation == "video_encode" || operation == "video_reset" {
+                let maxSize = operation == "video_encode" ? VideoToolboxCodec.maxEncodeRequestBytes : 64 * 1024
+                guard bodySize <= maxSize else { return -1 }
+                let request = Data(bytes: body, count: Int(bodySize))
+                guard let bytes = eventContext.videoCodec.handleRequest(operation, body: request) else { return -1 }
+                if bytes.isEmpty { return 0 }
+                guard let reply else { return -1 }
+                return bytes.withUnsafeBytes {
+                    reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count))
+                }
+            }
+            guard bodySize <= 64 * 1024 else { return -1 }
             let request = Data(bytes: body, count: Int(bodySize))
             let response = PlatformResponse()
             Task { @MainActor in
@@ -492,7 +520,7 @@ final class CoreSession: ObservableObject {
     }
 
     func openFile(_ url: URL, with app: RemoteApp) {
-        guard connected == app.device.id, applications.contains(app) else { return }
+        guard connected == app.device.id, activeApplications.contains(app) else { return }
         guard filesAllowed else {
             error = Self.fileTransferError("file_sharing_disabled")
             return
@@ -699,7 +727,7 @@ final class CoreSession: ObservableObject {
     private func proxyEvent(_ message: ProxyMessage, appID: String) {
         if message.kind == .dropFiles, let drop = message.fileDrop {
             if message.id == 0 {
-                if let app = applications.first(where: { $0.id == appID }) {
+                if let app = activeApplications.first(where: { $0.id == appID }) {
                     for path in drop.paths {
                         openFile(URL(fileURLWithPath: path), with: app)
                     }

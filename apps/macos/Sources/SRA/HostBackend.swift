@@ -79,7 +79,10 @@ final class MacHostBackend {
         }
         switch operation {
         case "capabilities":
-            return Data((screenRecordingAllowed() ? #"["Qoi","Lz4","Input","WindowContext","Files","Audio"]"# : #"["Qoi","Lz4","Input","WindowContext","Files"]"#).utf8)
+            var capabilities = ["Qoi", "Lz4", "Input", "WindowContext", "Files"]
+            if screenRecordingAllowed() { capabilities.append("Audio") }
+            if VideoToolboxCodec.isAvailable { capabilities.append("HardwareVideo") }
+            return (try? JSONEncoder().encode(capabilities)) ?? Data()
         case "audio": return audioBlocks(body)
         case "remote_input_allowed":
             return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)

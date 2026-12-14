@@ -8,10 +8,11 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sra_graphics::{Decoder, FrameStatus};
+use sra_graphics::{Decoder, FrameStatus, VideoDecoder};
 use sra_protocol::{
-    AppId, AppLaunch, AppList, AudioSubscription, Body, Capability, ClipboardSync, FileTransfer, FileTransferAction, FileTransferResult, FrameUpdate,
-    InputEvent, SessionId, Stream, WindowId, WindowRef,
+    AppId, AppLaunch, AppList, AudioSubscription, Body, Capability, ClipboardSync, FileTransfer,
+    FileTransferAction, FileTransferResult, FrameUpdate, InputEvent, SessionId, Stream, WindowId,
+    WindowRef,
 };
 use sra_relay::Relay;
 use sra_security::{DeviceId, Identity};
@@ -50,7 +51,9 @@ pub(crate) enum Command {
     Clipboard {
         text: String,
     },
-    Audio { enabled: bool },
+    Audio {
+        enabled: bool,
+    },
     SendFile {
         transfer_id: u64,
         path: String,
@@ -129,6 +132,7 @@ pub(crate) struct Node {
     pub trust: Trust,
     pub approval: Option<Approval>,
     pub callbacks: Callbacks,
+    pub video_decoder: Option<Arc<dyn VideoDecoder>>,
     pub addresses: network::Addresses,
     pub relay: Option<Relay>,
     pub host: DeviceId,
@@ -137,6 +141,23 @@ pub(crate) struct Node {
 }
 
 impl Node {
+    fn capabilities(&self) -> Vec<Capability> {
+        let mut caps = vec![
+            Capability::Qoi,
+            Capability::Lz4,
+            Capability::Zstd,
+            Capability::Input,
+            Capability::Clipboard,
+            Capability::WindowContext,
+            Capability::Audio,
+            Capability::Files,
+        ];
+        if self.video_decoder.is_some() {
+            caps.push(Capability::HardwareVideo);
+        }
+        caps
+    }
+
     async fn connect(&self, resume: Option<SessionId>) -> Result<(Client, network::Path)> {
         Client::connect_via(
             self.host,
@@ -144,11 +165,11 @@ impl Node {
             &self.trust,
             self.approval.clone(),
             resume,
+            &self.capabilities(),
             network::connect(&self.addresses, self.relay, &self.identity, self.host),
         )
         .await
     }
-
     pub async fn run(&self, mut commands: CommandReceiver) -> Result<()> {
         let mut requested = self.resume.clone().filter(|_| self.approval.is_none());
         let (mut client, mut path) = tokio::select! {
@@ -261,6 +282,9 @@ impl Node {
                                     audio_sequences.remove(&instance);
                                     self.callbacks.audio(instance, &[]);
                                 }
+                                if let Some(video) = &self.video_decoder {
+                                    video.reset(id.value);
+                                }
                             }
                         }
                         Body::ClipboardPermission(permission) => clipboard_allowed = permission.allowed,
@@ -274,6 +298,9 @@ impl Node {
                         Body::StreamResync(stream) => {
                             if let Some(id) = stream.window {
                                 pending.remove(&id.value);
+                                if let Some(video) = &self.video_decoder {
+                                    video.reset(id.value);
+                                }
                             }
                             self.callbacks.event("protocol", serde_json::to_value(Body::StreamResync(stream))?);
                             continue;
@@ -485,12 +512,14 @@ impl Node {
         decoder: &mut Decoder,
         control: &mut sra_transport::Sender,
     ) -> Result<()> {
-        match decoder.apply(&frame)? {
-            FrameStatus::Applied => self
-                .callbacks
-                .frame(frame.window.unwrap().value, decoder.image().unwrap()),
+        let window_id = frame.window.unwrap().value;
+        match decoder.apply_with_video(window_id, &frame, self.video_decoder.as_deref())? {
+            FrameStatus::Applied => self.callbacks.frame(window_id, decoder.image().unwrap()),
             FrameStatus::Stale => {}
             FrameStatus::Resync => {
+                if let Some(video) = &self.video_decoder {
+                    video.reset(window_id);
+                }
                 control
                     .send(Body::StreamResync(Stream {
                         window: frame.window,

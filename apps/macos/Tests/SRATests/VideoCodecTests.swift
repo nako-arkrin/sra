@@ -1,0 +1,123 @@
+import Foundation
+import XCTest
+@testable import SRA
+
+final class VideoCodecTests: XCTestCase {
+    private func makeColorFrame(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> Data {
+        var data = Data(count: width * height * 4)
+        data.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<(width * height) {
+                let idx = i * 4
+                ptr[idx] = r
+                ptr[idx + 1] = g
+                ptr[idx + 2] = b
+                ptr[idx + 3] = 255
+            }
+        }
+        return data
+    }
+
+    func testVideoToolboxRoundTripKeyframeAndDelta() throws {
+        guard VideoToolboxCodec.isAvailable else {
+            throw XCTSkip("VideoToolbox hardware/software H.264 codec unavailable in this environment")
+        }
+        let codec = VideoToolboxCodec()
+        let width = 128
+        let height = 128
+        let first = makeColorFrame(width: width, height: height, r: 220, g: 40, b: 60)
+        let second = makeColorFrame(width: width, height: height, r: 40, g: 180, b: 220)
+
+        let encoded1 = try XCTUnwrap(codec.encode(
+            window: 7,
+            width: width,
+            height: height,
+            forceKeyframe: true,
+            rgba: first
+        ))
+        XCTAssertEqual(encoded1.codec, VideoToolboxCodec.codecH264)
+        XCTAssertTrue(encoded1.keyframe)
+        XCTAssertGreaterThan(encoded1.data.count, 4)
+
+        let decoded1 = try XCTUnwrap(codec.decode(
+            window: 7,
+            width: width,
+            height: height,
+            codec: encoded1.codec,
+            keyframe: encoded1.keyframe,
+            bitstream: encoded1.data
+        ))
+        XCTAssertEqual(decoded1.count, width * height * 4)
+        // Center pixel should be close to red-ish (220, 40, 60) within H.264 YUV conversion tolerance.
+        let center = ((height / 2) * width + (width / 2)) * 4
+        XCTAssertGreaterThan(Int(decoded1[center]), 170)
+        XCTAssertLessThan(Int(decoded1[center + 1]), 90)
+        XCTAssertLessThan(Int(decoded1[center + 2]), 110)
+
+        let encoded2 = try XCTUnwrap(codec.encode(
+            window: 7,
+            width: width,
+            height: height,
+            forceKeyframe: false,
+            rgba: second
+        ))
+        let decoded2 = try XCTUnwrap(codec.decode(
+            window: 7,
+            width: width,
+            height: height,
+            codec: encoded2.codec,
+            keyframe: encoded2.keyframe,
+            bitstream: encoded2.data
+        ))
+        XCTAssertEqual(decoded2.count, width * height * 4)
+        XCTAssertLessThan(Int(decoded2[center]), 95)
+        XCTAssertGreaterThan(Int(decoded2[center + 1]), 130)
+        XCTAssertGreaterThan(Int(decoded2[center + 2]), 170)
+
+        codec.resetAll()
+    }
+
+    func testBinaryRequestBridgeRoundTripAndMalformedRejection() throws {
+        guard VideoToolboxCodec.isAvailable else {
+            throw XCTSkip("VideoToolbox codec unavailable in this environment")
+        }
+        let codec = VideoToolboxCodec()
+        let width: UInt32 = 64
+        let height: UInt32 = 64
+        let rgba = makeColorFrame(width: Int(width), height: Int(height), r: 50, g: 200, b: 80)
+
+        var encodeReq = Data()
+        var windowBE = UInt64(42).bigEndian
+        var widthBE = width.bigEndian
+        var heightBE = height.bigEndian
+        encodeReq.append(Data(bytes: &windowBE, count: 8))
+        encodeReq.append(Data(bytes: &widthBE, count: 4))
+        encodeReq.append(Data(bytes: &heightBE, count: 4))
+        encodeReq.append(1) // force_keyframe
+        encodeReq.append(rgba)
+
+        let encodedReply = try XCTUnwrap(codec.handleRequest("video_encode", body: encodeReq))
+        XCTAssertGreaterThan(encodedReply.count, 2)
+
+        var decodeReq = Data()
+        decodeReq.append(Data(bytes: &windowBE, count: 8))
+        decodeReq.append(Data(bytes: &widthBE, count: 4))
+        decodeReq.append(Data(bytes: &heightBE, count: 4))
+        decodeReq.append(encodedReply[0]) // codec
+        decodeReq.append(encodedReply[1]) // keyframe
+        decodeReq.append(encodedReply.subdata(in: 2..<encodedReply.count))
+
+        let decodedReply = try XCTUnwrap(codec.handleRequest("video_decode", body: decodeReq))
+        XCTAssertEqual(decodedReply.count, 8 + Int(width) * Int(height) * 4)
+
+        // Reset calls succeed cleanly.
+        let windowJSON = Data("42".utf8)
+        XCTAssertEqual(codec.handleRequest("video_reset", body: windowJSON), Data())
+        XCTAssertEqual(codec.handleRequest("video_decode_reset", body: windowJSON), Data())
+
+        // Malformed / truncated requests fail safely.
+        XCTAssertNil(codec.handleRequest("video_encode", body: Data([1, 2, 3])))
+        XCTAssertNil(codec.handleRequest("video_decode", body: Data([1, 2, 3])))
+        XCTAssertNil(codec.handleRequest("unknown_op", body: Data()))
+    }
+}

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sra_discovery::Discovery;
+use sra_graphics::VideoDecoder;
 use sra_platform_api::{HostPlatform, MockPlatform};
 use sra_protocol::SessionId;
 use sra_relay::{Bridges, Relay};
@@ -57,6 +58,7 @@ pub struct SraHandle {
     host: Mutex<Option<HostService>>,
     next_host: AtomicU64,
     client: Mutex<Option<client::Commands>>,
+    video_decoder: Mutex<Option<Arc<dyn VideoDecoder>>>,
     approval: Arc<Approvals>,
     relay: Mutex<Option<Relay>>,
 }
@@ -232,6 +234,7 @@ pub unsafe extern "C" fn sra_create(
         host: Mutex::default(),
         next_host: AtomicU64::new(1),
         client: Mutex::default(),
+        video_decoder: Mutex::default(),
         approval: Arc::default(),
         relay: Mutex::default(),
     }))
@@ -482,6 +485,30 @@ pub unsafe extern "C" fn sra_discover(handle: *const SraHandle, timeout_ms: u32)
     0
 }
 
+/// Register or clear a native hardware video decoder callback for outgoing client sessions.
+///
+/// # Safety
+/// Handle must be live. Decoder callback context must remain valid until cleared or sra_destroy
+/// returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_set_video_decoder(
+    handle: *const SraHandle,
+    callback: SraPlatformCallback,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let decoder = callback.map(|_| {
+        Arc::new(platform::NativeVideoDecoder::new(
+            callback,
+            context as usize,
+        )) as Arc<dyn VideoDecoder>
+    });
+    *handle.video_decoder.lock().unwrap() = decoder;
+    0
+}
+
 /// Start a client connection to a discovered or pinned host; negotiate or prompt for pairing.
 ///
 /// # Safety
@@ -632,7 +659,15 @@ pub unsafe extern "C" fn sra_start_client_network(
     addresses_json: *const c_char,
     trusted_only: bool,
 ) -> i32 {
-    unsafe { sra_start_client_network_resume(handle, peer_hex, addresses_json, trusted_only, std::ptr::null()) }
+    unsafe {
+        sra_start_client_network_resume(
+            handle,
+            peer_hex,
+            addresses_json,
+            trusted_only,
+            std::ptr::null(),
+        )
+    }
 }
 
 /// Start a network connection and request a saved session when the peer is trusted.
@@ -663,8 +698,12 @@ pub unsafe extern "C" fn sra_start_client_network_resume(
     let resume = if session_hex.is_null() {
         None
     } else {
-        let Some(session) = (unsafe { string(session_hex) }).and_then(parse_id) else { return -1; };
-        Some(SessionId { value: session.to_vec() })
+        let Some(session) = (unsafe { string(session_hex) }).and_then(parse_id) else {
+            return -1;
+        };
+        Some(SessionId {
+            value: session.to_vec(),
+        })
     };
     start_client(handle, peer, addresses, trusted_only, resume)
 }
@@ -728,6 +767,7 @@ fn start_client(
         },
         addresses,
         relay,
+        video_decoder: handle.video_decoder.lock().unwrap().clone(),
         host,
         resume,
     };
