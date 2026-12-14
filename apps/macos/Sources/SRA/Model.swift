@@ -159,7 +159,9 @@ struct RemoteApp: Identifiable, Equatable {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var installed: [InstalledApp] = []
+    @Published var installed: [InstalledApp] = [] {
+        didSet { rememberSelectedApps() }
+    }
     @Published var sharing: SharingMode {
         didSet {
             defaults.set(sharing.rawValue, forKey: "sharingMode")
@@ -169,6 +171,7 @@ final class AppModel: ObservableObject {
     @Published var selected: Set<String> {
         didSet {
             defaults.set(selected.sorted(), forKey: "selectedApps")
+            rememberSelectedApps()
             core.updateHostPolicies()
         }
     }
@@ -180,11 +183,28 @@ final class AppModel: ObservableObject {
     }
 
     private let defaults: UserDefaults
+    private var selectedAppNames: [String: String]
     let core: CoreSession
     private var scanTask: Task<Void, Never>?
 
     var policy: HostPolicy {
         HostPolicy(mode: sharing, selected: selected, openWindowPeers: openWindowPeers)
+    }
+
+    var unavailableSelections: [(id: String, name: String)] {
+        InstalledApp.unavailableSelection(selected, in: installed).sorted().map { id in
+            (id, selectedAppNames[id] ?? String(localized: "Application · \(String(id.prefix(8)))"))
+        }
+    }
+
+    private func rememberSelectedApps() {
+        var names = selectedAppNames.filter { selected.contains($0.key) }
+        for app in installed where selected.contains(app.id) {
+            names[app.id] = "\(app.name) · \(app.url.path)"
+        }
+        guard names != selectedAppNames else { return }
+        selectedAppNames = names
+        defaults.set(names, forKey: "selectedAppNames")
     }
 
     func trusts(_ peer: AuthenticatedPeer) -> Bool {
@@ -199,6 +219,7 @@ final class AppModel: ObservableObject {
         core = CoreSession(profile: profile, name: name.isEmpty ? "Mac" : name, defaults: defaults)
         sharing = defaults.string(forKey: "sharingMode").flatMap(SharingMode.init(rawValue:)) ?? .selected
         selected = Set(defaults.stringArray(forKey: "selectedApps") ?? [])
+        selectedAppNames = defaults.dictionary(forKey: "selectedAppNames") as? [String: String] ?? [:]
         openWindowPeers = Set(defaults.stringArray(forKey: "openWindowPeers") ?? [])
         core.model = self
     }
