@@ -94,6 +94,8 @@ pub(crate) struct Node {
     pub addresses: network::Addresses,
     pub relay: Option<Relay>,
     pub host: DeviceId,
+    /// A session from an earlier connection to this Host, resumed with trust only.
+    pub resume: Option<SessionId>,
 }
 
 impl Node {
@@ -110,8 +112,9 @@ impl Node {
     }
 
     pub async fn run(&self, mut commands: CommandReceiver) -> Result<()> {
+        let mut requested = self.resume.clone().filter(|_| self.approval.is_none());
         let (mut client, mut path) = tokio::select! {
-            result = self.connect(None) => result?,
+            result = self.connect(requested.clone()) => result?,
             _ = commands.disconnect.changed() => {
                 self.callbacks.event("disconnected", Value::Null);
                 return Ok(());
@@ -121,7 +124,9 @@ impl Node {
             commands.set_connected(true);
             self.callbacks.event(
                 "connected",
-                json!({ "capabilities": client.negotiated, "path": path.kind }),
+                json!({ "capabilities": client.negotiated, "path": path.kind,
+                    "session": hex::encode(&client.session.value),
+                    "resumed": requested.as_ref() == Some(&client.session), }),
             );
             let outcome = tokio::select! {
                 result = self.interact(&mut client, &mut commands) => result,
@@ -133,6 +138,7 @@ impl Node {
                 break;
             };
             let session = client.session.clone();
+            requested = Some(session.clone());
             self.callbacks.event(
                 "reconnecting",
                 json!({ "seconds": RECONNECT_GRACE.as_secs(), "reason": error.to_string() }),
