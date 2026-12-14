@@ -1,0 +1,12 @@
+[package]
+name = "sra-platform-api"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+sra-protocol.workspace = true
+sra-input.workspace = true
+sra-graphics.workspace = true

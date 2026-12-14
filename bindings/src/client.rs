@@ -1,0 +1,220 @@
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sra_graphics::{Decoder, FrameStatus};
+use sra_protocol::{
+    AppId, AppLaunch, AppList, Body, ClipboardSync, FrameUpdate, InputEvent, Stream, WindowId,
+    WindowRef,
+};
+use sra_security::{DeviceId, Identity};
+use sra_session::{Approval, Client, RECONNECT_GRACE, Trust};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use crate::Callbacks;
+
+#[derive(Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub(crate) enum Command {
+    ListApps,
+    Launch { app: String },
+    Minimize { window: u64 },
+    Restore { window: u64 },
+    Focus { window: u64 },
+    Input { event: InputEvent },
+    Clipboard { text: String },
+    Disconnect,
+}
+
+pub(crate) struct Node {
+    pub identity: Identity,
+    pub trust: Trust,
+    pub approval: Approval,
+    pub callbacks: Callbacks,
+    pub address: SocketAddr,
+    pub host: DeviceId,
+}
+
+impl Node {
+    pub async fn run(&self, mut commands: mpsc::Receiver<Command>) -> Result<()> {
+        let bind = if self.address.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let endpoint = sra_transport::client(bind)?;
+        let mut client = tokio::select! {
+            result = Client::connect(&endpoint, self.address, self.host, &self.identity, &self.trust, self.approval.clone(), None) => result?,
+            _ = until_disconnect(&mut commands) => {
+                self.callbacks.event("disconnected", Value::Null);
+                return Ok(());
+            }
+        };
+        loop {
+            self.callbacks
+                .event("connected", json!({ "capabilities": client.negotiated }));
+            let outcome = self.interact(&mut client, &mut commands).await;
+            client.close();
+            let Err(error) = outcome else {
+                break;
+            };
+            let session = client.session.clone();
+            self.callbacks.event(
+                "reconnecting",
+                json!({ "seconds": RECONNECT_GRACE.as_secs(), "reason": error.to_string() }),
+            );
+            let deadline = Instant::now() + RECONNECT_GRACE;
+            let approval: Approval = Arc::new(|_| Box::pin(async { false }));
+            let recover = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let wait = Duration::from_secs(2)
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    let attempt = Client::connect(
+                        &endpoint,
+                        self.address,
+                        self.host,
+                        &self.identity,
+                        &self.trust,
+                        approval.clone(),
+                        Some(session.clone()),
+                    );
+                    if let Ok(Ok(client)) = tokio::time::timeout(wait, attempt).await {
+                        return client;
+                    }
+                }
+            };
+            client = tokio::select! {
+                result = tokio::time::timeout_at(deadline, recover) => {
+                    match result { Ok(client) => client, Err(_) => break }
+                },
+                _ = until_disconnect(&mut commands) => break,
+            };
+        }
+        self.callbacks.event("disconnected", Value::Null);
+        Ok(())
+    }
+
+    async fn interact(
+        &self,
+        client: &mut Client,
+        commands: &mut mpsc::Receiver<Command>,
+    ) -> Result<()> {
+        let mut windows = BTreeMap::<u64, Decoder>::new();
+        let mut pending = BTreeMap::<u64, FrameUpdate>::new();
+        let mut clipboard_allowed = false;
+        let channels = &mut client.channels;
+        loop {
+            tokio::select! {
+                biased;
+                event = channels.control.rx.receive() => {
+                    let event = event?;
+                    self.callbacks.event("protocol", serde_json::to_value(&event)?);
+                    match event {
+                        Body::WindowCreate(window) => {
+                            if let Some(id) = window.window {
+                                ensure!(windows.contains_key(&id.value) || windows.len() < 8, "too many incoming windows");
+                                let decoder = windows.entry(id.value).or_default();
+                                if let Some(frame) = pending.remove(&id.value) {
+                                    self.frame(frame, decoder, &mut channels.control.tx).await?;
+                                }
+                            }
+                        }
+                        Body::WindowDestroy(window) => {
+                            if let Some(id) = window.window {
+                                windows.remove(&id.value);
+                                pending.remove(&id.value);
+                            }
+                        }
+                        Body::ClipboardPermission(permission) => clipboard_allowed = permission.allowed,
+                        _ => {}
+                    }
+                }
+                event = channels.graphics.rx.receive() => {
+                    let (Body::FrameUpdate(frame) | Body::RegionUpdate(frame)) = event? else {
+                        anyhow::bail!("unexpected graphics message");
+                    };
+                    let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
+                    if let Some(decoder) = windows.get_mut(&id) {
+                        self.frame(frame, decoder, &mut channels.control.tx).await?;
+                    } else if pending.len() < 2 {
+                        pending.entry(id).or_insert(frame);
+                    }
+                }
+                event = channels.clipboard.rx.receive() => {
+                    let Body::ClipboardSync(content) = event? else { anyhow::bail!("unexpected clipboard message"); };
+                    if clipboard_allowed && content.mime == "text/plain" && content.data.len() <= 1024 * 1024 {
+                        self.callbacks.event("clipboard", json!(String::from_utf8(content.data)?));
+                    }
+                }
+                command = commands.recv() => {
+                    let Some(command) = command else { return Ok(()); };
+                    let control = &mut channels.control.tx;
+                    match command {
+                        Command::ListApps => control.send(Body::AppList(AppList::default())).await?,
+                        Command::Launch { app } => control.send(Body::AppLaunch(AppLaunch { app: Some(AppId { value: app }) })).await?,
+                        Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
+                        Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
+                        Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,
+                        Command::Input { event } => match sra_input::validate(&event) {
+                            Ok(()) => channels.input.tx.send(Body::InputEvent(event)).await?,
+                            Err(error) => self.callbacks.error(error),
+                        },
+                        Command::Clipboard { text } => {
+                            if !clipboard_allowed {
+                                self.callbacks.error("clipboard sharing is off");
+                            } else if text.len() <= 1024 * 1024 {
+                                channels.clipboard.tx.send(Body::ClipboardSync(ClipboardSync { mime: "text/plain".into(), data: text.into_bytes() })).await?;
+                            } else {
+                                self.callbacks.error("clipboard text exceeds limit");
+                            }
+                        }
+                        Command::Disconnect => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn frame(
+        &self,
+        frame: FrameUpdate,
+        decoder: &mut Decoder,
+        control: &mut sra_transport::Sender,
+    ) -> Result<()> {
+        match decoder.apply(&frame)? {
+            FrameStatus::Applied => self
+                .callbacks
+                .frame(frame.window.unwrap().value, decoder.image().unwrap()),
+            FrameStatus::Stale => {}
+            FrameStatus::Resync => {
+                control
+                    .send(Body::StreamResync(Stream {
+                        window: frame.window,
+                        stream: frame.stream,
+                    }))
+                    .await?
+            }
+        }
+        Ok(())
+    }
+}
+
+fn window_ref(window: u64) -> WindowRef {
+    WindowRef {
+        window: Some(WindowId { value: window }),
+    }
+}
+
+async fn until_disconnect(commands: &mut mpsc::Receiver<Command>) {
+    while let Some(command) = commands.recv().await {
+        if matches!(command, Command::Disconnect) {
+            break;
+        }
+    }
+}
