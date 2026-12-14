@@ -11,6 +11,7 @@ struct SRAApp: App {
     @AppStorage("backgroundSharingNoticeSeen") private var backgroundSharingNoticeSeen = false
     @StateObject private var model: AppModel
     @StateObject private var permissions = Permissions()
+    @State private var showReadiness = false
     @FocusedValue(\.findApplications) private var findApplications
 
     init() {
@@ -33,10 +34,12 @@ struct SRAApp: App {
         Window("Seamless Remote Applications", id: "launcher") {
             Group {
                 if setupComplete {
-                    Launcher(model: model, core: model.core, permissions: permissions, role: role)
+                    Launcher(model: model, core: model.core, permissions: permissions, role: role,
+                             sharingPaused: sharingPaused, showReadiness: $showReadiness)
                 } else {
                     Onboarding(model: model, permissions: permissions, role: $role, sharing: $model.sharing, savedStep: $onboardingStep) {
                         setupComplete = true
+                        showReadiness = role.connects
                     }
                 }
             }

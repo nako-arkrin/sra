@@ -10,6 +10,8 @@ struct Launcher: View {
     @ObservedObject var core: CoreSession
     @ObservedObject var permissions: Permissions
     let role: DeviceRole
+    let sharingPaused: Bool
+    @Binding var showReadiness: Bool
     @State private var selection: String? = ""
     @State private var query = ""
     @State private var searchVisible = false
@@ -37,18 +39,42 @@ struct Launcher: View {
         } message: {
             Text(core.error ?? "")
         }
+        .sheet(isPresented: $showReadiness) {
+            VStack(alignment: .trailing) {
+                readinessSummary
+                Button("Done") { showReadiness = false }
+                    .keyboardShortcut(.defaultAction)
+                    .padding([.bottom, .trailing])
+            }
+            .frame(width: 510, height: 480)
+        }
     }
 
     private var hostStatus: some View {
+        readinessSummary
+    }
+
+    private var readinessSummary: some View {
         Form {
             Section {
-                LabeledContent("Status") { Text(core.hosting ? "Online" : "Offline") }
-                LabeledContent("Share") { Text(model.sharing.title) }
-                LabeledContent("Shared Apps") {
-                    Text(model.installed.filter { model.policy.shares($0.id) }.count, format: .number)
+                LabeledContent("Screen Recording") {
+                    Text(role.hosts ? (permissions.screen ? "Allowed" : "Not granted") : "Not needed for this role")
                 }
+                LabeledContent("Accessibility") {
+                    Text(role.hosts ? (permissions.accessibility ? "Allowed" : "Not granted") : "Not needed for this role")
+                }
+                LabeledContent("Local Network") { Text(permissions.networkLabel) }
             } header: {
-                Text("Sharing Status").font(.title2).accessibilityAddTraits(.isHeader)
+                Text("Setup Summary").font(.title2).accessibilityAddTraits(.isHeader)
+            }
+            if role.hosts {
+                Section("Sharing Status") {
+                    LabeledContent("Status") { Text(sharingPaused ? "Sharing Stopped" : core.hosting ? "Sharing service running" : "Offline") }
+                    LabeledContent("Share") { Text(model.sharing.title) }
+                    LabeledContent("Shared Apps") {
+                        Text(model.installed.filter { model.policy.shares($0.id) }.count, format: .number)
+                    }
+                }
             }
             Section("Paired Devices") {
                 if core.paired.isEmpty { Text("No paired devices").foregroundStyle(.secondary) }
@@ -56,9 +82,14 @@ struct Launcher: View {
                     Label(device.name, systemImage: "desktopcomputer")
                 }
             }
-            SettingsLink { Label("Settings", systemImage: "gearshape") }
+            HStack {
+                Button("Check Local Network", action: permissions.checkNetwork)
+                SettingsLink { Label("Settings", systemImage: "gearshape") }
+            }
         }
         .formStyle(.grouped)
+        .onAppear { permissions.refresh() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in permissions.refresh() }
     }
 
     private var clientLauncher: some View {
@@ -100,6 +131,13 @@ struct Launcher: View {
                     Text("Browse apps shared by another Mac.").foregroundStyle(.secondary)
                 }
                 .padding(24)
+                .toolbar {
+                    ToolbarItem {
+                        Button { showReadiness = true } label: {
+                            Label("Setup Summary", systemImage: "checklist")
+                        }
+                    }
+                }
 
                 if let active = core.connected ?? core.connecting {
                     HStack {
