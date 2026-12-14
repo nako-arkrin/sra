@@ -20,6 +20,17 @@ pub struct LaunchResult {
     pub created_windows: BTreeSet<u64>,
 }
 
+#[derive(Debug)]
+pub struct ScreenRecordingDenied;
+
+impl std::fmt::Display for ScreenRecordingDenied {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("screen recording not authorized")
+    }
+}
+
+impl std::error::Error for ScreenRecordingDenied {}
+
 pub trait WindowCapture: Send + Sync {
     fn capture(&self, window: u64) -> Result<Option<Image>>;
 }
@@ -118,6 +129,7 @@ struct Memory {
     input: Vec<InputEvent>,
     resets: Vec<InputState>,
     local_input: bool,
+    screen_recording_denied: bool,
     next: u64,
 }
 
@@ -143,6 +155,24 @@ impl MockPlatform {
 
     pub fn set_image(&self, window: u64, image: Image) {
         self.0.lock().unwrap().images.insert(window, image);
+    }
+
+    pub fn set_screen_recording_denied(&self, denied: bool) {
+        self.0.lock().unwrap().screen_recording_denied = denied;
+    }
+
+    pub fn resize_window(&self, window: u64, width: u32, height: u32) {
+        if let Some(bounds) = self
+            .0
+            .lock()
+            .unwrap()
+            .windows
+            .get_mut(&window)
+            .and_then(|entry| entry.window.bounds.as_mut())
+        {
+            bounds.width = width;
+            bounds.height = height;
+        }
     }
 }
 
@@ -171,6 +201,9 @@ impl AppLauncher for MockPlatform {
     fn launch(&self, app: &AppId) -> Result<LaunchResult> {
         use sra_protocol::{AppInstanceId, WindowId};
         let mut state = self.0.lock().unwrap();
+        if state.screen_recording_denied {
+            return Err(ScreenRecordingDenied.into());
+        }
         let title = state.apps.get(&app.value).context("unknown app")?.clone();
         state.next += 1;
         let id = state.next;
@@ -184,6 +217,7 @@ impl AppLauncher for MockPlatform {
                     instance: Some(AppInstanceId { value: id }),
                     parent: None,
                     title,
+                    app: None,
                     bounds: Some(Rect {
                         x: 0,
                         y: 0,

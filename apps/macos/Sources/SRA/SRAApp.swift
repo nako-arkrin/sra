@@ -2,6 +2,19 @@ import AppKit
 import SwiftUI
 
 @main
+enum SRAEntry {
+    @MainActor static func main() {
+        #if DEBUG
+        switch CommandLine.arguments.dropFirst().first {
+        case "--sra-proxy-helper": RemoteProxyHelper.run(); return
+        case "--sra-simulated-proxy": SimulatedProxy.run(); return
+        default: break
+        }
+        #endif
+        SRAApp.main()
+    }
+}
+
 struct SRAApp: App {
     @NSApplicationDelegateAdaptor(SRAApplicationDelegate.self) private var appDelegate
     @AppStorage("setupComplete") private var setupComplete = false
