@@ -14,6 +14,8 @@ CI verifies the arm64 and x86_64 universal static library and C header for macOS
 
 For a saved Host, use `sra_start_client_trusted` to open a session without allowing a new pairing on either device. If local trust is missing it returns `SRA_ERR_NOT_PAIRED` (-2). If the Host has revoked trust, the asynchronous `error` event carries `{"code":-2,"message":"connection requires existing paired trust"}`. Automatic resume uses the same trust-only check and stops on this error; do not retry with `sra_start_client` unless the user explicitly starts a new pairing.
 
+Use `sra_fetch_catalog` to read an additional paired Host's catalog without changing the interactive client. After a successful start, the `catalog` event contains `data.peer` (the Host's hex ID) and either `data.list` (an AppList response) or `data.code` (including `SRA_ERR_NOT_PAIRED` for remote revocation). Requests do not prompt to pair or negotiate graphics, input, or clipboard.
+
 The event callback receives borrowed UTF-8 JSON bytes `{"event":"…","data":…}`. `protocol` contains the externally tagged Protobuf body (e.g. `{"WindowCreate":{…}}`, `{"AppList":{…}}`, `{"SessionReady":{}}`), with Protobuf field names in snake case. The frame callback receives a borrowed, decoded, tightly packed RGBA8 buffer. Use `reconnecting` to retain windows for the indicated grace period; on reconnect, upsert returned windows by ID, then reconcile removed windows at `SessionReady`. On final `disconnected`, remove retained windows. The `clipboard` event carries plain text; do not echo a remote write back to the peer.
 
 The client receives `{"StreamResync":{…}}` as a `protocol` event when capture fails. Mark that window's image stale until its next frame callback.

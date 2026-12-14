@@ -139,10 +139,17 @@ struct RemoteDevice: Identifiable, Equatable {
 }
 
 struct RemoteApp: Identifiable, Equatable {
+    struct LibraryID: Hashable {
+        let device: String
+        let app: String
+    }
+
     let id: String
     let name: String
     let icon: Data?
     let device: RemoteDevice
+
+    var libraryID: LibraryID { LibraryID(device: device.id, app: id) }
 
     static func catalog(from payload: [String: Any], device: RemoteDevice) -> [Self]? {
         guard payload["response"] as? Bool == true, let apps = payload["apps"] as? [[String: Any]] else {
@@ -159,6 +166,41 @@ struct RemoteApp: Identifiable, Equatable {
             }
             return Self(id: id, name: name, icon: icon, device: device)
         }
+    }
+}
+
+struct RemoteAppLibrary: Equatable {
+    private var catalogs: [String: [RemoteApp]] = [:]
+    private(set) var availablePeers: Set<String> = []
+
+    var devices: [RemoteDevice] { catalogs.values.compactMap { $0.first?.device } }
+    var isEmpty: Bool { catalogs.isEmpty }
+
+    mutating func replace(_ apps: [RemoteApp], for peer: String) {
+        catalogs[peer] = apps.isEmpty ? nil : apps
+        availablePeers.insert(peer)
+    }
+
+    mutating func markUnavailable(_ peer: String) {
+        availablePeers.remove(peer)
+    }
+
+    mutating func retainPaired(_ peers: Set<String>) {
+        catalogs = catalogs.filter { peers.contains($0.key) }
+        availablePeers.formIntersection(peers)
+    }
+
+    func apps(for peer: String?, matching query: String = "") -> [RemoteApp] {
+        let apps = peer.map { catalogs[$0] ?? [] } ?? catalogs.values.flatMap { $0 }
+        return apps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+            .sorted { lhs, rhs in
+                let name = lhs.name.localizedStandardCompare(rhs.name)
+                if name != .orderedSame { return name == .orderedAscending }
+                let device = lhs.device.name.localizedStandardCompare(rhs.device.name)
+                if device != .orderedSame { return device == .orderedAscending }
+                if lhs.device.id != rhs.device.id { return lhs.device.id < rhs.device.id }
+                return lhs.id < rhs.id
+            }
     }
 }
 

@@ -58,9 +58,49 @@ pub struct Client {
 enum ConnectionMode {
     Pair(Approval),
     Trusted(Option<SessionId>),
+    Catalog,
 }
 
 impl Client {
+    /// Fetch a policy-filtered app list without pairing or negotiating streaming, input, or clipboard.
+    pub async fn catalog(
+        endpoint: &quinn::Endpoint,
+        address: SocketAddr,
+        host: DeviceId,
+        identity: &Identity,
+        trust: &Trust,
+    ) -> Result<sra_protocol::AppList> {
+        if !trust.knows(&host) {
+            return Err(NotPaired.into());
+        }
+        let mut client = Self::connect_inner(
+            endpoint,
+            address,
+            host,
+            identity,
+            trust,
+            ConnectionMode::Catalog,
+        )
+        .await?;
+        let result = async {
+            let control = &mut client.channels.control;
+            control
+                .tx
+                .send(Body::AppList(sra_protocol::AppList::default()))
+                .await?;
+            loop {
+                if let Body::AppList(list) = control.rx.receive().await?
+                    && list.response
+                {
+                    return Ok(list);
+                }
+            }
+        }
+        .await;
+        client.close();
+        result
+    }
+
     pub async fn connect(
         endpoint: &quinn::Endpoint,
         address: SocketAddr,
@@ -120,9 +160,11 @@ impl Client {
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let connection = sra_transport::connect(endpoint, address, host).await?;
             let mut channels = Channels::establish(&connection, false).await?;
+            let catalog_only = matches!(mode, ConnectionMode::Catalog);
             let (approval, known_only, resume) = match mode {
                 ConnectionMode::Pair(approval) => (Some(approval), false, None),
                 ConnectionMode::Trusted(resume) => (None, true, resume),
+                ConnectionMode::Catalog => (None, true, None),
             };
             let auth = auth::authenticate(
                 &mut channels.control,
@@ -145,17 +187,18 @@ impl Client {
                 return Err(NotPaired.into());
             }
             auth?;
-            let negotiated = exchange(
-                &mut channels,
+            let support: &[Capability] = if catalog_only {
+                &[]
+            } else {
                 &[
                     Capability::Qoi,
                     Capability::Lz4,
                     Capability::Zstd,
                     Capability::Input,
                     Capability::Clipboard,
-                ],
-            )
-            .await?;
+                ]
+            };
+            let negotiated = exchange(&mut channels, support).await?;
             let request = if let Some(session) = resume {
                 Body::SessionResume(SessionResume {
                     session: Some(session),
