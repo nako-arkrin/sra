@@ -35,6 +35,10 @@ struct AutomaticHostSelection {
         guard enabled else { return nil }
         return devices.first { trusted.contains($0.id) && !manualHosts.contains($0.id) }
     }
+
+    func allowsCatalog(for peer: String, disconnectedHost: String?) -> Bool {
+        !manualHosts.contains(peer) && (enabled || peer != disconnectedHost)
+    }
 }
 
 private final class EventContext {
@@ -322,10 +326,10 @@ final class CoreSession: ObservableObject {
     }
 
     private func refreshLibrary() {
-        guard let handle, automaticHosts.enabled else { return }
+        guard let handle else { return }
         let trusted = trust?.trustedIDs ?? []
         let now = ContinuousClock.now
-        for device in devices where trusted.contains(device.id) && !automaticHosts.manualHosts.contains(device.id) {
+        for device in devices where trusted.contains(device.id) && allowsCatalog(for: device.id) {
             let peer = device.id
             guard catalogRequests.count < 4 else { break }
             guard peer != connected, peer != connecting, catalogRequests[peer] == nil,
@@ -339,7 +343,12 @@ final class CoreSession: ObservableObject {
 
     func isCatalogAvailable(_ peer: String) -> Bool {
         (connected == peer && !disconnecting) ||
-            (automaticHosts.enabled && addresses[peer] != nil && library.availablePeers.contains(peer))
+            (allowsCatalog(for: peer) && addresses[peer] != nil && library.availablePeers.contains(peer))
+    }
+
+    private func allowsCatalog(for peer: String) -> Bool {
+        let disconnectedHost = disconnecting ? connected ?? connecting : lastDisconnectedHost
+        return automaticHosts.allowsCatalog(for: peer, disconnectedHost: disconnectedHost)
     }
 
     func launch(_ app: RemoteApp) {
@@ -528,7 +537,7 @@ final class CoreSession: ObservableObject {
             : sra_start_client_trusted(handle, address, device.id)
         if result == 0 {
             connecting = device.id
-            lastDisconnectedHost = nil
+            if automaticHosts.enabled { lastDisconnectedHost = nil }
             explicitlyPairing = explicitly
             names[device.id] = device.name
             defaults.set(names, forKey: "pairedDeviceNames")
@@ -594,7 +603,10 @@ final class CoreSession: ObservableObject {
         case "connected":
             connected = connecting ?? connected
             if let connected { automaticHosts.manualHosts.remove(connected) }
-            if explicitlyPairing { automaticHosts.enabled = true }
+            if explicitlyPairing && !disconnecting {
+                automaticHosts.enabled = true
+                lastDisconnectedHost = nil
+            }
             connecting = nil
             explicitlyPairing = false
             pollTrust()
@@ -604,7 +616,7 @@ final class CoreSession: ObservableObject {
                   let device = catalogRequests.removeValue(forKey: peer),
                   sra_peer_is_trusted(handle, peer) else { return }
             if let list = payload["list"] as? [String: Any], let apps = RemoteApp.catalog(from: list, device: device),
-               addresses[peer] != nil, automaticHosts.enabled {
+               addresses[peer] != nil, allowsCatalog(for: peer) {
                 var updated = library
                 updated.replace(apps, for: peer)
                 if updated != library { library = updated }
