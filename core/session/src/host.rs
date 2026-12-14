@@ -352,7 +352,7 @@ impl Runtime<'_> {
                 {
                     return reject(tx, "application is not shared").await;
                 }
-                if self.launched.len() >= MAX_OPENED_INSTANCES {
+                if !make_launch_room(&mut self.launched, self.host.platform.as_ref()) {
                     return reject(tx, "too many app instances in this session").await;
                 }
                 let launch = match self.host.platform.launch(&app) {
@@ -614,6 +614,13 @@ fn stream_for(id: u64) -> Stream {
     }
 }
 
+fn make_launch_room(launched: &mut BTreeMap<u64, Launched>, platform: &dyn HostPlatform) -> bool {
+    if launched.len() >= MAX_OPENED_INSTANCES {
+        launched.retain(|id, _| platform.is_running(*id));
+    }
+    launched.len() < MAX_OPENED_INSTANCES
+}
+
 async fn reject(tx: &mut Sender, reason: &str) -> Result<()> {
     tx.send(Body::RequestRejected(RequestRejected {
         reason: reason.into(),
@@ -625,7 +632,7 @@ async fn reject(tx: &mut Sender, reason: &str) -> Result<()> {
 mod tests {
     use std::future::{pending, ready};
 
-    use sra_platform_api::MockPlatform;
+    use sra_platform_api::{AppLauncher, MockPlatform};
 
     use super::*;
 
@@ -656,6 +663,33 @@ mod tests {
         assert_eq!(host.open(peer, request.clone())?.0, id);
         host.consume_resume(peer, &id);
         assert!(host.open(peer, request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn closed_app_releases_launch_capacity() -> Result<()> {
+        let platform = MockPlatform::default();
+        platform.add_app("editor", "Editor");
+        let app = AppId {
+            value: "editor".into(),
+        };
+        let mut launched = BTreeMap::new();
+        for _ in 0..MAX_OPENED_INSTANCES {
+            let result = platform.launch(&app)?;
+            launched.insert(
+                result.instance,
+                Launched {
+                    app: app.clone(),
+                    new_instance: true,
+                    created_windows: BTreeSet::new(),
+                },
+            );
+        }
+        assert!(!make_launch_room(&mut launched, &platform));
+        let first = *launched.first_key_value().unwrap().0;
+        platform.terminate(first)?;
+        assert!(make_launch_room(&mut launched, &platform));
+        assert!(!launched.contains_key(&first));
         Ok(())
     }
 

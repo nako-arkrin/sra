@@ -43,6 +43,9 @@ pub trait AppLauncher: Send + Sync {
     fn launch(&self, app: &AppId) -> Result<LaunchResult>;
     fn activate(&self, instance: u64) -> Result<()>;
     fn terminate(&self, instance: u64) -> Result<()>;
+    fn is_running(&self, _instance: u64) -> bool {
+        true
+    }
 }
 
 pub trait AppProxy: Send + Sync {
@@ -160,6 +163,10 @@ impl AppDiscovery for MockPlatform {
 }
 
 impl AppLauncher for MockPlatform {
+    fn is_running(&self, instance: u64) -> bool {
+        self.0.lock().unwrap().instances.contains_key(&instance)
+    }
+
     fn launch(&self, app: &AppId) -> Result<LaunchResult> {
         use sra_protocol::{AppInstanceId, WindowId};
         let mut state = self.0.lock().unwrap();

@@ -88,6 +88,10 @@ impl AppDiscovery for NativePlatform {
 }
 
 impl AppLauncher for NativePlatform {
+    fn is_running(&self, instance: u64) -> bool {
+        self.json("is_running", &instance).unwrap_or(true)
+    }
+
     fn launch(&self, app: &AppId) -> Result<LaunchResult> {
         self.json("launch", app)
     }
