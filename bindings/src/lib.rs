@@ -20,7 +20,10 @@ use sra_protocol::SessionId;
 use sra_relay::{Bridges, Relay};
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_session::{Approval, ApprovalRequest, Host, NotPaired, Trust};
-use tokio::{runtime::Runtime, sync::oneshot};
+use tokio::{
+    runtime::Runtime,
+    sync::{oneshot, watch},
+};
 
 pub type SraEventCallback =
     Option<extern "C" fn(context: *mut c_void, json: *const u8, length: usize)>;
@@ -60,7 +63,7 @@ pub struct SraHandle {
     client: Mutex<Option<client::Commands>>,
     video_decoder: Mutex<Option<Arc<dyn VideoDecoder>>>,
     approval: Arc<Approvals>,
-    relay: Mutex<Option<Relay>>,
+    relay: watch::Sender<Option<Relay>>,
 }
 
 struct HostService {
@@ -236,7 +239,7 @@ pub unsafe extern "C" fn sra_create(
         client: Mutex::default(),
         video_decoder: Mutex::default(),
         approval: Arc::default(),
-        relay: Mutex::default(),
+        relay: watch::channel(None).0,
     }))
 }
 
@@ -351,23 +354,15 @@ pub unsafe extern "C" fn sra_start_host(
     let callbacks = handle.callbacks;
     let listener = endpoint.clone();
     let serving_host = host.clone();
-    let relay = *handle.relay.lock().unwrap();
+    let relay = handle.relay.subscribe();
     let relay_identity = handle.identity.clone();
     let task = handle.runtime.spawn(async move {
         let _discovery = discovery;
         let handshakes = Arc::new(tokio::sync::Semaphore::new(16));
         let mut sessions = tokio::task::JoinSet::new();
         let bridges = Bridges::default();
-        let register = async {
-            if let Some(relay) = relay {
-                let local = SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()));
-                loop {
-                    let _ = relay.register(&relay_identity, local, &bridges).await;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-            std::future::pending::<()>().await;
-        };
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()));
+        let register = network::register_host(relay, &relay_identity, local, &bridges);
         tokio::pin!(register);
         callbacks.event("host_started", json!({ "port": address.port(), "host_generation": generation }));
         loop {
@@ -383,15 +378,17 @@ pub unsafe extern "C" fn sra_start_host(
             };
             let host = serving_host.clone();
             let approval = approval.clone();
-            let bridges = bridges.clone();
+            let bridge = bridges.watch(incoming.remote_address());
             sessions.spawn(async move {
                 let connection = tokio::time::timeout(Duration::from_secs(5), incoming).await;
                 drop(pending);
                 if let Ok(Ok(connection)) = connection {
                     let bridge_down = async {
-                        if let Some(mut bridge) = bridges.watch(connection.remote_address()) {
+                        if let Some(mut bridge) = bridge {
                             let _ = bridge.changed().await;
                             connection.close(0u32.into(), b"relay route closed");
+                        } else {
+                            std::future::pending::<()>().await;
                         }
                     };
                     let session = host.serve_with_status(connection.clone(), approval, |peer, connected| {
@@ -617,8 +614,9 @@ pub unsafe extern "C" fn sra_start_client_resume(
     unsafe { start_client_address(handle, address, peer_hex, !allow_pairing, Some(session)) }
 }
 
-/// Configure an optional pinned relay for subsequent Host and Client starts.
-/// Pass two null strings to disable the relay.
+/// Configure an optional pinned relay. A running Host updates its registration asynchronously
+/// without changing its listener or direct sessions. Pass two null strings to disable the relay.
+/// Outgoing clients take a configuration snapshot when started.
 ///
 /// # Safety
 /// Handle must be live and nonnull strings must be NUL-terminated UTF-8.
@@ -643,7 +641,13 @@ pub unsafe extern "C" fn sra_set_relay(
         };
         Some(Relay { address, id })
     };
-    *handle.relay.lock().unwrap() = relay;
+    handle.relay.send_if_modified(|current| {
+        if *current == relay {
+            return false;
+        }
+        *current = relay;
+        true
+    });
     0
 }
 
@@ -751,7 +755,7 @@ fn start_client(
     if trusted_only && !handle.trust.knows(&host) {
         return SRA_ERR_NOT_PAIRED;
     }
-    let relay = *handle.relay.lock().unwrap();
+    let relay = *handle.relay.borrow();
     if addresses.lan.is_none() && addresses.direct.is_empty() && relay.is_none() {
         return -1;
     }
