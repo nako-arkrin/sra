@@ -154,6 +154,7 @@ impl AppDiscovery for MockPlatform {
             .map(|(id, name)| App {
                 app: Some(AppId { value: id.clone() }),
                 name: name.clone(),
+                icon_png: Vec::new(),
             })
             .collect())
     }

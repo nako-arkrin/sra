@@ -116,6 +116,11 @@ struct HostPolicy {
     func allowsOpenWindow(appID: String, authenticatedPeerID: String) -> Bool {
         shares(appID) && openWindowPeers.contains(authenticatedPeerID)
     }
+
+    func wireValue(for peer: String) -> [String: Any] {
+        ["apps": mode == .all ? "open" as Any : ["selected": selected.sorted()],
+         "allow_existing_windows": openWindowPeers.contains(peer)]
+    }
 }
 
 struct RemoteDevice: Identifiable, Equatable {
@@ -128,17 +133,39 @@ struct RemoteApp: Identifiable, Equatable {
     let name: String
     let icon: Data?
     let device: RemoteDevice
+
+    static func catalog(from payload: [String: Any], device: RemoteDevice) -> [Self]? {
+        guard payload["response"] as? Bool == true, let apps = payload["apps"] as? [[String: Any]] else {
+            return nil
+        }
+        var seen: Set<String> = []
+        return apps.compactMap { app in
+            guard let id = (app["app"] as? [String: String])?["value"], !id.isEmpty,
+                  let name = app["name"] as? String, !name.isEmpty, seen.insert(id).inserted else { return nil }
+            var icon: Data?
+            if let bytes = app["icon_png"] as? [NSNumber], !bytes.isEmpty, bytes.count <= 8192,
+               bytes.allSatisfy({ (0...255).contains($0.intValue) && $0.doubleValue == Double($0.intValue) }) {
+                icon = Data(bytes.map(\.uint8Value))
+            }
+            return Self(id: id, name: name, icon: icon, device: device)
+        }
+    }
 }
 
 @MainActor
 final class AppModel: ObservableObject {
     @Published var installed: [InstalledApp] = []
-    @Published var applications: [RemoteApp] = []
     @Published var selected: Set<String> {
-        didSet { defaults.set(selected.sorted(), forKey: "selectedApps") }
+        didSet {
+            defaults.set(selected.sorted(), forKey: "selectedApps")
+            core.updateHostPolicies()
+        }
     }
     @Published var openWindowPeers: Set<String> {
-        didSet { defaults.set(openWindowPeers.sorted(), forKey: "openWindowPeers") }
+        didSet {
+            defaults.set(openWindowPeers.sorted(), forKey: "openWindowPeers")
+            core.updateHostPolicies()
+        }
     }
 
     private let defaults: UserDefaults
@@ -162,6 +189,7 @@ final class AppModel: ObservableObject {
         core = CoreSession(profile: profile, name: name.isEmpty ? "Mac" : name, defaults: defaults)
         selected = Set(defaults.stringArray(forKey: "selectedApps") ?? [])
         openWindowPeers = Set(defaults.stringArray(forKey: "openWindowPeers") ?? [])
+        core.model = self
     }
 
     func reloadApps() {

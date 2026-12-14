@@ -31,10 +31,36 @@ protocol HostBackend {
 
 @MainActor
 final class MacHostBackend: HostBackend {
-    private let model: AppModel
+    private unowned let model: AppModel
+    private var cachedIcons: [String: Data] = [:]
 
     init(model: AppModel) {
         self.model = model
+    }
+
+    func request(_ operation: String, body: Data) -> Data? {
+        switch operation {
+        case "capabilities", "windows": return Data("[]".utf8)
+        case "remote_input_allowed": return Data("false".utf8)
+        case "reset_input": return Data()
+        case "apps":
+            let apps = model.installed.filter { $0.launchURL != nil }
+            cachedIcons = cachedIcons.filter { entry in apps.contains { $0.id == entry.key } }
+            var iconBudget = 512 * 1024
+            let catalog: [[String: Any]] = apps.map { app in
+                var value: [String: Any] = ["app": ["value": app.id], "name": app.name]
+                if let icon = cachedIcons[app.id] ?? iconData(app.icon), icon.count <= 8192 {
+                    cachedIcons[app.id] = icon
+                    if icon.count <= iconBudget {
+                        value["icon_png"] = [UInt8](icon)
+                        iconBudget -= icon.count
+                    }
+                }
+                return value
+            }
+            return try? JSONSerialization.data(withJSONObject: catalog)
+        default: return nil
+        }
     }
 
     func applications(for peer: AuthenticatedPeer) throws -> [SharedApplication] {
@@ -100,9 +126,9 @@ final class MacHostBackend: HostBackend {
     }
 
     private func iconData(_ icon: NSImage) -> Data? {
-        var rect = NSRect(x: 0, y: 0, width: 64, height: 64)
+        var rect = NSRect(x: 0, y: 0, width: 40, height: 40)
         guard let image = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil),
-              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64,
+              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 40,
                                             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
               let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }

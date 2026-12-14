@@ -46,4 +46,5 @@ open -n "$app" --args --sra-profile Demo-Host
 open -n "$app" --args --sra-profile Demo-Client
 ```
 
-The preview does not yet deliver LAN app catalogs or interactive remote windows.
+Paired Clients receive the Host's policy-filtered application catalog over the
+local network. Interactive remote windows are not available in this build.

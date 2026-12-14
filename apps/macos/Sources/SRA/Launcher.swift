@@ -14,7 +14,7 @@ struct Launcher: View {
     @State private var searchFocusRequest = 0
 
     private var apps: [RemoteApp] {
-        model.applications.filter { app in
+        core.applications.filter { app in
             (selection?.isEmpty != false || app.device.id == selection) &&
             (query.isEmpty || app.name.localizedCaseInsensitiveContains(query))
         }
