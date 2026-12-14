@@ -52,6 +52,9 @@ pub trait AppDiscovery: Send + Sync {
 pub trait AppLauncher: Send + Sync {
     // Must not bring an already-open, unauthorized window to the foreground.
     fn launch(&self, app: &AppId) -> Result<LaunchResult>;
+    fn launch_for_peer(&self, app: &AppId, _peer: &[u8; 32]) -> Result<LaunchResult> {
+        self.launch(app)
+    }
     fn activate(&self, instance: u64) -> Result<()>;
     fn terminate(&self, instance: u64) -> Result<()>;
     fn is_running(&self, _instance: u64) -> bool {

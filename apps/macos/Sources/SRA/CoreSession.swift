@@ -189,7 +189,11 @@ final class CoreSession: ObservableObject {
 
     private func startHost(_ handle: OpaquePointer, context: UnsafeMutableRawPointer) {
         guard let model else { return }
-        hostBackend = MacHostBackend(model: model)
+        let generation = self.generation
+        hostBackend = MacHostBackend(model: model, peerIsTrusted: { [weak self] peer in
+            guard let self, self.generation == generation, let handle = self.handle else { return false }
+            return sra_peer_is_trusted(handle, peer)
+        })
         let result = sra_start_host(handle, 0, name, { context, op, opSize, body, bodySize, reply, replyContext in
             guard let context, let op, let body, opSize <= 128, bodySize <= 64 * 1024,
                   !Thread.isMainThread else { return -1 }

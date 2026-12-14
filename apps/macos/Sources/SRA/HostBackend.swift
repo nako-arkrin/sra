@@ -7,6 +7,8 @@ final class MacHostBackend {
     private unowned let model: AppModel
     private let scan: () -> [InstalledApp]
     private let screenRecordingAllowed: () -> Bool
+    private let peerIsTrusted: (String) -> Bool
+    private var stopped = false
     private var cachedIcons: [String: Data] = [:]
     private var nextID: UInt64 = 0
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
@@ -26,10 +28,12 @@ final class MacHostBackend {
     }
 
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
-         screenRecordingAllowed: @escaping () -> Bool = CGPreflightScreenCaptureAccess) {
+         screenRecordingAllowed: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
+         peerIsTrusted: @escaping (String) -> Bool = { _ in false }) {
         self.model = model
         self.scan = scan
         self.screenRecordingAllowed = screenRecordingAllowed
+        self.peerIsTrusted = peerIsTrusted
     }
 
     func request(_ operation: String, body: Data) async -> Data? {
@@ -75,6 +79,7 @@ final class MacHostBackend {
     }
 
     func stop() {
+        stopped = true
         releaseInput()
         windows.removeAll()
     }
@@ -98,26 +103,32 @@ final class MacHostBackend {
     }
 
     func launch(_ body: Data) async -> Data? {
+        struct Launch: Decodable { let value: String; let peer: String }
+        guard let payload = try? JSONDecoder().decode(Launch.self, from: body),
+              canLaunch(payload.value, for: payload.peer) else { return nil }
         guard screenRecordingAllowed() else { return Data(#""screen_recording_denied""#.utf8) }
-        guard let payload = try? JSONDecoder().decode(WireID<String>.self, from: body),
-              model.policy.shares(payload.value),
-              let app = model.installed.first(where: { $0.id == payload.value }),
+        guard let app = model.installed.first(where: { $0.id == payload.value }),
               let url = app.launchURL else { return nil }
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.createsNewApplicationInstance = true
         configuration.promptsUserIfNeeded = false
+        guard canLaunch(app.id, for: payload.peer) else { return nil }
         guard let process = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration),
               !existing.contains(process.processIdentifier), process.bundleIdentifier == app.bundleID,
               process.bundleURL?.resolvingSymlinksInPath() == url,
               let instance = instanceID(for: process) else { return nil }
-        guard model.policy.shares(app.id) else {
+        guard canLaunch(app.id, for: payload.peer) else {
             process.terminate()
             return nil
         }
         launched.insert(instance)
         return try? JSONSerialization.data(withJSONObject: ["instance": instance, "new_instance": true, "created_windows": []])
+    }
+
+    private func canLaunch(_ app: String, for peer: String) -> Bool {
+        !stopped && peerIsTrusted(peer) && model.policy.shares(app)
     }
 
     private func instanceID(for process: NSRunningApplication) -> UInt64? {

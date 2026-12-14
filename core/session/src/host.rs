@@ -466,7 +466,7 @@ impl Runtime<'_> {
                 if !policy.apps.allows(&app.value) {
                     return reject(tx, "application is not shared").await;
                 }
-                let launch = match self.host.platform.launch(&app) {
+                let launch = match self.host.platform.launch_for_peer(&app, &self.peer) {
                     Ok(launch) => launch,
                     Err(error) if error.is::<sra_platform_api::ScreenRecordingDenied>() => {
                         return reject(tx, "screen_recording_denied").await;
