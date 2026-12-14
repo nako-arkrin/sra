@@ -1,5 +1,7 @@
 mod client;
 mod platform;
+#[cfg(test)]
+mod trusted_client_tests;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -12,11 +14,8 @@ use serde_json::{Value, json};
 use sra_discovery::Discovery;
 use sra_platform_api::{HostPlatform, MockPlatform};
 use sra_security::{DeviceId, Identity, PeerPolicy};
-use sra_session::{Approval, Host, Trust};
-use tokio::{
-    runtime::Runtime,
-    sync::{mpsc, oneshot},
-};
+use sra_session::{Approval, Host, NotPaired, Trust};
+use tokio::{runtime::Runtime, sync::oneshot};
 
 pub type SraEventCallback =
     Option<extern "C" fn(context: *mut c_void, json: *const u8, length: usize)>;
@@ -49,7 +48,7 @@ pub struct SraHandle {
     trust: Trust,
     callbacks: Callbacks,
     host: Mutex<Option<Arc<Host>>>,
-    client: Mutex<Option<mpsc::Sender<client::Command>>>,
+    client: Mutex<Option<client::Commands>>,
     approval: Arc<Approvals>,
 }
 
@@ -270,7 +269,7 @@ pub unsafe extern "C" fn sra_start_host(
         handle.trust.clone(),
         backend,
     ));
-    let Ok(discovery) = Discovery::new() else {
+    let Ok(discovery) = Discovery::ipv4() else {
         return -1;
     };
     if discovery
@@ -285,14 +284,19 @@ pub unsafe extern "C" fn sra_start_host(
     let callbacks = handle.callbacks;
     handle.runtime.spawn(async move {
         let _discovery = discovery;
+        let handshakes = Arc::new(tokio::sync::Semaphore::new(16));
         callbacks.event("host_started", json!({ "port": address.port() }));
         while let Some(incoming) = endpoint.accept().await {
+            let Ok(pending) = handshakes.clone().try_acquire_owned() else {
+                incoming.refuse();
+                continue;
+            };
             let host = host.clone();
             let approval = approval.clone();
             tokio::spawn(async move {
-                if let Ok(Ok(connection)) =
-                    tokio::time::timeout(Duration::from_secs(5), incoming).await
-                {
+                let connection = tokio::time::timeout(Duration::from_secs(5), incoming).await;
+                drop(pending);
+                if let Ok(Ok(connection)) = connection {
                     let _ = host.serve(connection, approval).await;
                 }
             });
@@ -348,6 +352,30 @@ pub unsafe extern "C" fn sra_start_client(
     address: *const c_char,
     peer_hex: *const c_char,
 ) -> i32 {
+    unsafe { start_client(handle, address, peer_hex, false) }
+}
+
+pub const SRA_ERR_NOT_PAIRED: i32 = -2;
+
+/// Start a client only if both peers already trust each other. Never prompts for pairing.
+///
+/// # Safety
+/// Handle must be live and strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_start_client_trusted(
+    handle: *const SraHandle,
+    address: *const c_char,
+    peer_hex: *const c_char,
+) -> i32 {
+    unsafe { start_client(handle, address, peer_hex, true) }
+}
+
+unsafe fn start_client(
+    handle: *const SraHandle,
+    address: *const c_char,
+    peer_hex: *const c_char,
+    trusted_only: bool,
+) -> i32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return -1;
     };
@@ -362,19 +390,32 @@ pub unsafe extern "C" fn sra_start_client(
     if current.as_ref().is_some_and(|sender| !sender.is_closed()) {
         return -1;
     }
-    let (tx, rx) = mpsc::channel(64);
+    if trusted_only && !handle.trust.knows(&host) {
+        return SRA_ERR_NOT_PAIRED;
+    }
+    let (tx, rx) = client::Commands::new();
     *current = Some(tx);
     let node = client::Node {
         identity: handle.identity.clone(),
         trust: handle.trust.clone(),
-        approval: handle.approval("client"),
+        approval: (!trusted_only).then(|| handle.approval("client")),
         callbacks: handle.callbacks,
         address,
         host,
     };
     handle.runtime.spawn(async move {
         if let Err(error) = node.run(rx).await {
-            node.callbacks.error(error);
+            if error.is::<NotPaired>() {
+                node.callbacks.event(
+                    "error",
+                    json!({
+                        "code": SRA_ERR_NOT_PAIRED,
+                        "message": error.to_string()
+                    }),
+                );
+            } else {
+                node.callbacks.error(error);
+            }
         }
     });
     0
@@ -492,7 +533,7 @@ pub unsafe extern "C" fn sra_client_send(
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|tx| tx.try_send(command).is_ok())
+        .is_some_and(|tx| tx.submit(command))
     {
         0
     } else {

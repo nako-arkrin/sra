@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,16 +11,21 @@ use sra_platform_api::{HostPlatform, ManagedWindow};
 use sra_protocol::{
     AppId, AppInstanceId, AppList, AppStateChanged, Body, Capability, ClipboardPermission,
     ClipboardSync, Compression, RequestRejected, SessionId, SessionOpen, SessionReady, Stream,
-    StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle,
+    StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle, input_event,
 };
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_transport::{Channels, Sender};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::{Approval, HANDSHAKE_TIMEOUT, RECONNECT_GRACE, Trust, auth, exchange, valid_clipboard};
+use crate::{
+    Approval, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, RECONNECT_GRACE,
+    Trust, auth, exchange, valid_clipboard,
+};
 
 const MAX_SHARED_WINDOWS: usize = 8;
 const MAX_OPENED_INSTANCES: usize = 32;
+const MAX_PENDING_HANDSHAKES: usize = 8;
+const MAX_PENDING_APPROVALS: usize = 2;
 
 pub struct Host {
     identity: Identity,
@@ -26,6 +33,8 @@ pub struct Host {
     platform: Arc<dyn HostPlatform>,
     policies: Mutex<BTreeMap<DeviceId, PeerPolicy>>,
     active: Semaphore,
+    pending: Semaphore,
+    approvals: Arc<Semaphore>,
     suspended: Mutex<Option<Suspended>>,
 }
 
@@ -36,6 +45,7 @@ struct Suspended {
     launched: BTreeMap<u64, Launched>,
 }
 
+#[derive(Clone)]
 struct Launched {
     app: AppId,
     new_instance: bool,
@@ -50,6 +60,8 @@ impl Host {
             platform,
             policies: Mutex::default(),
             active: Semaphore::new(1),
+            pending: Semaphore::new(MAX_PENDING_HANDSHAKES),
+            approvals: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             suspended: Mutex::default(),
         }
     }
@@ -69,48 +81,60 @@ impl Host {
 
     pub async fn serve(&self, connection: quinn::Connection, approval: Approval) -> Result<()> {
         let result = self.serve_inner(&connection, approval).await;
-        connection.close(0u32.into(), b"session ended");
+        if result.as_ref().is_err_and(|error| error.is::<NotPaired>()) {
+            connection.close(
+                NOT_PAIRED_CLOSE_CODE.into(),
+                b"connection requires existing paired trust",
+            );
+        } else {
+            connection.close(0u32.into(), b"session ended");
+        }
         result
     }
 
     async fn serve_inner(&self, connection: &quinn::Connection, approval: Approval) -> Result<()> {
-        // Bound the host to one pending pairing or active interactive client.
-        let _active = self.active.try_acquire().context("host already in use")?;
-        let (mut channels, peer, request, support) =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                let mut channels = Channels::establish(connection, true).await?;
+        let approval = self.limit_approval(approval);
+        let ((mut channels, peer), _active) = self
+            .admit(PAIRING_TIMEOUT, async {
+                let mut channels =
+                    tokio::time::timeout(PRE_AUTH_TIMEOUT, Channels::establish(connection, true))
+                        .await
+                        .context("channel setup timed out")??;
                 let peer = auth::authenticate(
                     &mut channels.control,
                     &self.identity,
                     &self.trust,
                     None,
                     &sra_transport::binding(connection)?,
-                    approval,
-                    false,
+                    Some(approval),
                 )
                 .await?;
-                let platform_caps = self.platform.capabilities();
-                let support = exchange(
-                    &mut channels,
-                    &platform_caps
-                        .into_iter()
-                        .filter(|cap| {
-                            matches!(
-                                cap,
-                                Capability::Qoi
-                                    | Capability::Lz4
-                                    | Capability::Zstd
-                                    | Capability::Input
-                                    | Capability::Clipboard
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .await?;
-                let request = channels.control.rx.receive().await?;
-                Ok::<_, anyhow::Error>((channels, peer, request, support.capabilities))
+                Ok((channels, peer))
             })
-            .await??;
+            .await?;
+        let (request, support) = tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
+            let platform_caps = self.platform.capabilities();
+            let support = exchange(
+                &mut channels,
+                &platform_caps
+                    .into_iter()
+                    .filter(|cap| {
+                        matches!(
+                            cap,
+                            Capability::Qoi
+                                | Capability::Lz4
+                                | Capability::Zstd
+                                | Capability::Input
+                                | Capability::Clipboard
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
+            let request = channels.control.rx.receive().await?;
+            Ok::<_, anyhow::Error>((request, support.capabilities))
+        })
+        .await??;
         let (id, launched) = self.open(peer, request)?;
         channels
             .control
@@ -127,11 +151,14 @@ impl Host {
         } else {
             Compression::None
         };
-        let (frames, mut frame_queue) = mpsc::channel(2);
+        let (frames, mut frame_queue) = mpsc::channel::<PendingFrame>(2);
         let mut graphics_tx = channels.graphics.tx;
         let graphics = async move {
             while let Some(frame) = frame_queue.recv().await {
-                graphics_tx.send(frame).await?;
+                graphics_tx.send(frame.body).await?;
+                if let Some(refreshed) = frame.refreshed {
+                    refreshed.store(true, Ordering::Release);
+                }
             }
             Ok::<_, anyhow::Error>(())
         };
@@ -141,8 +168,11 @@ impl Host {
             launched,
             windows: BTreeMap::new(),
             encoders: BTreeMap::new(),
+            capture_cursor: None,
+            stale: BTreeMap::new(),
             paused: BTreeSet::new(),
             input: InputState::default(),
+            pointer_buttons: BTreeMap::new(),
             last_clipboard: None,
             clipboard_enabled: false,
             frames,
@@ -163,6 +193,7 @@ impl Host {
             .tx
             .send(Body::SessionReady(SessionReady {}))
             .await?;
+        self.consume_resume(peer, &id);
         let result = tokio::select! {
             result = runtime.run(&mut channels.control, &mut channels.input, &mut channels.clipboard) => result,
             result = graphics => result,
@@ -180,6 +211,37 @@ impl Host {
         result
     }
 
+    async fn admit<T>(
+        &self,
+        timeout: Duration,
+        authenticated: impl Future<Output = Result<T>>,
+    ) -> Result<(T, tokio::sync::SemaphorePermit<'_>)> {
+        let pending = self
+            .pending
+            .try_acquire()
+            .context("too many pending handshakes")?;
+        let peer = tokio::time::timeout(timeout, authenticated)
+            .await
+            .context("client authentication timed out")??;
+        drop(pending);
+        let active = self.active.try_acquire().context("host already in use")?;
+        Ok((peer, active))
+    }
+
+    fn limit_approval(&self, approval: Approval) -> Approval {
+        let approvals = self.approvals.clone();
+        Arc::new(move |request| {
+            let approved = approvals.clone().try_acquire_owned();
+            let approval = approval.clone();
+            Box::pin(async move {
+                let Ok(_permit) = approved else {
+                    return false;
+                };
+                approval(request).await
+            })
+        })
+    }
+
     fn open(&self, peer: DeviceId, request: Body) -> Result<(SessionId, BTreeMap<u64, Launched>)> {
         match request {
             Body::SessionOpen(open) if open.session.is_none() => Ok((
@@ -189,7 +251,7 @@ impl Host {
                 BTreeMap::new(),
             )),
             Body::SessionResume(resume) => {
-                let mut suspended = self.suspended.lock().unwrap();
+                let suspended = self.suspended.lock().unwrap();
                 let previous = suspended.as_ref().context("no session to resume")?;
                 ensure!(
                     previous.peer == peer
@@ -197,10 +259,19 @@ impl Host {
                         && previous.expires > Instant::now(),
                     "session cannot be resumed"
                 );
-                let previous = suspended.take().unwrap();
-                Ok((previous.id, previous.launched))
+                Ok((previous.id.clone(), previous.launched.clone()))
             }
             _ => anyhow::bail!("expected session open or resume"),
+        }
+    }
+
+    fn consume_resume(&self, peer: DeviceId, id: &SessionId) {
+        let mut suspended = self.suspended.lock().unwrap();
+        if suspended
+            .as_ref()
+            .is_some_and(|saved| saved.peer == peer && saved.id == *id)
+        {
+            suspended.take();
         }
     }
 }
@@ -211,15 +282,23 @@ struct Runtime<'a> {
     launched: BTreeMap<u64, Launched>,
     windows: BTreeMap<u64, ManagedWindow>,
     encoders: BTreeMap<u64, Encoder>,
+    capture_cursor: Option<u64>,
     paused: BTreeSet<u64>,
     input: InputState,
+    pointer_buttons: BTreeMap<u64, u32>,
     last_clipboard: Option<ClipboardSync>,
     clipboard_enabled: bool,
-    frames: mpsc::Sender<Body>,
+    frames: mpsc::Sender<PendingFrame>,
+    stale: BTreeMap<u64, Option<Arc<AtomicBool>>>,
     qoi: bool,
     input_cap: bool,
     clipboard_cap: bool,
     compression: Compression,
+}
+
+struct PendingFrame {
+    body: Body,
+    refreshed: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for Runtime<'_> {
@@ -251,11 +330,14 @@ impl Runtime<'_> {
                     let policy = self.policy()?;
                     let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
                     sra_input::validate(&event)?;
+                    if self.pointer_blocked(&event) {
+                        continue;
+                    }
                     if self.input_cap && self.host.platform.remote_input_allowed()
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
                         self.host.platform.inject(&event)?;
-                        self.input.record(&event);
+                        self.record_input(&event);
                     } else {
                         self.release_input();
                     }
@@ -275,7 +357,7 @@ impl Runtime<'_> {
                         self.release_input();
                     }
                     self.sync_windows(&policy, &mut control.tx).await?;
-                    self.capture()?;
+                    self.capture();
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
                     self.sync_clipboard(&mut clipboard.tx).await?;
                 }
@@ -283,9 +365,36 @@ impl Runtime<'_> {
         }
     }
 
+    fn record_input(&mut self, event: &sra_protocol::InputEvent) {
+        if let (Some(window), Some(input_event::Event::Pointer(pointer))) =
+            (event.window, &event.event)
+        {
+            self.pointer_buttons.retain(|_, buttons| {
+                *buttons &= pointer.buttons;
+                *buttons != 0
+            });
+            let pressed = pointer.buttons & !self.input.buttons;
+            if pressed != 0 {
+                *self.pointer_buttons.entry(window.value).or_default() |= pressed;
+            }
+        }
+        self.input.record(event);
+    }
+
     fn release_input(&mut self) {
+        self.pointer_buttons.clear();
         if self.input != InputState::default() {
             self.host.platform.reset(self.input.reset());
+        }
+    }
+
+    fn release_pointer_buttons(&mut self, window: u64) {
+        if let Some(buttons) = self.pointer_buttons.remove(&window) {
+            self.input.buttons &= !buttons;
+            self.host.platform.reset(InputState {
+                buttons,
+                ..InputState::default()
+            });
         }
     }
 
@@ -321,7 +430,7 @@ impl Runtime<'_> {
                 {
                     return reject(tx, "application is not shared").await;
                 }
-                if self.launched.len() >= MAX_OPENED_INSTANCES {
+                if !make_launch_room(&mut self.launched, self.host.platform.as_ref()) {
                     return reject(tx, "too many app instances in this session").await;
                 }
                 let launch = match self.host.platform.launch(&app) {
@@ -464,6 +573,7 @@ impl Runtime<'_> {
         }
         for id in removed {
             self.encoders.remove(&id);
+            self.stale.remove(&id);
             self.paused.remove(&id);
             let window = Some(WindowId { value: id });
             if self.qoi {
@@ -519,24 +629,71 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    fn capture(&mut self) -> Result<()> {
-        for (&window, encoder) in &mut self.encoders {
+    fn pointer_blocked(&self, event: &sra_protocol::InputEvent) -> bool {
+        matches!(
+            event.event,
+            Some(input_event::Event::Pointer(_) | input_event::Event::Scroll(_))
+        ) && event.window.is_some_and(|id| self.stream_stale(id.value))
+    }
+
+    fn stream_stale(&self, window: u64) -> bool {
+        self.stale.get(&window).is_some_and(|frame| {
+            frame
+                .as_ref()
+                .is_none_or(|sent| !sent.load(Ordering::Acquire))
+        })
+    }
+
+    fn capture(&mut self) {
+        let mut order: Vec<_> = self.encoders.keys().copied().collect();
+        if let Some(last) = self.capture_cursor {
+            let next = order.partition_point(|window| *window <= last);
+            order.rotate_left(next);
+        }
+        for window in order {
             if self.paused.contains(&window) {
                 continue;
             }
             let Ok(slot) = self.frames.try_reserve() else {
                 break;
             };
-            let Some(image) = self.host.platform.capture(window)? else {
-                continue;
-            };
-            if let Some(mut frame) = encoder.update(image, self.compression)? {
-                frame.window = Some(WindowId { value: window });
-                frame.stream = Some(StreamId { value: window });
-                slot.send(Body::FrameUpdate(frame));
+            self.capture_cursor = Some(window);
+            let encoder = self.encoders.get_mut(&window).unwrap();
+            let frame = self.host.platform.capture(window).and_then(|image| {
+                encoder.update(image.context("no captured image")?, self.compression)
+            });
+            match frame {
+                Ok(Some(mut frame)) => {
+                    frame.window = Some(WindowId { value: window });
+                    frame.stream = Some(StreamId { value: window });
+                    let refreshed = self.stale.get_mut(&window).and_then(|pending| {
+                        if pending.is_some() {
+                            return None;
+                        }
+                        let sent = Arc::new(AtomicBool::new(false));
+                        *pending = Some(sent.clone());
+                        Some(sent)
+                    });
+                    slot.send(PendingFrame {
+                        body: Body::FrameUpdate(frame),
+                        refreshed,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    encoder.resync();
+                    if !matches!(self.stale.insert(window, None), Some(None)) {
+                        slot.send(PendingFrame {
+                            body: Body::StreamResync(stream_for(window)),
+                            refreshed: None,
+                        });
+                        self.release_pointer_buttons(window);
+                    } else {
+                        drop(slot);
+                    }
+                }
             }
         }
-        Ok(())
     }
 
     async fn update_clipboard_permission(
@@ -583,9 +740,306 @@ fn stream_for(id: u64) -> Stream {
     }
 }
 
+fn make_launch_room(launched: &mut BTreeMap<u64, Launched>, platform: &dyn HostPlatform) -> bool {
+    if launched.len() >= MAX_OPENED_INSTANCES {
+        launched.retain(|id, _| platform.is_running(*id));
+    }
+    launched.len() < MAX_OPENED_INSTANCES
+}
+
 async fn reject(tx: &mut Sender, reason: &str) -> Result<()> {
     tx.send(Body::RequestRejected(RequestRejected {
         reason: reason.into(),
     }))
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+
+    use sra_platform_api::{AppLauncher, MockPlatform};
+
+    use super::*;
+
+    fn host() -> Host {
+        Host::new(
+            Identity::generate(),
+            Trust::default(),
+            Arc::new(MockPlatform::default()),
+        )
+    }
+
+    fn capture_runtime<'a>(
+        host: &'a Host,
+        frames: mpsc::Sender<PendingFrame>,
+        windows: &[u64],
+    ) -> Runtime<'a> {
+        Runtime {
+            host,
+            peer: [1; 32],
+            launched: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            encoders: windows
+                .iter()
+                .map(|window| (*window, Encoder::default()))
+                .collect(),
+            capture_cursor: None,
+            stale: BTreeMap::new(),
+            paused: BTreeSet::new(),
+            input: InputState::default(),
+            pointer_buttons: BTreeMap::new(),
+            last_clipboard: None,
+            clipboard_enabled: false,
+            frames,
+            qoi: true,
+            input_cap: false,
+            clipboard_cap: false,
+            compression: Compression::None,
+        }
+    }
+
+    #[test]
+    fn capture_rotates_when_first_windows_fill_the_queue() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2, 3]);
+        for (shade, expected) in [(1, vec![1, 2]), (2, vec![3, 1])] {
+            for id in 1..=3 {
+                platform.set_image(id, sra_graphics::Image::new(1, 1, vec![shade; 4])?);
+            }
+            runtime.capture();
+            let mut sent = Vec::new();
+            while let Ok(PendingFrame {
+                body: Body::FrameUpdate(frame),
+                ..
+            }) = rx.try_recv()
+            {
+                sent.push(frame.window.unwrap().value);
+            }
+            assert_eq!(sent, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_capture_does_not_interrupt_other_windows() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2]);
+        platform.set_image(
+            1,
+            sra_graphics::Image {
+                width: 5120,
+                height: 2880,
+                rgba: Vec::new(),
+            },
+        );
+        platform.set_image(2, sra_graphics::Image::new(1, 1, vec![2; 4])?);
+        runtime.capture();
+        let Body::StreamResync(notice) = rx.try_recv()?.body else {
+            panic!("expected stale notice");
+        };
+        assert_eq!(notice.window.unwrap().value, 1);
+        let Body::FrameUpdate(frame) = rx.try_recv()?.body else {
+            panic!("expected frame");
+        };
+        assert_eq!(frame.window.unwrap().value, 2);
+        assert!(rx.try_recv().is_err());
+        let pointer = sra_protocol::InputEvent {
+            window: Some(WindowId { value: 1 }),
+            modifiers: 0,
+            event: Some(input_event::Event::Pointer(Default::default())),
+        };
+        assert!(runtime.pointer_blocked(&pointer));
+        runtime.capture();
+        assert!(rx.try_recv().is_err());
+        platform.set_image(1, sra_graphics::Image::new(1, 1, vec![1; 4])?);
+        runtime.capture();
+        let recovery = rx.try_recv()?;
+        assert!(matches!(recovery.body, Body::FrameUpdate(frame) if frame.full));
+        assert!(runtime.pointer_blocked(&pointer));
+        recovery.refreshed.unwrap().store(true, Ordering::Release);
+        assert!(!runtime.pointer_blocked(&pointer));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_capture_releases_only_its_windows_pointer_buttons() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2, 3]);
+        for window in [2, 3] {
+            platform.set_image(window, sra_graphics::Image::new(1, 1, vec![1; 4])?);
+        }
+        let target = |value| Some(WindowId { value });
+        runtime.record_input(&sra_protocol::InputEvent {
+            window: target(2),
+            modifiers: sra_input::CTRL,
+            event: Some(input_event::Event::Key(sra_protocol::Key {
+                usage: 4,
+                pressed: true,
+            })),
+        });
+        let pointer = |window, buttons| sra_protocol::InputEvent {
+            window: target(window),
+            modifiers: sra_input::CTRL,
+            event: Some(input_event::Event::Pointer(sra_protocol::Pointer {
+                buttons,
+                ..Default::default()
+            })),
+        };
+        runtime.record_input(&pointer(2, 1));
+        runtime.record_input(&pointer(3, 3));
+
+        runtime.capture(); // Window 1 has no image and holds no buttons.
+        assert!(platform.take_resets().is_empty());
+        assert_eq!(runtime.input.buttons, 3);
+        while rx.try_recv().is_ok() {}
+
+        platform.set_image(
+            3,
+            sra_graphics::Image {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            },
+        );
+        runtime.capture(); // Window 3 now fails, but only owns the second button.
+        assert_eq!(
+            platform.take_resets(),
+            [InputState {
+                buttons: 2,
+                ..InputState::default()
+            }]
+        );
+        assert_eq!(
+            runtime.input,
+            InputState {
+                buttons: 1,
+                keys: BTreeSet::from([4]),
+                modifiers: sra_input::CTRL,
+            }
+        );
+        assert!(!runtime.pointer_blocked(&pointer(2, 1)));
+        runtime.release_input();
+        assert_eq!(
+            platform.take_resets(),
+            [InputState {
+                buttons: 1,
+                keys: BTreeSet::from([4]),
+                modifiers: sra_input::CTRL,
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unfinished_resume_does_not_consume_saved_session() -> Result<()> {
+        let host = host();
+        let peer = [1; 32];
+        let id = SessionId { value: vec![2; 32] };
+        *host.suspended.lock().unwrap() = Some(Suspended {
+            peer,
+            id: id.clone(),
+            expires: Instant::now() + RECONNECT_GRACE,
+            launched: BTreeMap::new(),
+        });
+        let request = Body::SessionResume(sra_protocol::SessionResume {
+            session: Some(id.clone()),
+        });
+        assert_eq!(host.open(peer, request.clone())?.0, id);
+        // A failed setup after open has not committed the resume.
+        assert_eq!(host.open(peer, request.clone())?.0, id);
+        host.consume_resume(peer, &id);
+        assert!(host.open(peer, request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn closed_app_releases_launch_capacity() -> Result<()> {
+        let platform = MockPlatform::default();
+        platform.add_app("editor", "Editor");
+        let app = AppId {
+            value: "editor".into(),
+        };
+        let mut launched = BTreeMap::new();
+        for _ in 0..MAX_OPENED_INSTANCES {
+            let result = platform.launch(&app)?;
+            launched.insert(
+                result.instance,
+                Launched {
+                    app: app.clone(),
+                    new_instance: true,
+                    created_windows: BTreeSet::new(),
+                },
+            );
+        }
+        assert!(!make_launch_room(&mut launched, &platform));
+        let first = *launched.first_key_value().unwrap().0;
+        platform.terminate(first)?;
+        assert!(make_launch_room(&mut launched, &platform));
+        assert!(!launched.contains_key(&first));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_authentication_does_not_reserve_active_slot() -> Result<()> {
+        let host = host();
+        let unpaired = host.admit(PAIRING_TIMEOUT, pending::<Result<DeviceId>>());
+        tokio::pin!(unpaired);
+        let peer = [1; 32];
+        let (authenticated, active) = tokio::select! {
+            biased;
+            _ = &mut unpaired => panic!("unapproved client was admitted"),
+            result = host.admit(PAIRING_TIMEOUT, ready(Ok(peer))) => result?,
+        };
+        assert_eq!(authenticated, peer);
+        assert!(
+            host.admit(PAIRING_TIMEOUT, ready(Ok([2; 32])))
+                .await
+                .is_err()
+        );
+        drop(active);
+        assert!(host.admit(PAIRING_TIMEOUT, ready(Ok(peer))).await.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_authentication_times_out_without_consuming_the_slot() {
+        let host = host();
+        let error = host
+            .admit(Duration::ZERO, pending::<Result<DeviceId>>())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "client authentication timed out");
+        assert_eq!(host.active.available_permits(), 1);
+        assert_eq!(host.pending.available_permits(), MAX_PENDING_HANDSHAKES);
+    }
+
+    #[tokio::test]
+    async fn handshake_overflow_is_rejected_before_authentication() -> Result<()> {
+        let host = host();
+        let queued = host
+            .pending
+            .try_acquire_many(MAX_PENDING_HANDSHAKES as u32)?;
+        let denied = host
+            .admit::<DeviceId>(PAIRING_TIMEOUT, async {
+                panic!("overflow entered authentication");
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(denied.to_string(), "too many pending handshakes");
+        assert_eq!(host.active.available_permits(), 1);
+        drop(queued);
+        assert!(
+            host.admit(PAIRING_TIMEOUT, ready(Ok([2; 32])))
+                .await
+                .is_ok()
+        );
+        Ok(())
+    }
 }

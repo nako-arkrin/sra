@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
 use sra_security::DeviceId;
 
 pub const SERVICE: &str = "_sra._udp.local.";
@@ -23,6 +23,12 @@ impl Discovery {
         Ok(Self {
             daemon: ServiceDaemon::new()?,
         })
+    }
+
+    pub fn ipv4() -> Result<Self> {
+        let discovery = Self::new()?;
+        discovery.daemon.disable_interface(IfKind::IPv6)?;
+        Ok(discovery)
     }
 
     pub fn advertise(

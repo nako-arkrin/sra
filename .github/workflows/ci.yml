@@ -10,7 +10,7 @@ jobs:
   check:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,18 +22,20 @@ jobs:
       - run: cargo test --locked --workspace
 
   macos-universal:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - run: cargo build --locked --release -p sra-bindings --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: cargo build --locked --release -p sra-bindings --target aarch64-apple-darwin --target x86_64-apple-darwin --message-format=json-render-diagnostics > cargo-build.jsonl
       - run: |
           mkdir artifact
           lipo -create target/{aarch64,x86_64}-apple-darwin/release/libsra_bindings.a -output artifact/libsra_bindings.a
-          lipo -verify_arch arm64 x86_64 artifact/libsra_bindings.a
-          cp target/aarch64-apple-darwin/release/build/sra-bindings-*/out/sra.h artifact/
+          lipo artifact/libsra_bindings.a -verify_arch arm64 x86_64
+          package=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "sra-bindings").id')
+          header_dir=$(jq -ner --arg package "$package" 'first(inputs | select(.reason == "build-script-executed" and .package_id == $package) | .out_dir)' cargo-build.jsonl)
+          cp "$header_dir/sra.h" artifact/
           clang -std=c11 -fsyntax-only -x c artifact/sra.h
       - uses: actions/upload-artifact@v4
         with:

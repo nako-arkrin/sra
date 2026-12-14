@@ -10,9 +10,15 @@ Build `cargo build -p sra-bindings`. The library is under `target/debug/` (or `t
 4. Set Host policy with `sra_set_peer_policy` using the peer hex ID and JSON, e.g. `{"apps":{"selected":["com.apple.TextEdit"]},"allow_existing_windows":false,"clipboard":false}` or `{"apps":"open"}`. Missing fields use restrictive defaults. The shell should persist and restore policies separately.
 5. Send commands through `sra_client_send`: `{"command":"list_apps"}`, `{"command":"launch","app":"com.apple.TextEdit"}`, `{"command":"minimize","window":1}`, `restore` or `focus` with a window ID, `{"command":"clipboard","text":"…" }`, or `{"command":"disconnect"}`. HID key sample: `{"command":"input","event":{"window":{"value":1},"modifiers":2,"event":{"Key":{"usage":6,"pressed":true}}}}`. Apply the macOS ⌘ → Windows Ctrl mapping only for cross-OS input; intercept local system shortcuts before forwarding input.
 
+For a saved Host, use `sra_start_client_trusted` to open a session without allowing a new pairing on either device. If local trust is missing it returns `SRA_ERR_NOT_PAIRED` (-2). If the Host has revoked trust, the asynchronous `error` event carries `{"code":-2,"message":"connection requires existing paired trust"}`. Automatic resume uses the same trust-only check and stops on this error; do not retry with `sra_start_client` unless the user explicitly starts a new pairing.
+
 The event callback receives borrowed UTF-8 JSON bytes `{"event":"…","data":…}`. `protocol` contains the externally tagged Protobuf body (e.g. `{"WindowCreate":{…}}`, `{"AppList":{…}}`, `{"SessionReady":{}}`), with Protobuf field names in snake case. The frame callback receives a borrowed, decoded, tightly packed RGBA8 buffer. Use `reconnecting` to retain windows for the indicated grace period; on reconnect, upsert returned windows by ID, then reconcile removed windows at `SessionReady`. On final `disconnected`, remove retained windows. The `clipboard` event carries plain text; do not echo a remote write back to the peer.
 
+The client receives `{"StreamResync":{…}}` as a `protocol` event when capture fails. Mark that window's image stale until its next frame callback.
+
 ## Native host callback
+
+Client commands other than `disconnect` return `-1` during setup or reconnection. Wait for the `connected` event before sending them.
 
 Requests use operation names below and JSON arguments. Call the provided sink synchronously at most once with the response. Return zero for success; nonzero reports failure. IDs and window shapes match the schema. IDs must be stable and must not be reassigned to unrelated applications or windows during a session.
 
@@ -24,6 +30,7 @@ Requests use operation names below and JSON arguments. Call the provided sink sy
 | `windows` | null | array of `{"app":{"value":"app.id"},"window":{…}}` objects |
 | `launch` | AppID | `{"instance":1,"new_instance":true,"created_windows":[]}`; report true only for a new process, otherwise report only window IDs explicitly created for that launch. Never foreground an unauthorized existing window. |
 | `activate`, `terminate` | app-instance ID | no response |
+| `is_running` | app-instance ID | boolean, independent of window count; an unavailable response is treated as still running |
 | `focus` | window ID | no response |
 | `capture` | window ID | no bytes for no image; otherwise two big-endian u32 values (width and height), then tightly packed RGBA8 |
 | `input`, `reset_input` | input event, or keys/modifiers/buttons state to release | no response |
