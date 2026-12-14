@@ -118,8 +118,8 @@ impl Host {
     ) -> Result<()> {
         let approval = self.limit_approval(approval);
         let epoch = self.trust.epoch();
-        let ((mut channels, peer), _active) = self
-            .admit(PAIRING_TIMEOUT, async {
+        let ((mut channels, (peer, both_trusted)), pending) = self
+            .admit_handshake(PAIRING_TIMEOUT, async {
                 let mut channels =
                     tokio::time::timeout(PRE_AUTH_TIMEOUT, Channels::establish(connection, true))
                         .await
@@ -160,6 +160,20 @@ impl Host {
             Ok::<_, anyhow::Error>((request, support.capabilities))
         })
         .await??;
+        if let Body::AppList(request) = &request {
+            ensure!(!request.response, "expected catalog request");
+            ensure!(both_trusted, NotPaired);
+            tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
+                self.send_catalog(peer, &mut channels.control.tx).await?;
+                // Closing locally could discard the response before the client reads it.
+                connection.closed().await;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            return Ok(());
+        }
+        drop(pending);
+        let _active = self.admit_session()?;
         let Suspended {
             id,
             launched,
@@ -250,7 +264,7 @@ impl Host {
         result
     }
 
-    async fn admit<T>(
+    async fn admit_handshake<T>(
         &self,
         timeout: Duration,
         authenticated: impl Future<Output = Result<T>>,
@@ -262,9 +276,31 @@ impl Host {
         let peer = tokio::time::timeout(timeout, authenticated)
             .await
             .context("client authentication timed out")??;
-        drop(pending);
-        let active = self.active.try_acquire().context("host already in use")?;
-        Ok((peer, active))
+        Ok((peer, pending))
+    }
+
+    fn admit_session(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.active.try_acquire().context("host already in use")
+    }
+
+    async fn send_catalog(&self, peer: DeviceId, tx: &mut Sender) -> Result<()> {
+        ensure!(self.trust.knows(&peer), NotPaired);
+        let apps = self.platform.apps()?;
+        ensure!(self.trust.knows(&peer), NotPaired);
+        let policy = self.policy(&peer);
+        let apps = apps
+            .into_iter()
+            .filter(|app| {
+                app.app
+                    .as_ref()
+                    .is_some_and(|id| policy.apps.allows(&id.value))
+            })
+            .collect();
+        tx.send(Body::AppList(AppList {
+            response: true,
+            apps,
+        }))
+        .await
     }
 
     fn limit_approval(&self, approval: Approval) -> Approval {
@@ -573,21 +609,7 @@ impl Runtime<'_> {
         let policy = self.policy()?;
         match body {
             Body::AppList(request) if !request.response => {
-                let apps = self.host.platform.apps()?;
-                let policy = self.policy()?;
-                let apps = apps
-                    .into_iter()
-                    .filter(|app| {
-                        app.app
-                            .as_ref()
-                            .is_some_and(|id| policy.apps.allows(&id.value))
-                    })
-                    .collect();
-                tx.send(Body::AppList(AppList {
-                    response: true,
-                    apps,
-                }))
-                .await?;
+                self.host.send_catalog(self.peer, tx).await?;
             }
             Body::AppLaunch(request) => {
                 let app = request.app.context("missing AppID")?;
@@ -1374,22 +1396,25 @@ mod tests {
     #[tokio::test]
     async fn pending_authentication_does_not_reserve_active_slot() -> Result<()> {
         let host = host();
-        let unpaired = host.admit(PAIRING_TIMEOUT, pending::<Result<DeviceId>>());
+        let unpaired = host.admit_handshake(PAIRING_TIMEOUT, pending::<Result<DeviceId>>());
         tokio::pin!(unpaired);
         let peer = [1; 32];
-        let (authenticated, active) = tokio::select! {
+        let (authenticated, handshake) = tokio::select! {
             biased;
             _ = &mut unpaired => panic!("unapproved client was admitted"),
-            result = host.admit(PAIRING_TIMEOUT, ready(Ok(peer))) => result?,
+            result = host.admit_handshake(PAIRING_TIMEOUT, ready(Ok(peer))) => result?,
         };
         assert_eq!(authenticated, peer);
+        drop(handshake);
+        let active = host.admit_session()?;
+        assert!(host.admit_session().is_err());
         assert!(
-            host.admit(PAIRING_TIMEOUT, ready(Ok([2; 32])))
+            host.admit_handshake(PAIRING_TIMEOUT, ready(Ok([2; 32])))
                 .await
-                .is_err()
+                .is_ok()
         );
         drop(active);
-        assert!(host.admit(PAIRING_TIMEOUT, ready(Ok(peer))).await.is_ok());
+        assert!(host.admit_session().is_ok());
         Ok(())
     }
 
@@ -1397,7 +1422,7 @@ mod tests {
     async fn pending_authentication_times_out_without_consuming_the_slot() {
         let host = host();
         let error = host
-            .admit(Duration::ZERO, pending::<Result<DeviceId>>())
+            .admit_handshake(Duration::ZERO, pending::<Result<DeviceId>>())
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "client authentication timed out");
@@ -1412,7 +1437,7 @@ mod tests {
             .pending
             .try_acquire_many(MAX_PENDING_HANDSHAKES as u32)?;
         let denied = host
-            .admit::<DeviceId>(PAIRING_TIMEOUT, async {
+            .admit_handshake::<DeviceId>(PAIRING_TIMEOUT, async {
                 panic!("overflow entered authentication");
             })
             .await
@@ -1421,7 +1446,7 @@ mod tests {
         assert_eq!(host.active.available_permits(), 1);
         drop(queued);
         assert!(
-            host.admit(PAIRING_TIMEOUT, ready(Ok([2; 32])))
+            host.admit_handshake(PAIRING_TIMEOUT, ready(Ok([2; 32])))
                 .await
                 .is_ok()
         );

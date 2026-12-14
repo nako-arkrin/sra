@@ -2,6 +2,22 @@ import XCTest
 @testable import SRA
 
 final class AutomaticHostSelectionTests: XCTestCase {
+    func testManualDisconnectOnlyPausesCatalogForThatMac() {
+        let disconnected = RemoteDevice(id: "first", name: "First Mac")
+        let other = RemoteDevice(id: "second", name: "Second Mac")
+        var selection = AutomaticHostSelection(manualHosts: [])
+        selection.enabled = false
+
+        XCTAssertNil(selection.nextHost(in: [other], trusted: [other.id]))
+        XCTAssertFalse(selection.allowsCatalog(for: disconnected.id, disconnectedHost: disconnected.id))
+        XCTAssertTrue(selection.allowsCatalog(for: other.id, disconnectedHost: disconnected.id))
+
+        selection.forget(other.id)
+        XCTAssertFalse(selection.allowsCatalog(for: other.id, disconnectedHost: disconnected.id))
+        selection.enabled = true
+        XCTAssertTrue(selection.allowsCatalog(for: disconnected.id, disconnectedHost: disconnected.id))
+    }
+
     func testForgettingOneHostLeavesOtherTrustedHostsEligible() {
         let forgotten = RemoteDevice(id: "forgotten", name: "Forgotten")
         let other = RemoteDevice(id: "other", name: "Other")

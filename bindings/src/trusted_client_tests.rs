@@ -160,6 +160,103 @@ fn cross_network_prefers_direct_then_relays_without_bypassing_trust() -> anyhow:
     })
 }
 
+#[test]
+fn fetch_catalogs_from_two_paired_hosts_without_repairing() -> anyhow::Result<()> {
+    with_event_handle(|handle, events| {
+        let client = unsafe { &*handle };
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let hosts = client.runtime.block_on(async {
+            let mut hosts = Vec::new();
+            for label in ["Desk", "Studio"] {
+                let identity = Identity::generate();
+                let peer = identity.id();
+                let trust = Trust::default();
+                let platform = Arc::new(MockPlatform::default());
+                platform.add_app("editor", label);
+                platform.add_app("private", "Not shared");
+                let host = Host::new(identity.clone(), trust.clone(), platform);
+                host.set_policy(
+                    client.identity.id(),
+                    serde_json::from_str(r#"{"apps":{"selected":["editor"]}}"#)?,
+                );
+                let listener = sra_transport::listen(local, &identity)?;
+                let address = listener.local_addr()?;
+                let (done, first_done) = oneshot::channel();
+                let prompts = prompts.clone();
+                tokio::spawn(async move {
+                    let approval: Approval = Arc::new(move |_| {
+                        prompts.fetch_add(1, Ordering::Relaxed);
+                        Box::pin(async { true })
+                    });
+                    let mut done = Some(done);
+                    while let Some(incoming) = listener.accept().await {
+                        if let Ok(connection) = incoming.await {
+                            let _ = host.serve(connection, approval.clone()).await;
+                            if let Some(done) = done.take() {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                });
+                let endpoint = sra_transport::client(local)?;
+                let paired = sra_session::Client::connect(
+                    &endpoint,
+                    address,
+                    peer,
+                    &client.identity,
+                    &client.trust,
+                    Arc::new(|_| Box::pin(async { true })),
+                    None,
+                )
+                .await?;
+                paired.close();
+                tokio::time::timeout(Duration::from_secs(5), first_done).await??;
+                hosts.push((
+                    CString::new(address.to_string())?,
+                    CString::new(hex::encode(peer))?,
+                    label,
+                    trust,
+                ));
+            }
+            anyhow::Ok(hosts)
+        })?;
+        for (address, peer, _, _) in &hosts {
+            assert_eq!(
+                unsafe { sra_fetch_catalog(handle, address.as_ptr(), peer.as_ptr()) },
+                0
+            );
+        }
+        let mut received = HashMap::new();
+        for _ in 0..2 {
+            let event = events.recv_timeout(Duration::from_secs(6))?;
+            assert_eq!(event["event"], "catalog");
+            assert_eq!(event["data"]["list"]["response"], true);
+            let apps = event["data"]["list"]["apps"].as_array().unwrap();
+            assert_eq!(apps.len(), 1);
+            assert_eq!(apps[0]["app"]["value"], "editor");
+            received.insert(
+                event["data"]["peer"].as_str().unwrap().to_owned(),
+                apps[0]["name"].as_str().unwrap().to_owned(),
+            );
+        }
+        for (_, peer, label, _) in &hosts {
+            assert_eq!(received[peer.to_str()?], *label);
+        }
+        let (address, peer, _, trust) = &hosts[0];
+        trust.revoke(&client.identity.id())?;
+        assert_eq!(
+            unsafe { sra_fetch_catalog(handle, address.as_ptr(), peer.as_ptr()) },
+            0
+        );
+        let event = events.recv_timeout(Duration::from_secs(6))?;
+        assert_eq!(event["event"], "catalog");
+        assert_eq!(event["data"]["peer"], peer.to_str()?);
+        assert_eq!(event["data"]["code"], SRA_ERR_NOT_PAIRED);
+        assert_eq!(prompts.load(Ordering::Relaxed), 2);
+        Ok(())
+    })
+}
 fn with_event_handle(
     check: impl FnOnce(*mut SraHandle, mpsc::Receiver<Value>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {

@@ -48,4 +48,8 @@ open -n "$app" --args --sra-profile Demo-Client
 ```
 
 Paired Clients receive the Host's policy-filtered application catalog over the
-local network. Interactive remote windows are not available in this build.
+local network. **All Applications** combines catalogs from nearby paired Macs
+and labels each app with its source. Select a Mac in the sidebar to filter the
+library. Apps from an offline Mac remain visible until the Client restarts,
+but cannot be opened while it is offline. Interactive remote windows are not
+available in this build.
