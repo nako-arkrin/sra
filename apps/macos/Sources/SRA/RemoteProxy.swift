@@ -263,7 +263,7 @@ enum RemoteProxyHelper {
                 guard let window = windows[message.id], let context = message.context,
                       context.window.value == message.id else { return }
                 contexts[message.id] = context
-                window.updateCaret(context.caret)
+                window.updateContext(context)
                 if keyID == message.id { menu.update(window: message.id, items: context.menus) }
             case .inputPaused:
                 windows[message.id]?.setInputPaused(message.paused == true)

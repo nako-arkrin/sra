@@ -4,6 +4,18 @@ use thiserror::Error;
 include!(concat!(env!("OUT_DIR"), "/sra.v1.rs"));
 
 pub use envelope::Body;
+impl InputEvent {
+    pub fn requires_window_context(&self) -> bool {
+        matches!(
+            self.event,
+            Some(
+                input_event::Event::Text(_)
+                    | input_event::Event::TextInsert(_)
+                    | input_event::Event::MenuAction(_)
+            )
+        )
+    }
+}
 pub const VERSION: u32 = 1;
 pub const MAX_MESSAGE: usize = 48 * 1024 * 1024;
 
@@ -117,6 +129,7 @@ mod tests {
                     width: 0.01,
                     height: 0.03,
                 }),
+                editable_text: true,
             }),
             Body::InputEvent(InputEvent {
                 window,
@@ -126,7 +139,10 @@ mod tests {
             Body::InputEvent(InputEvent {
                 window,
                 modifiers: 0,
-                event: Some(input_event::Event::Text("中文🦊".into())),
+                event: Some(input_event::Event::TextInsert(TextInsert {
+                    text: "中文🦊".into(),
+                    mac_key_code: Some(36),
+                })),
             }),
         ];
         for body in bodies {

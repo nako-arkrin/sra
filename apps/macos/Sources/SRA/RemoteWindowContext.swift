@@ -28,6 +28,12 @@ struct RemoteWindowContext: Codable, Equatable {
     let window: WireID<UInt64>
     let menus: [Item]
     let caret: Caret?
+    let editableText: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case window, menus, caret
+        case editableText = "editable_text"
+    }
 }
 
 #if DEBUG || SRA_EXPERIMENTAL_TRIAL
