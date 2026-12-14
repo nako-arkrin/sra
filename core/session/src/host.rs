@@ -80,7 +80,16 @@ impl Host {
     }
 
     pub async fn serve(&self, connection: quinn::Connection, approval: Approval) -> Result<()> {
-        let result = self.serve_inner(&connection, approval).await;
+        self.serve_with_status(connection, approval, |_, _| {}).await
+    }
+
+    pub async fn serve_with_status(
+        &self,
+        connection: quinn::Connection,
+        approval: Approval,
+        status: impl Fn(DeviceId, bool) + Send,
+    ) -> Result<()> {
+        let result = self.serve_inner(&connection, approval, status).await;
         if result.as_ref().is_err_and(|error| error.is::<NotPaired>()) {
             connection.close(
                 NOT_PAIRED_CLOSE_CODE.into(),
@@ -92,7 +101,12 @@ impl Host {
         result
     }
 
-    async fn serve_inner(&self, connection: &quinn::Connection, approval: Approval) -> Result<()> {
+    async fn serve_inner(
+        &self,
+        connection: &quinn::Connection,
+        approval: Approval,
+        status: impl Fn(DeviceId, bool) + Send,
+    ) -> Result<()> {
         let approval = self.limit_approval(approval);
         let ((mut channels, peer), _active) = self
             .admit(PAIRING_TIMEOUT, async {
@@ -194,12 +208,14 @@ impl Host {
             .send(Body::SessionReady(SessionReady {}))
             .await?;
         self.consume_resume(peer, &id);
+        status(peer, true);
         let result = tokio::select! {
             result = runtime.run(&mut channels.control, &mut channels.input, &mut channels.clipboard) => result,
             result = graphics => result,
             error = connection.closed() => Err(error.into()),
         };
         self.platform.reset(runtime.input.reset());
+        status(peer, false);
         if self.trust.knows(&peer) {
             *self.suspended.lock().unwrap() = Some(Suspended {
                 peer,

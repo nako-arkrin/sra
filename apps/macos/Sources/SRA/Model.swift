@@ -10,6 +10,11 @@ enum DeviceRole: String, CaseIterable, Identifiable {
     var id: Self { self }
     var hosts: Bool { self != .client }
     var connects: Bool { self != .host }
+    func serviceRole(setupComplete: Bool, sharingPaused: Bool) -> Self? {
+        guard setupComplete else { return nil }
+        return hosts && sharingPaused ? (connects ? .client : nil) : self
+    }
+
     var icon: String {
         switch self {
         case .both: "arrow.left.arrow.right"

@@ -297,7 +297,14 @@ pub unsafe extern "C" fn sra_start_host(
                 let connection = tokio::time::timeout(Duration::from_secs(5), incoming).await;
                 drop(pending);
                 if let Ok(Ok(connection)) = connection {
-                    let _ = host.serve(connection, approval).await;
+                    let _ = host
+                        .serve_with_status(connection, approval, |peer, connected| {
+                            callbacks.event(
+                                "host_peer",
+                                json!({ "peer": hex::encode(peer), "connected": connected }),
+                            );
+                        })
+                        .await;
                 }
             });
         }
