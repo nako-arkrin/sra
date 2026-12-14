@@ -1,7 +1,21 @@
 import AppKit
 import ApplicationServices
 import Network
+import Security
 import SwiftUI
+
+enum PersistentCaptureAvailability {
+    static func showsEntry(enabled: Bool, entitlement: () -> Bool = hasEntitlement) -> Bool {
+        enabled && entitlement()
+    }
+
+    private static func hasEntitlement() -> Bool {
+        guard let task = SecTaskCreateFromSelf(nil),
+              let value = SecTaskCopyValueForEntitlement(task, "com.apple.developer.persistent-content-capture" as CFString, nil),
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value as? Bool == true
+    }
+}
 
 @MainActor
 final class Permissions: ObservableObject {
