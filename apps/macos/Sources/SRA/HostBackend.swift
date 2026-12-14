@@ -39,19 +39,20 @@ final class MacHostBackend: HostBackend {
 
     func applications(for peer: AuthenticatedPeer) throws -> [SharedApplication] {
         guard model.trusts(peer) else { throw HostError.notAllowed }
-        return model.installed.filter { model.policy.shares($0.id) }.map { app in
+        return model.installed.filter { model.policy.shares($0.id) && $0.launchURL != nil }.map { app in
             SharedApplication(id: app.id, name: app.name, icon: iconData(app.icon))
         }
     }
 
     func launch(appID: String, for peer: AuthenticatedPeer) async throws {
         guard model.trusts(peer), model.policy.shares(appID),
-              let app = model.installed.first(where: { $0.id == appID }) else {
+              let url = model.installed.first(where: { $0.id == appID })?.launchURL else {
             throw HostError.notAllowed
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
-        _ = try await NSWorkspace.shared.openApplication(at: app.url, configuration: configuration)
+        configuration.createsNewApplicationInstance = true
+        _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
     }
 
     func openWindows(appID: String, for peer: AuthenticatedPeer) async throws -> [SharedWindow] {
@@ -83,12 +84,16 @@ final class MacHostBackend: HostBackend {
         try requireWindowAccess(appID: appID, peer: peer)
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         try requireWindowAccess(appID: appID, peer: peer)
-        return content.windows.filter { $0.owningApplication?.bundleIdentifier == appID }
+        guard let app = model.installed.first(where: { $0.id == appID }) else { return [] }
+        return content.windows.filter { window in
+            guard let owner = window.owningApplication, owner.bundleIdentifier == app.bundleID else { return false }
+            return NSRunningApplication(processIdentifier: owner.processID)?.bundleURL?.resolvingSymlinksInPath() == app.url
+        }
     }
 
     private func requireWindowAccess(appID: String, peer: AuthenticatedPeer) throws {
         guard model.trusts(peer),
-              model.installed.contains(where: { $0.id == appID }),
+              model.installed.first(where: { $0.id == appID })?.launchURL != nil,
               model.policy.allowsOpenWindow(appID: appID, authenticatedPeerID: peer.id) else {
             throw HostError.notAllowed
         }

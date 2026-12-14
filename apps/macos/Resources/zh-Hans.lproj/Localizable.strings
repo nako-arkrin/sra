@@ -20,7 +20,11 @@
 "Share" = "共享";
 "Find installed apps" = "查找已安装的应用";
 "%lld selected" = "已选择 %lld 项";
-"All installed apps in Applications and System Applications are visible to paired Macs." = "已配对的 Mac 可以看到应用程序及系统应用程序文件夹中的所有已安装应用。";
+"Paired Macs can see all eligible apps in Applications, your Applications folder, and System Applications." = "已配对的 Mac 可以看到“应用程序”、你的“应用程序”文件夹及系统应用程序中符合条件的应用。";
+"No installed apps found" = "未找到已安装的应用";
+"No matching applications" = "没有匹配的应用";
+"Clear Search" = "清除搜索";
+"No apps selected. Paired Macs won’t see any apps." = "未选择任何应用。已配对的 Mac 将看不到应用。";
 "Review Permissions" = "检查权限";
 "Change these permissions any time in System Settings." = "你可以随时在系统设置中更改这些权限。";
 "Screen Recording" = "屏幕录制";
@@ -33,7 +37,7 @@
 "Not granted" = "未授权";
 "Not checked" = "尚未检查";
 "Checking…" = "正在检查…";
-"Browsing" = "正在查找";
+"Permission not verified" = "尚未验证权限";
 "Blocked" = "已阻止";
 "Unavailable" = "不可用";
 "Open System Settings" = "打开系统设置";

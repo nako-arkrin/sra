@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 
 enum DeviceRole: String, CaseIterable, Identifiable {
@@ -34,15 +35,26 @@ enum SharingMode: String, CaseIterable, Identifiable {
 
 struct InstalledApp: Identifiable {
     let id: String
+    let bundleID: String
     let name: String
+    let version: String?
     let url: URL
 
     var icon: NSImage { NSWorkspace.shared.icon(forFile: url.path) }
 
-    static func scan() -> [Self] {
+    var launchURL: URL? {
+        guard url.resolvingSymlinksInPath() == url,
+              let info = Self.metadata(at: url), info["CFBundleIdentifier"] as? String == bundleID,
+              (info["LSUIElement"] as? NSNumber)?.boolValue != true,
+              Self.hasExecutable(at: url, info: info) else { return nil }
+        return url
+    }
+
+    static func scan(directories: [URL]? = nil) -> [Self] {
         let fm = FileManager.default
-        let directories = [
+        let directories = directories ?? [
             URL(fileURLWithPath: "/System/Applications"),
+            URL(fileURLWithPath: "/System/Cryptexes/App/System/Applications"),
             URL(fileURLWithPath: "/Applications"),
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
         ]
@@ -51,19 +63,44 @@ struct InstalledApp: Identifiable {
             guard let files = fm.enumerator(at: directory, includingPropertiesForKeys: [.isPackageKey],
                                            options: [.skipsHiddenFiles]) else { continue }
             for case let url as URL in files {
-                if url.pathExtension == "app" {
+                if url.pathExtension.lowercased() == "app" {
                     files.skipDescendants()
-                    guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
-                          bundle.executableURL != nil, id != Bundle.main.bundleIdentifier,
-                          (bundle.object(forInfoDictionaryKey: "LSUIElement") as? NSNumber)?.boolValue != true
+                    let target = url.resolvingSymlinksInPath().standardizedFileURL
+                    guard let info = metadata(at: target), let bundleID = info["CFBundleIdentifier"] as? String,
+                          bundleID != Bundle.main.bundleIdentifier,
+                          (info["LSUIElement"] as? NSNumber)?.boolValue != true,
+                          hasExecutable(at: target, info: info)
                     else { continue }
-                    apps[id] = Self(id: id, name: fm.displayName(atPath: url.path), url: url)
+                    let id = SHA256.hash(data: Data("\(bundleID)\u{0}\(target.path)".utf8))
+                        .map { String(format: "%02x", $0) }.joined()
+                    apps[id] = Self(id: id, bundleID: bundleID, name: fm.displayName(atPath: url.path),
+                                    version: info["CFBundleShortVersionString"] as? String, url: target)
                 } else if (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true {
                     files.skipDescendants()
                 }
             }
         }
-        return apps.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return apps.values.sorted {
+            let nameOrder = $0.name.localizedStandardCompare($1.name)
+            return nameOrder == .orderedSame ? $0.url.path < $1.url.path : nameOrder == .orderedAscending
+        }
+    }
+
+    private static func metadata(at url: URL) -> [String: Any]? {
+        let plist = url.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plist) else { return nil }
+        return (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
+    }
+
+    private static func hasExecutable(at url: URL, info: [String: Any]) -> Bool {
+        guard let name = info["CFBundleExecutable"] as? String,
+              !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return false }
+        let path = url.appendingPathComponent("Contents/MacOS").appendingPathComponent(name).path
+        return FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    static func availableSelection(_ selected: Set<String>, in apps: [Self]) -> Set<String> {
+        selected.intersection(apps.map(\.id))
     }
 }
 
@@ -106,6 +143,7 @@ final class AppModel: ObservableObject {
 
     private let defaults: UserDefaults
     let core: CoreSession
+    private var scanTask: Task<Void, Never>?
 
     var policy: HostPolicy {
         let mode = defaults.string(forKey: "sharingMode").flatMap(SharingMode.init(rawValue:)) ?? .selected
@@ -127,10 +165,14 @@ final class AppModel: ObservableObject {
     }
 
     func reloadApps() {
-        Task.detached {
+        scanTask?.cancel()
+        scanTask = Task.detached {
             let apps = InstalledApp.scan()
-            await MainActor.run { self.installed = apps }
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                self.installed = apps
+                self.selected = InstalledApp.availableSelection(self.selected, in: apps)
+            }
         }
     }
-
 }

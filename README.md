@@ -22,8 +22,12 @@ instead; don’t change your system security settings.
 
 First-run setup lets you choose a Host, Client, or combined role. Hosts default to
 sharing only selected apps, and can switch to sharing all apps from Settings.
-The app picker scans system Applications, `/Applications`, and
-`~/Applications`, excluding menu-bar agents marked `LSUIElement`. Access to an
+The app picker scans system Applications (including Safari in the system
+Cryptex), `/Applications`, and `~/Applications`, excluding menu-bar agents
+marked `LSUIElement`. Different copies of an app are separate choices. Bundles
+removed from these folders are no longer selected. If upgrading from the
+original preview, reselect your apps: its bundle-ID-only settings did not
+identify a specific copy safely. Access to an
 already-open window is a separate opt-in per paired device and applies only to
 shared apps. It does not change display, sleep, login, or system security settings.
 
