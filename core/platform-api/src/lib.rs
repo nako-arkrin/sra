@@ -4,7 +4,9 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, ensure};
 use sra_graphics::Image;
 use sra_input::InputState;
-use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent, Rect, Window};
+use sra_protocol::{
+    App, AppId, Capability, ClipboardSync, InputEvent, Rect, Window, WindowContext,
+};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ManagedWindow {
@@ -92,6 +94,12 @@ pub trait AppProxy: Send + Sync {
 pub trait InputInjector: Send + Sync {
     fn inject(&self, event: &InputEvent) -> Result<()>;
     fn reset(&self, pressed: InputState);
+    fn inject_for_peer(&self, event: &InputEvent, _peer: &[u8; 32]) -> Result<()> {
+        self.inject(event)
+    }
+    fn window_context(&self, _window: u64, _peer: &[u8; 32]) -> Result<Option<WindowContext>> {
+        Ok(None)
+    }
 }
 
 pub trait VirtualDisplay: Send + Sync {

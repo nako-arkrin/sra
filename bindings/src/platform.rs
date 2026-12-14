@@ -122,20 +122,44 @@ impl AppLauncher for NativePlatform {
 }
 
 impl InputInjector for NativePlatform {
+    fn window_context(
+        &self,
+        window: u64,
+        peer: &[u8; 32],
+    ) -> Result<Option<sra_protocol::WindowContext>> {
+        self.json(
+            "window_context",
+            &serde_json::json!({ "window": window, "peer": hex::encode(peer) }),
+        )
+    }
+
+    fn inject_for_peer(&self, event: &InputEvent, peer: &[u8; 32]) -> Result<()> {
+        if !event.requires_window_context() {
+            return self.inject(event);
+        }
+        translate_input_response(self.request(
+            "window_context_input",
+            &serde_json::json!({ "input": event, "peer": hex::encode(peer) }),
+        )?)
+    }
+
     fn inject(&self, event: &InputEvent) -> Result<()> {
-        let response = self.request("input", event)?;
-        if response == br#""input_target_unavailable""# {
-            return Err(InputTargetUnavailable.into());
-        }
-        if response == br#""local_input_active""# {
-            return Err(LocalInputActive.into());
-        }
-        Ok(())
+        translate_input_response(self.request("input", event)?)
     }
 
     fn reset(&self, pressed: InputState) {
         let _ = self.request("reset_input", &pressed);
     }
+}
+
+fn translate_input_response(response: Vec<u8>) -> Result<()> {
+    if response == br#""input_target_unavailable""# {
+        return Err(InputTargetUnavailable.into());
+    }
+    if response == br#""local_input_active""# {
+        return Err(LocalInputActive.into());
+    }
+    Ok(())
 }
 
 impl ClipboardProvider for NativePlatform {

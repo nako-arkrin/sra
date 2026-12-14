@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CryptoKit
 import Darwin
 import ScreenCaptureKit
 
@@ -67,7 +68,7 @@ final class MacHostBackend {
             }
         }
         switch operation {
-        case "capabilities": return Data(#"["Qoi","Lz4","Input"]"#.utf8)
+        case "capabilities": return Data(#"["Qoi","Lz4","Input","WindowContext"]"#.utf8)
         case "remote_input_allowed":
             return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
         case "local_input_active": return Data((HostLocalInput.isActive() ? "true" : "false").utf8)
@@ -75,6 +76,11 @@ final class MacHostBackend {
         case "launch": return await launch(body)
         case "capture": return await capture(body)
         case "input": return inject(body)
+        case "window_context": return windowContext(body)
+        case "window_context_input":
+            struct Request: Decodable { let input: RemoteInput; let peer: String }
+            guard let request = try? JSONDecoder().decode(Request.self, from: body) else { return nil }
+            return inject(request.input, peer: request.peer)
         case "reset_input":
             releaseInput()
             return Data()
@@ -234,8 +240,12 @@ final class MacHostBackend {
     }
 
     private func inject(_ body: Data) -> Data {
+        guard let input = try? JSONDecoder().decode(RemoteInput.self, from: body) else { return Data() }
+        return inject(input, peer: nil)
+    }
+
+    private func inject(_ input: RemoteInput, peer: String?) -> Data {
         guard !stopped, let remoteEventSource, AXIsProcessTrusted(), screenRecordingAllowed(),
-              let input = try? JSONDecoder().decode(RemoteInput.self, from: body),
               let surface = windows[input.window.value], model.policy.shares(surface.app.id),
               surface.app.launchURL != nil,
               let process = NSRunningApplication(processIdentifier: surface.pid),
@@ -246,6 +256,10 @@ final class MacHostBackend {
         let localActivity = Data(#""local_input_active""#.utf8)
         guard !HostLocalInput.isActive() else { return localActivity }
         let unresolved = Data(#""input_target_unavailable""#.utf8)
+        let menuAction = input.event.menuAction
+        if menuAction != nil {
+            guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved }
+        }
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
         guard let target = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved }
         let sameTarget = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID &&
@@ -254,13 +268,16 @@ final class MacHostBackend {
         if !isFocused(target, in: app) {
             guard buttons == 0, keys.isEmpty else { return unresolved }
             let previous = sameTarget ? buttons : 0
-            guard let point = input.event.pointer, point.beginsPress(previous: previous) else {
+            guard Self.canRaiseForInput(input.event, previousButtons: previous) else {
                 return hover ? Data() : unresolved
             }
             guard !HostLocalInput.isActive() else { return localActivity }
-            guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return unresolved }
-            _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
-            _ = process.activate(options: [])
+            guard Self.raiseAndConfirmFocus(raise: {
+                guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return false }
+                _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
+                _ = process.activate(options: [])
+                return true
+            }, focused: { isFocused(target, in: app) }) else { return unresolved }
         }
         if !sameTarget {
             releaseInput()
@@ -270,7 +287,20 @@ final class MacHostBackend {
         guard isFocused(target, in: app) else { return unresolved }
         guard !HostLocalInput.isActive() else { return localActivity }
         let flags = RemoteInput.flags(input.modifiers)
-        if let key = input.event.key, let code = RemoteInput.keyCode(for: key.usage),
+        if let text = input.event.textInsert?.text ?? input.event.text {
+            guard let peer, canLaunch(surface.app.id, for: peer),
+                  editableSelection(in: app, target: target) != nil,
+                  isFocused(target, in: app), canLaunch(surface.app.id, for: peer) else { return unresolved }
+            guard !HostLocalInput.isActive() else { return localActivity }
+            Self.postText(text, keyCode: input.event.textInsert?.macKeyCode, source: remoteEventSource, pid: pid)
+        } else if let action = menuAction {
+            guard let peer, canLaunch(surface.app.id, for: peer),
+                  let item = menuTree(in: app).actions[action],
+                  axAttribute(item, kAXEnabledAttribute) as? Bool == true,
+                  isFocused(target, in: app), canLaunch(surface.app.id, for: peer) else { return unresolved }
+            guard !HostLocalInput.isActive() else { return localActivity }
+            guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { return unresolved }
+        } else if let key = input.event.key, let code = RemoteInput.keyCode(for: key.usage),
            !(flags.contains(.maskCommand) && [UInt32(0x2b), 0x14, 0x0b].contains(key.usage)) {
             let event = CGEvent(keyboardEventSource: remoteEventSource, virtualKey: code, keyDown: key.pressed)
             event?.flags = flags
@@ -307,6 +337,148 @@ final class MacHostBackend {
             event?.postToPid(pid)
         }
         return Data()
+    }
+
+    static func canRaiseForInput(_ event: RemoteInput.Event, previousButtons: UInt32) -> Bool {
+        event.menuAction != nil || event.pointer?.beginsPress(previous: previousButtons) == true
+    }
+
+    static func raiseAndConfirmFocus(raise: () -> Bool, focused: () -> Bool) -> Bool {
+        raise() && focused()
+    }
+
+    private func windowContext(_ body: Data) -> Data? {
+        struct Request: Decodable { let window: UInt64; let peer: String }
+        guard let request = try? JSONDecoder().decode(Request.self, from: body),
+              AXIsProcessTrusted(), screenRecordingAllowed(),
+              let surface = windows[request.window], canLaunch(surface.app.id, for: request.peer),
+              let launchDate = processes[surface.pid]?.launchDate,
+              NSRunningApplication(processIdentifier: surface.pid)?.launchDate == launchDate else {
+            return Data("null".utf8)
+        }
+        let app = AXUIElementCreateApplication(surface.pid)
+        let menus = menuTree(in: app).items
+        let selection = accessibilityWindow(surface, in: app).flatMap { target in
+            isFocused(target, in: app) ? editableSelection(in: app, target: target) : nil
+        }
+        let caret = selection.flatMap { self.caret(element: $0.element, selection: $0.range, frame: surface.window.frame) }
+        guard canLaunch(surface.app.id, for: request.peer) else { return Data("null".utf8) }
+        return try? JSONEncoder().encode(RemoteWindowContext(window: WireID(value: request.window), menus: menus,
+                                                            caret: caret, editableText: selection != nil))
+    }
+
+    private func axAttribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    private func axElement(_ value: CFTypeRef?) -> AXUIElement? {
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return unsafeDowncast(value, to: AXUIElement.self)
+    }
+
+    private func menuTree(in app: AXUIElement) -> (items: [RemoteWindowContext.Item], actions: [String: AXUIElement]) {
+        guard let bar = axElement(axAttribute(app, kAXMenuBarAttribute)) else { return ([], [:]) }
+        var budget = 240
+        var titleBudget = 8_192
+        var actions: [String: AXUIElement] = [:]
+        func read(_ parent: AXUIElement, path: String, depth: Int) -> [RemoteWindowContext.Item] {
+            guard depth < 8, budget > 0,
+                  let children = axAttribute(parent, kAXChildrenAttribute) as? [AXUIElement] else { return [] }
+            var items: [RemoteWindowContext.Item] = []
+            for (index, child) in children.enumerated() {
+                guard budget > 0 else { break }
+                budget -= 1
+                let role = axAttribute(child, kAXRoleAttribute) as? String
+                if role == kAXMenuRole {
+                    items += read(child, path: "\(path)/\(index)", depth: depth + 1)
+                    continue
+                }
+                guard role == kAXMenuBarItemRole || role == kAXMenuItemRole,
+                      let title = axAttribute(child, kAXTitleAttribute) as? String,
+                      !title.isEmpty, title.utf8.count <= min(512, titleBudget),
+                      !(depth == 0 && index == 0 && (title == "Apple" || title == "")) else { continue }
+                let identifier = (axAttribute(child, kAXIdentifierAttribute) as? String).flatMap {
+                    $0.utf8.count <= 512 ? $0 : nil
+                } ?? ""
+                let itemPath = "\(path)/\(index):\(identifier.utf8.count):\(identifier):\(title.utf8.count):\(title)"
+                titleBudget -= title.utf8.count
+                let id = SHA256.hash(data: Data(itemPath.utf8)).map { String(format: "%02x", $0) }.joined()
+                let modifiers = (axAttribute(child, kAXMenuItemCmdModifiersAttribute) as? NSNumber)?.uint32Value ?? 0
+                let shortcut = axAttribute(child, kAXMenuItemCmdCharAttribute) as? String ?? ""
+                let subtree = read(child, path: itemPath, depth: depth + 1)
+                let enabled = axAttribute(child, kAXEnabledAttribute) as? Bool ?? false
+                if enabled && subtree.isEmpty && role == kAXMenuItemRole,
+                   (axAttribute(child, kAXChildrenAttribute) as? [AXUIElement])?.isEmpty != false {
+                    actions[id] = child
+                }
+                items.append(.init(id: id, title: title, enabled: enabled,
+                                   checked: (axAttribute(child, kAXMenuItemMarkCharAttribute) as? String)?.isEmpty == false,
+                                   shortcut: shortcut.count == 1 ? shortcut.lowercased() : "",
+                                   modifiers: (modifiers & 8 == 0 ? 8 : 0) | (modifiers & 1) | (modifiers & 2 == 0 ? 0 : 4) |
+                                       (modifiers & 4 == 0 ? 0 : 2),
+                                   children: subtree))
+            }
+            return items
+        }
+        let items = read(bar, path: "", depth: 0)
+        return (items, actions)
+    }
+
+    private func editableSelection(in app: AXUIElement, target: AXUIElement) -> (element: AXUIElement, range: CFRange)? {
+        guard let element = axElement(axAttribute(app, kAXFocusedUIElementAttribute)),
+              let window = axElement(axAttribute(element, kAXWindowAttribute)), CFEqual(window, target),
+              let range = axAttribute(element, kAXSelectedTextRangeAttribute),
+              CFGetTypeID(range) == AXValueGetTypeID() else { return nil }
+        var selection = CFRange()
+        guard AXValueGetValue(unsafeDowncast(range, to: AXValue.self), .cfRange, &selection),
+              selection.location >= 0,
+              [kAXSelectedTextAttribute, kAXValueAttribute].contains(where: { attribute in
+                  var writable = DarwinBoolean(false)
+                  return AXUIElementIsAttributeSettable(element, attribute as CFString, &writable) == .success && writable.boolValue
+              }) else { return nil }
+        return (element, selection)
+    }
+
+    private func caret(element: AXUIElement, selection: CFRange, frame: CGRect) -> RemoteWindowContext.Caret? {
+        guard frame.width > 0, frame.height > 0 else { return nil }
+        var selection = selection
+        selection.length = 0
+        guard let caretRange = AXValueCreate(.cfRange, &selection) else { return nil }
+        var value: CFTypeRef?
+        var rect = CGRect.zero
+        guard AXUIElementCopyParameterizedAttributeValue(element, kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                          caretRange, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cgRect, &rect),
+              !rect.isEmpty || rect.height > 0,
+              [rect.minX, rect.minY, rect.width, rect.height].allSatisfy(\.isFinite),
+              frame.insetBy(dx: -2, dy: -2).contains(rect.origin) else { return nil }
+        return .init(x: (rect.minX - frame.minX) / frame.width, y: (rect.minY - frame.minY) / frame.height,
+                     width: rect.width / frame.width, height: rect.height / frame.height)
+    }
+
+    static func unicodeEvents(_ units: [UInt16], keyCode: UInt16?, source: CGEventSource) -> [CGEvent] {
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode ?? 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode ?? 0, keyDown: false) else { return [] }
+        down.flags = []
+        up.flags = []
+        units.withUnsafeBufferPointer { down.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
+        return [down, up]
+    }
+
+    private static func postText(_ text: String, keyCode: UInt16?, source: CGEventSource, pid: pid_t) {
+        func post(_ units: [UInt16]) {
+            unicodeEvents(units, keyCode: keyCode, source: source).forEach { $0.postToPid(pid) }
+        }
+        var units: [UInt16] = []
+        for scalar in text.unicodeScalars {
+            let next = String(scalar).utf16
+            if units.count + next.count > 20 { post(units); units.removeAll(keepingCapacity: true) }
+            units.append(contentsOf: next)
+        }
+        if !units.isEmpty { post(units) }
     }
 
     private func releaseInput() {

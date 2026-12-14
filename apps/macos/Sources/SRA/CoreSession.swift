@@ -114,6 +114,7 @@ final class CoreSession: ObservableObject {
     private var detachedWindows = DetachedProxyWindows()
     private var remoteWindows: [UInt64: String] = [:]
     private var activeProxyWindows: Set<UInt64> = []
+    private var remoteWindowContext = false
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
     #endif
     private var handle: OpaquePointer?
@@ -470,11 +471,20 @@ final class CoreSession: ObservableObject {
             if let app = remoteWindows[id] {
                 proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, width: w, height: h))
             }
+        } else if let raw = payload["WindowContext"], let data = try? JSONSerialization.data(withJSONObject: raw),
+                  data.count < 60_000, let context = try? JSONDecoder().decode(RemoteWindowContext.self, from: data),
+                  let app = remoteWindows[context.window.value], activeProxyWindows.contains(context.window.value) {
+            proxies[app]?.proxy.channel.send(.init(kind: .context, id: context.window.value, context: context))
         } else if let rejection = payload["RequestRejected"] as? [String: Any],
                   let reason = rejection["reason"] as? String, !reason.isEmpty {
             switch reason {
-            case "local_input_active": remoteInputPaused = !activeProxyWindows.isEmpty
-            case "local_input_resumed": remoteInputPaused = false
+            case "local_input_active", "local_input_resumed":
+                remoteInputPaused = reason == "local_input_active" && !activeProxyWindows.isEmpty
+                for id in activeProxyWindows {
+                    if let app = remoteWindows[id] {
+                        proxies[app]?.proxy.channel.send(.init(kind: .inputPaused, id: id, paused: remoteInputPaused))
+                    }
+                }
             default: error = Self.windowRejection(reason)
             }
         }
@@ -526,7 +536,7 @@ final class CoreSession: ObservableObject {
             }
             remoteWindows[id] = app.id
             if let channel = proxies[app.id]?.proxy.channel {
-                channel.send(.init(kind: .open, id: id, surface: surface))
+                channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext, paused: remoteInputPaused))
                 channel.display(frame, id: id)
                 activeProxyWindows.insert(id)
                 sendRemoteCommand(["command": "restore", "window": id])
@@ -557,9 +567,15 @@ final class CoreSession: ObservableObject {
         switch message.kind {
         case .input:
             guard let input = message.input, input.window.value == message.id,
+                  !input.event.requiresWindowContext || (remoteWindowContext && !remoteInputPaused),
                   let data = try? JSONEncoder().encode(input),
                   let event = try? JSONSerialization.jsonObject(with: data) else { return }
             sendRemoteCommand(["command": "input", "event": event])
+        case .requestContext:
+            guard remoteWindowContext, activeProxyWindows.contains(message.id) else { return }
+            var command: [String: Any] = ["command": "window_context", "window": message.id]
+            if let request = message.requestID { command["request_id"] = request }
+            sendRemoteCommand(command)
         case .close, .minimize:
             deactivateProxy(message.id)
             if message.kind == .close {
@@ -569,6 +585,7 @@ final class CoreSession: ObservableObject {
             sendRemoteCommand(["command": "minimize", "window": message.id])
         case .restore:
             activeProxyWindows.insert(message.id)
+            proxies[appID]?.proxy.channel.send(.init(kind: .inputPaused, id: message.id, paused: remoteInputPaused))
             sendRemoteCommand(["command": "restore", "window": message.id])
         default: break
         }
@@ -698,6 +715,10 @@ final class CoreSession: ObservableObject {
                                         deadline: .now.advanced(by: PairingPrompt.lifetime))
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
         case "connected":
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            let capabilities = (payload["capabilities"] as? [String: Any])?["capabilities"] as? [Int]
+            remoteWindowContext = capabilities?.contains(10) == true
+            #endif
             connected = connecting ?? connected
             let route = (payload["path"] as? String).flatMap(ConnectionRoute.init(rawValue:))
             connectionRoute = route
