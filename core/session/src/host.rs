@@ -38,6 +38,7 @@ struct Suspended {
     launched: BTreeMap<u64, Launched>,
 }
 
+#[derive(Clone)]
 struct Launched {
     app: AppId,
     new_instance: bool,
@@ -170,6 +171,7 @@ impl Host {
             .tx
             .send(Body::SessionReady(SessionReady {}))
             .await?;
+        self.consume_resume(peer, &id);
         let result = tokio::select! {
             result = runtime.run(&mut channels.control, &mut channels.input, &mut channels.clipboard) => result,
             result = graphics => result,
@@ -208,7 +210,7 @@ impl Host {
                 BTreeMap::new(),
             )),
             Body::SessionResume(resume) => {
-                let mut suspended = self.suspended.lock().unwrap();
+                let suspended = self.suspended.lock().unwrap();
                 let previous = suspended.as_ref().context("no session to resume")?;
                 ensure!(
                     previous.peer == peer
@@ -216,10 +218,19 @@ impl Host {
                         && previous.expires > Instant::now(),
                     "session cannot be resumed"
                 );
-                let previous = suspended.take().unwrap();
-                Ok((previous.id, previous.launched))
+                Ok((previous.id.clone(), previous.launched.clone()))
             }
             _ => anyhow::bail!("expected session open or resume"),
+        }
+    }
+
+    fn consume_resume(&self, peer: DeviceId, id: &SessionId) {
+        let mut suspended = self.suspended.lock().unwrap();
+        if suspended
+            .as_ref()
+            .is_some_and(|saved| saved.peer == peer && saved.id == *id)
+        {
+            suspended.take();
         }
     }
 }
@@ -624,6 +635,28 @@ mod tests {
             Trust::default(),
             Arc::new(MockPlatform::default()),
         )
+    }
+
+    #[test]
+    fn unfinished_resume_does_not_consume_saved_session() -> Result<()> {
+        let host = host();
+        let peer = [1; 32];
+        let id = SessionId { value: vec![2; 32] };
+        *host.suspended.lock().unwrap() = Some(Suspended {
+            peer,
+            id: id.clone(),
+            expires: Instant::now() + RECONNECT_GRACE,
+            launched: BTreeMap::new(),
+        });
+        let request = Body::SessionResume(sra_protocol::SessionResume {
+            session: Some(id.clone()),
+        });
+        assert_eq!(host.open(peer, request.clone())?.0, id);
+        // A failed setup after open has not committed the resume.
+        assert_eq!(host.open(peer, request.clone())?.0, id);
+        host.consume_resume(peer, &id);
+        assert!(host.open(peer, request).is_err());
+        Ok(())
     }
 
     #[tokio::test]
