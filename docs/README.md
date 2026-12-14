@@ -13,7 +13,7 @@ cargo test --workspace
 cargo build --release -p sra-bindings
 ```
 
-The loopback test uses UDP multicast DNS and QUIC on localhost. CI builds a universal macOS 14+ static library and C header for Swift integration.
+The loopback test uses UDP multicast DNS and QUIC on localhost. CI builds and verifies the universal macOS 14+ static library and C header without uploading artifacts. See the [bindings guide](../bindings/README.md) to generate a downloadable package on demand.
 
 - [架构 / Architecture](architecture/README.md)
 - [协议 / Protocol (unstable)](protocol/README.md)
