@@ -4,6 +4,18 @@ import XCTest
 @testable import SRA
 
 final class RemoteProxyTests: XCTestCase {
+    @MainActor
+    func testOverlappingAccessibilityWindowsPreferTitleThenFocus() {
+        let frame = CGRect(x: 20, y: 30, width: 600, height: 400)
+        let windows = [("One", frame, true), ("Two", frame, false)]
+        XCTAssertEqual(MacHostBackend.fallbackAXWindowIndex(title: "Two", frame: frame, candidates: windows), 1)
+        XCTAssertEqual(MacHostBackend.fallbackAXWindowIndex(title: nil, frame: frame, candidates: windows), 0)
+        XCTAssertEqual(MacHostBackend.fallbackAXWindowIndex(title: "Same", frame: frame,
+            candidates: [("Same", frame, false), ("Same", frame, true)]), 1)
+        XCTAssertNil(MacHostBackend.fallbackAXWindowIndex(title: nil, frame: frame,
+            candidates: [(nil, frame, false), (nil, frame, false)]))
+    }
+
     func testReattachUsesOnlyDetachedWindowsOfTheSameApp() {
         var detached = DetachedProxyWindows()
         detached.insert(.init(window: .init(value: 1), app: .init(value: "a"), title: "", bounds: nil))

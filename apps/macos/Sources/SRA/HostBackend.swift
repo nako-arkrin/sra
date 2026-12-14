@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import ScreenCaptureKit
 
 @MainActor
@@ -298,13 +299,43 @@ final class MacHostBackend {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
               let candidates = value as? [AXUIElement] else { return nil }
-        let frame = surface.window.frame
-        let matches = candidates.filter { window in
-            guard let bounds = accessibilityBounds(window) else { return false }
+        let ids = candidates.map { window -> CGWindowID? in
+            var id: CGWindowID = 0
+            guard Self.getAXWindowID?(window, &id) == .success, id != 0 else { return nil }
+            return id
+        }
+        if let exact = ids.firstIndex(of: surface.window.windowID) { return candidates[exact] }
+        let matches = candidates.indices.filter { ids[$0] == nil }.map { index in
+            let window = candidates[index]
+            var title: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title)
+            return (window, title as? String, accessibilityBounds(window), isFocused(window, in: app))
+        }
+        guard let index = Self.fallbackAXWindowIndex(title: surface.window.title, frame: surface.window.frame,
+                                                    candidates: matches.map { ($0.1, $0.2, $0.3) }) else { return nil }
+        return matches[index].0
+    }
+
+    private typealias AXWindowIDLookup = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private static let getAXWindowID: AXWindowIDLookup? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
+        return unsafeBitCast(symbol, to: AXWindowIDLookup.self)
+    }()
+
+    static func fallbackAXWindowIndex(title: String?, frame: CGRect, candidates: [(title: String?, bounds: CGRect?, focused: Bool)]) -> Int? {
+        let matches = candidates.indices.filter { index in
+            guard let bounds = candidates[index].bounds else { return false }
             return abs(bounds.minX - frame.minX) < 3 && abs(bounds.minY - frame.minY) < 3 &&
                 abs(bounds.width - frame.width) < 3 && abs(bounds.height - frame.height) < 3
         }
-        return matches.count == 1 ? matches.first : nil
+        let titled = matches.filter { index in
+            guard let title, !title.isEmpty else { return false }
+            return candidates[index].title == title
+        }
+        if titled.count == 1 { return titled.first }
+        if !titled.isEmpty { return titled.first { candidates[$0].focused } }
+        if matches.count == 1 { return matches.first }
+        return matches.first { candidates[$0].focused }
     }
 
     private func accessibilityBounds(_ window: AXUIElement) -> CGRect? {
