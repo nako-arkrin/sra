@@ -1,0 +1,592 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use sra_graphics::Encoder;
+use sra_input::InputState;
+use sra_platform_api::{HostPlatform, ManagedWindow};
+use sra_protocol::{
+    AppId, AppInstanceId, AppList, AppStateChanged, Body, Capability, ClipboardPermission,
+    ClipboardSync, Compression, RequestRejected, SessionId, SessionOpen, SessionReady, Stream,
+    StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle,
+};
+use sra_security::{DeviceId, Identity, PeerPolicy};
+use sra_transport::{Channels, Sender};
+use tokio::sync::{Semaphore, mpsc};
+
+use crate::{Approval, HANDSHAKE_TIMEOUT, RECONNECT_GRACE, Trust, auth, exchange, valid_clipboard};
+
+const MAX_SHARED_WINDOWS: usize = 8;
+const MAX_OPENED_INSTANCES: usize = 32;
+
+pub struct Host {
+    identity: Identity,
+    trust: Trust,
+    platform: Arc<dyn HostPlatform>,
+    policies: Mutex<BTreeMap<DeviceId, PeerPolicy>>,
+    active: Semaphore,
+    suspended: Mutex<Option<Suspended>>,
+}
+
+struct Suspended {
+    peer: DeviceId,
+    id: SessionId,
+    expires: Instant,
+    launched: BTreeMap<u64, Launched>,
+}
+
+struct Launched {
+    app: AppId,
+    new_instance: bool,
+    created_windows: BTreeSet<u64>,
+}
+
+impl Host {
+    pub fn new(identity: Identity, trust: Trust, platform: Arc<dyn HostPlatform>) -> Self {
+        Self {
+            identity,
+            trust,
+            platform,
+            policies: Mutex::default(),
+            active: Semaphore::new(1),
+            suspended: Mutex::default(),
+        }
+    }
+
+    pub fn policy(&self, peer: &DeviceId) -> PeerPolicy {
+        self.policies
+            .lock()
+            .unwrap()
+            .get(peer)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_policy(&self, peer: DeviceId, policy: PeerPolicy) {
+        self.policies.lock().unwrap().insert(peer, policy);
+    }
+
+    pub async fn serve(&self, connection: quinn::Connection, approval: Approval) -> Result<()> {
+        let result = self.serve_inner(&connection, approval).await;
+        connection.close(0u32.into(), b"session ended");
+        result
+    }
+
+    async fn serve_inner(&self, connection: &quinn::Connection, approval: Approval) -> Result<()> {
+        // Bound the host to one pending pairing or active interactive client.
+        let _active = self.active.try_acquire().context("host already in use")?;
+        let (mut channels, peer, request, support) =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                let mut channels = Channels::establish(connection, true).await?;
+                let peer = auth::authenticate(
+                    &mut channels.control,
+                    &self.identity,
+                    &self.trust,
+                    None,
+                    &sra_transport::binding(connection)?,
+                    approval,
+                    false,
+                )
+                .await?;
+                let platform_caps = self.platform.capabilities();
+                let support = exchange(
+                    &mut channels,
+                    &platform_caps
+                        .into_iter()
+                        .filter(|cap| {
+                            matches!(
+                                cap,
+                                Capability::Qoi
+                                    | Capability::Lz4
+                                    | Capability::Zstd
+                                    | Capability::Input
+                                    | Capability::Clipboard
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .await?;
+                let request = channels.control.rx.receive().await?;
+                Ok::<_, anyhow::Error>((channels, peer, request, support.capabilities))
+            })
+            .await??;
+        let (id, launched) = self.open(peer, request)?;
+        channels
+            .control
+            .tx
+            .send(Body::SessionOpen(SessionOpen {
+                session: Some(id.clone()),
+            }))
+            .await?;
+        let caps = |cap| support.contains(&(cap as i32));
+        let compression = if caps(Capability::Lz4) {
+            Compression::Lz4Block
+        } else if caps(Capability::Zstd) {
+            Compression::Zstandard
+        } else {
+            Compression::None
+        };
+        let (frames, mut frame_queue) = mpsc::channel(2);
+        let mut graphics_tx = channels.graphics.tx;
+        let graphics = async move {
+            while let Some(frame) = frame_queue.recv().await {
+                graphics_tx.send(frame).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let mut runtime = Runtime {
+            host: self,
+            peer,
+            launched,
+            windows: BTreeMap::new(),
+            encoders: BTreeMap::new(),
+            paused: BTreeSet::new(),
+            input: InputState::default(),
+            last_clipboard: None,
+            clipboard_enabled: false,
+            frames,
+            qoi: caps(Capability::Qoi),
+            input_cap: caps(Capability::Input),
+            clipboard_cap: caps(Capability::Clipboard),
+            compression,
+        };
+        let policy = runtime.policy()?;
+        runtime
+            .sync_windows(&policy, &mut channels.control.tx)
+            .await?;
+        runtime
+            .update_clipboard_permission(policy.clipboard, &mut channels.control.tx, true)
+            .await?;
+        channels
+            .control
+            .tx
+            .send(Body::SessionReady(SessionReady {}))
+            .await?;
+        let result = tokio::select! {
+            result = runtime.run(&mut channels.control, &mut channels.input, &mut channels.clipboard) => result,
+            result = graphics => result,
+            error = connection.closed() => Err(error.into()),
+        };
+        self.platform.reset(runtime.input.reset());
+        if self.trust.knows(&peer) {
+            *self.suspended.lock().unwrap() = Some(Suspended {
+                peer,
+                id,
+                launched: std::mem::take(&mut runtime.launched),
+                expires: Instant::now() + RECONNECT_GRACE,
+            });
+        }
+        result
+    }
+
+    fn open(&self, peer: DeviceId, request: Body) -> Result<(SessionId, BTreeMap<u64, Launched>)> {
+        match request {
+            Body::SessionOpen(open) if open.session.is_none() => Ok((
+                SessionId {
+                    value: sra_security::random::<32>().to_vec(),
+                },
+                BTreeMap::new(),
+            )),
+            Body::SessionResume(resume) => {
+                let mut suspended = self.suspended.lock().unwrap();
+                let previous = suspended.as_ref().context("no session to resume")?;
+                ensure!(
+                    previous.peer == peer
+                        && Some(&previous.id) == resume.session.as_ref()
+                        && previous.expires > Instant::now(),
+                    "session cannot be resumed"
+                );
+                let previous = suspended.take().unwrap();
+                Ok((previous.id, previous.launched))
+            }
+            _ => anyhow::bail!("expected session open or resume"),
+        }
+    }
+}
+
+struct Runtime<'a> {
+    host: &'a Host,
+    peer: DeviceId,
+    launched: BTreeMap<u64, Launched>,
+    windows: BTreeMap<u64, ManagedWindow>,
+    encoders: BTreeMap<u64, Encoder>,
+    paused: BTreeSet<u64>,
+    input: InputState,
+    last_clipboard: Option<ClipboardSync>,
+    clipboard_enabled: bool,
+    frames: mpsc::Sender<Body>,
+    qoi: bool,
+    input_cap: bool,
+    clipboard_cap: bool,
+    compression: Compression,
+}
+
+impl Drop for Runtime<'_> {
+    fn drop(&mut self) {
+        self.release_input();
+    }
+}
+
+impl Runtime<'_> {
+    fn policy(&self) -> Result<PeerPolicy> {
+        ensure!(self.host.trust.knows(&self.peer), "peer permission revoked");
+        Ok(self.host.policy(&self.peer))
+    }
+
+    async fn run(
+        &mut self,
+        control: &mut sra_transport::Stream,
+        input: &mut sra_transport::Stream,
+        clipboard: &mut sra_transport::Stream,
+    ) -> Result<()> {
+        let mut ticks = tokio::time::interval(Duration::from_millis(100));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                request = control.rx.receive() => {
+                    self.handle_control(request?, &mut control.tx).await?;
+                }
+                message = input.rx.receive() => {
+                    let policy = self.policy()?;
+                    let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
+                    sra_input::validate(&event)?;
+                    if self.input_cap && self.host.platform.remote_input_allowed()
+                        && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
+                    {
+                        self.host.platform.inject(&event)?;
+                        self.input.record(&event);
+                    } else {
+                        self.release_input();
+                    }
+                }
+                message = clipboard.rx.receive() => {
+                    let policy = self.policy()?;
+                    let Body::ClipboardSync(value) = message? else { anyhow::bail!("not a clipboard message"); };
+                    if self.clipboard_cap && policy.clipboard {
+                        valid_clipboard(&value)?;
+                        self.host.platform.write(&value)?;
+                        self.last_clipboard = Some(value);
+                    }
+                }
+                _ = ticks.tick() => {
+                    let policy = self.policy()?;
+                    if !self.host.platform.remote_input_allowed() {
+                        self.release_input();
+                    }
+                    self.sync_windows(&policy, &mut control.tx).await?;
+                    self.capture()?;
+                    self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
+                    self.sync_clipboard(&mut clipboard.tx).await?;
+                }
+            }
+        }
+    }
+
+    fn release_input(&mut self) {
+        if self.input != InputState::default() {
+            self.host.platform.reset(self.input.reset());
+        }
+    }
+
+    async fn handle_control(&mut self, body: Body, tx: &mut Sender) -> Result<()> {
+        let policy = self.policy()?;
+        match body {
+            Body::AppList(request) if !request.response => {
+                let apps = self
+                    .host
+                    .platform
+                    .apps()?
+                    .into_iter()
+                    .filter(|app| {
+                        app.app
+                            .as_ref()
+                            .is_some_and(|id| policy.apps.allows(&id.value))
+                    })
+                    .collect();
+                tx.send(Body::AppList(AppList {
+                    response: true,
+                    apps,
+                }))
+                .await?;
+            }
+            Body::AppLaunch(request) => {
+                let app = request.app.context("missing AppID")?;
+                if !policy.apps.allows(&app.value)
+                    || !self
+                        .host
+                        .platform
+                        .apps()?
+                        .iter()
+                        .any(|candidate| candidate.app.as_ref() == Some(&app))
+                {
+                    return reject(tx, "application is not shared").await;
+                }
+                if self.launched.len() >= MAX_OPENED_INSTANCES {
+                    return reject(tx, "too many app instances in this session").await;
+                }
+                let launch = match self.host.platform.launch(&app) {
+                    Ok(launch) => launch,
+                    Err(_) => return reject(tx, "platform could not launch application").await,
+                };
+                let id = launch.instance;
+                let managed = self.launched.entry(id).or_insert_with(|| Launched {
+                    app: app.clone(),
+                    new_instance: launch.new_instance,
+                    created_windows: BTreeSet::new(),
+                });
+                ensure!(
+                    managed.app == app,
+                    "platform reused an application instance ID"
+                );
+                managed.created_windows.extend(launch.created_windows);
+                tx.send(Body::AppStateChanged(AppStateChanged {
+                    app: Some(app),
+                    instance: Some(AppInstanceId { value: id }),
+                    running: true,
+                }))
+                .await?;
+                self.sync_windows(&policy, tx).await?;
+            }
+            command @ (Body::AppActivate(_) | Body::AppTerminate(_)) => {
+                let (instance, terminate) = match command {
+                    Body::AppActivate(value) => (value.instance, false),
+                    Body::AppTerminate(value) => (value.instance, true),
+                    _ => unreachable!(),
+                };
+                let id = instance.context("missing AppInstanceID")?;
+                let Some(launched) = self.launched.get(&id.value) else {
+                    return reject(tx, "application instance is not managed by this session").await;
+                };
+                if !policy.apps.allows(&launched.app.value)
+                    || (!policy.allow_existing_windows && !launched.new_instance)
+                    || !self.host.platform.remote_input_allowed()
+                {
+                    return reject(
+                        tx,
+                        "application instance is not available for remote control",
+                    )
+                    .await;
+                }
+                if terminate {
+                    self.host.platform.terminate(id.value)?;
+                    let app = self.launched.remove(&id.value).map(|launched| launched.app);
+                    tx.send(Body::AppStateChanged(AppStateChanged {
+                        app,
+                        instance: Some(id),
+                        running: false,
+                    }))
+                    .await?;
+                    self.sync_windows(&policy, tx).await?;
+                } else {
+                    self.host.platform.activate(id.value)?;
+                }
+            }
+            Body::WindowFocus(reference) => {
+                if let Some(window) = reference.window
+                    && self
+                        .windows
+                        .get(&window.value)
+                        .is_some_and(|window| self.visible(window, &policy))
+                    && self.host.platform.remote_input_allowed()
+                {
+                    self.host.platform.focus(window.value)?;
+                }
+            }
+            Body::WindowMinimize(reference) => {
+                if let Some(window) = reference.window
+                    && self.windows.contains_key(&window.value)
+                {
+                    self.paused.insert(window.value);
+                    self.release_input();
+                }
+            }
+            Body::WindowRestore(reference) => {
+                if let Some(window) = reference.window
+                    && self.paused.remove(&window.value)
+                    && let Some(encoder) = self.encoders.get_mut(&window.value)
+                {
+                    encoder.resync();
+                }
+            }
+            Body::StreamResync(stream) => {
+                if let (Some(window), Some(stream)) = (stream.window, stream.stream)
+                    && window.value == stream.value
+                    && let Some(encoder) = self.encoders.get_mut(&window.value)
+                {
+                    encoder.resync();
+                }
+            }
+            _ => return reject(tx, "message is not supported on the control channel").await,
+        }
+        Ok(())
+    }
+
+    fn visible(&self, entry: &ManagedWindow, policy: &PeerPolicy) -> bool {
+        let (Some(window), Some(instance)) = (entry.window.window, entry.window.instance) else {
+            return false;
+        };
+        policy.apps.allows(&entry.app.value)
+            && (policy.allow_existing_windows
+                || self.launched.get(&instance.value).is_some_and(|item| {
+                    item.app == entry.app
+                        && (item.new_instance || item.created_windows.contains(&window.value))
+                }))
+    }
+
+    async fn sync_windows(&mut self, policy: &PeerPolicy, tx: &mut Sender) -> Result<()> {
+        let mut updated: BTreeMap<_, _> = self
+            .host
+            .platform
+            .windows()?
+            .into_iter()
+            .filter(|entry| self.visible(entry, policy))
+            .take(MAX_SHARED_WINDOWS)
+            .map(|entry| (entry.window.window.unwrap().value, entry))
+            .collect();
+        let known: BTreeSet<_> = updated.keys().copied().collect();
+        for entry in updated.values_mut() {
+            if entry
+                .window
+                .parent
+                .is_some_and(|parent| !known.contains(&parent.value))
+            {
+                entry.window.parent = None;
+            }
+        }
+        let removed: Vec<_> = self
+            .windows
+            .keys()
+            .filter(|id| !updated.contains_key(id))
+            .copied()
+            .collect();
+        if !removed.is_empty() {
+            self.release_input();
+        }
+        for id in removed {
+            self.encoders.remove(&id);
+            self.paused.remove(&id);
+            let window = Some(WindowId { value: id });
+            if self.qoi {
+                tx.send(Body::StreamDetach(stream_for(id))).await?;
+            }
+            tx.send(Body::WindowDestroy(WindowRef { window })).await?;
+        }
+        for (&id, entry) in &updated {
+            let new = &entry.window;
+            if let Some(previous) = self.windows.get(&id) {
+                let previous = &previous.window;
+                if previous.title != new.title {
+                    tx.send(Body::WindowTitleChanged(WindowTitle {
+                        window: new.window,
+                        title: new.title.clone(),
+                    }))
+                    .await?;
+                }
+                if previous.parent != new.parent {
+                    tx.send(Body::WindowParentChanged(WindowParent {
+                        window: new.window,
+                        parent: new.parent,
+                    }))
+                    .await?;
+                }
+                if previous.bounds != new.bounds {
+                    if previous.bounds.map(|r| (r.x, r.y)) != new.bounds.map(|r| (r.x, r.y)) {
+                        tx.send(Body::WindowMove(WindowGeometry {
+                            window: new.window,
+                            bounds: new.bounds,
+                        }))
+                        .await?;
+                    }
+                    if previous.bounds.map(|r| (r.width, r.height))
+                        != new.bounds.map(|r| (r.width, r.height))
+                    {
+                        tx.send(Body::WindowResize(WindowGeometry {
+                            window: new.window,
+                            bounds: new.bounds,
+                        }))
+                        .await?;
+                    }
+                }
+            } else {
+                tx.send(Body::WindowCreate(new.clone())).await?;
+                if self.qoi {
+                    self.encoders.insert(id, Encoder::default());
+                    tx.send(Body::StreamAttach(stream_for(id))).await?;
+                }
+            }
+        }
+        self.windows = updated;
+        Ok(())
+    }
+
+    fn capture(&mut self) -> Result<()> {
+        for (&window, encoder) in &mut self.encoders {
+            if self.paused.contains(&window) {
+                continue;
+            }
+            let Ok(slot) = self.frames.try_reserve() else {
+                break;
+            };
+            let Some(image) = self.host.platform.capture(window)? else {
+                continue;
+            };
+            if let Some(mut frame) = encoder.update(image, self.compression)? {
+                frame.window = Some(WindowId { value: window });
+                frame.stream = Some(StreamId { value: window });
+                slot.send(Body::FrameUpdate(frame));
+            }
+        }
+        Ok(())
+    }
+
+    async fn update_clipboard_permission(
+        &mut self,
+        allowed: bool,
+        tx: &mut Sender,
+        initial: bool,
+    ) -> Result<()> {
+        let allowed = self.clipboard_cap && allowed;
+        if initial || allowed != self.clipboard_enabled {
+            self.clipboard_enabled = allowed;
+            self.last_clipboard = if allowed {
+                self.host.platform.read()?
+            } else {
+                None
+            };
+            tx.send(Body::ClipboardPermission(ClipboardPermission { allowed }))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn sync_clipboard(&mut self, tx: &mut Sender) -> Result<()> {
+        if !self.clipboard_enabled {
+            return Ok(());
+        }
+        let content = self.host.platform.read()?;
+        if content != self.last_clipboard {
+            if let Some(value) = &content
+                && valid_clipboard(value).is_ok()
+            {
+                tx.send(Body::ClipboardSync(value.clone())).await?;
+            }
+            self.last_clipboard = content;
+        }
+        Ok(())
+    }
+}
+
+fn stream_for(id: u64) -> Stream {
+    Stream {
+        window: Some(WindowId { value: id }),
+        stream: Some(StreamId { value: id }),
+    }
+}
+
+async fn reject(tx: &mut Sender, reason: &str) -> Result<()> {
+    tx.send(Body::RequestRejected(RequestRejected {
+        reason: reason.into(),
+    }))
+    .await
+}

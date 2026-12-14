@@ -1,0 +1,15 @@
+[package]
+name = "sra-transport"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+quinn.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
+rcgen = { version = "0.14", features = ["ring"] }
+x509-parser = "0.18"
+tokio.workspace = true
+anyhow.workspace = true
+sra-protocol.workspace = true
+sra-security.workspace = true
