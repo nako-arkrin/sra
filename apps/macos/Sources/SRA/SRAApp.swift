@@ -45,9 +45,7 @@ struct SRAApp: App {
             }
             .frame(minWidth: 700, minHeight: 560)
             .onAppear { model.reloadApps() }
-            .onChange(of: serviceRole, initial: true) { _, serviceRole in
-                model.core.start(role: serviceRole)
-            }
+            .onChange(of: serviceConfiguration, initial: true) { _, _ in syncServices() }
             .background(WindowCloseObserver(shouldShowNotice: setupComplete && role.hosts && !sharingPaused && !backgroundSharingNoticeSeen) {
                 backgroundSharingNoticeSeen = true
             })
@@ -68,9 +66,7 @@ struct SRAApp: App {
         Settings {
             SettingsView(model: model, core: model.core, permissions: permissions, role: $role, sharing: $model.sharing)
                 .background(SettingsWindowStyle())
-                .onChange(of: serviceRole, initial: true) { _, serviceRole in
-                    model.core.start(role: serviceRole)
-                }
+                .onChange(of: serviceConfiguration, initial: true) { _, _ in syncServices() }
                 .onChange(of: keepRunning, initial: true) { _, value in
                     appDelegate.keepRunningAfterLastWindow = value
                 }
@@ -79,7 +75,7 @@ struct SRAApp: App {
         MenuBarExtra(isInserted: .constant(keepRunning)) {
             HostMenu(core: model.core, paused: sharingPaused) {
                 sharingPaused.toggle()
-                model.core.start(role: serviceRole)
+                syncServices()
             }
         } label: {
             HostMenuLabel(core: model.core)
@@ -88,9 +84,20 @@ struct SRAApp: App {
 
     private var keepRunning: Bool { setupComplete && role.hosts }
 
-    private var serviceRole: DeviceRole? {
-        role.serviceRole(setupComplete: setupComplete, sharingPaused: sharingPaused)
+    private var serviceConfiguration: ServiceConfiguration {
+        ServiceConfiguration(activeRole: role.serviceRole(setupComplete: setupComplete, sharingPaused: sharingPaused),
+                             keepTrustWhenInactive: keepRunning)
     }
+
+    private func syncServices() {
+        let configuration = serviceConfiguration
+        model.core.start(role: configuration.activeRole, keepTrustWhenInactive: configuration.keepTrustWhenInactive)
+    }
+}
+
+private struct ServiceConfiguration: Equatable {
+    let activeRole: DeviceRole?
+    let keepTrustWhenInactive: Bool
 }
 
 @MainActor

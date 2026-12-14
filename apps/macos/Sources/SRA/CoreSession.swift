@@ -99,17 +99,19 @@ final class CoreSession: ObservableObject {
         automaticHosts = AutomaticHostSelection(manualHosts: Set(defaults.stringArray(forKey: "requiresManualPairing") ?? []))
     }
 
-    func start(role: DeviceRole?) {
-        guard role != self.role || handle == nil else { return }
-        if let role, role.connects, self.role?.connects == true, let handle, let context {
+    func start(role: DeviceRole?, keepTrustWhenInactive: Bool) {
+        let needsHandle = role != nil || keepTrustWhenInactive
+        guard role != self.role || needsHandle != (handle != nil) else { return }
+        let connects = role?.connects == true
+        if needsHandle, connects == (self.role?.connects == true), let handle, let context {
             self.role = role
-            if role.hosts { startHost(handle, context: context) } else { stopHost(handle) }
+            if role?.hosts == true { startHost(handle, context: context) } else { stopHost(handle) }
             return
         }
         pollTrust()
         stop()
         self.role = role
-        guard let role else { return }
+        guard needsHandle else { return }
         do {
             let trust = try CoreTrust(profile: profile)
             let seed: Data
@@ -141,8 +143,8 @@ final class CoreSession: ObservableObject {
             self.context = context
             self.trust = trust
             publishPaired()
-            if role.hosts { startHost(handle, context: context) }
-            if role.connects { _ = sra_discover(handle, 1_500) }
+            if role?.hosts == true { startHost(handle, context: context) }
+            if connects { _ = sra_discover(handle, 1_500) }
             timer = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(300))
