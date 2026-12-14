@@ -3,9 +3,12 @@ import SwiftUI
 
 @main
 struct SRAApp: App {
+    @NSApplicationDelegateAdaptor(SRAApplicationDelegate.self) private var appDelegate
     @AppStorage("setupComplete") private var setupComplete = false
     @AppStorage("role") private var role: DeviceRole = .both
     @AppStorage("onboardingStep") private var onboardingStep: OnboardingStep = .welcome
+    @AppStorage("sharingPaused") private var sharingPaused = false
+    @AppStorage("backgroundSharingNoticeSeen") private var backgroundSharingNoticeSeen = false
     @StateObject private var model: AppModel
     @StateObject private var permissions = Permissions()
     @FocusedValue(\.findApplications) private var findApplications
@@ -21,6 +24,8 @@ struct SRAApp: App {
         _setupComplete = AppStorage(wrappedValue: false, "setupComplete", store: defaults)
         _role = AppStorage(wrappedValue: .both, "role", store: defaults)
         _onboardingStep = AppStorage(wrappedValue: .welcome, "onboardingStep", store: defaults)
+        _sharingPaused = AppStorage(wrappedValue: false, "sharingPaused", store: defaults)
+        _backgroundSharingNoticeSeen = AppStorage(wrappedValue: false, "backgroundSharingNoticeSeen", store: defaults)
         _model = StateObject(wrappedValue: AppModel(defaults: defaults, profile: profile ?? "default", name: profile))
     }
 
@@ -37,11 +42,14 @@ struct SRAApp: App {
             }
             .frame(minWidth: 700, minHeight: 560)
             .onAppear { model.reloadApps() }
-            .onChange(of: role, initial: true) { _, role in
-                if setupComplete { model.core.start(role: role) }
+            .onChange(of: serviceRole, initial: true) { _, serviceRole in
+                model.core.start(role: serviceRole)
             }
-            .onChange(of: setupComplete) { _, complete in
-                if complete { model.core.start(role: role) }
+            .background(WindowCloseObserver(shouldShowNotice: setupComplete && role.hosts && !sharingPaused && !backgroundSharingNoticeSeen) {
+                backgroundSharingNoticeSeen = true
+            })
+            .onChange(of: keepRunning, initial: true) { _, value in
+                appDelegate.keepRunningAfterLastWindow = value
             }
         }
         .defaultSize(width: 860, height: 610)
@@ -57,7 +65,96 @@ struct SRAApp: App {
         Settings {
             SettingsView(model: model, core: model.core, permissions: permissions, role: $role, sharing: $model.sharing)
                 .background(SettingsWindowStyle())
+                .onChange(of: serviceRole, initial: true) { _, serviceRole in
+                    model.core.start(role: serviceRole)
+                }
+                .onChange(of: keepRunning, initial: true) { _, value in
+                    appDelegate.keepRunningAfterLastWindow = value
+                }
         }
+
+        MenuBarExtra("SRA Sharing", systemImage: "macwindow.on.rectangle", isInserted: .constant(keepRunning)) {
+            HostMenu(core: model.core, paused: sharingPaused) {
+                sharingPaused.toggle()
+                model.core.start(role: serviceRole)
+            }
+        }
+    }
+
+    private var keepRunning: Bool { setupComplete && role.hosts }
+
+    private var serviceRole: DeviceRole? {
+        role.serviceRole(setupComplete: setupComplete, sharingPaused: sharingPaused)
+    }
+}
+
+@MainActor
+final class SRAApplicationDelegate: NSObject, NSApplicationDelegate {
+    var keepRunningAfterLastWindow = false
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !keepRunningAfterLastWindow
+    }
+}
+
+private struct HostMenu: View {
+    @ObservedObject var core: CoreSession
+    let paused: Bool
+    let toggleSharing: () -> Void
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Text(paused ? "Sharing Stopped" : core.hosting ? "Sharing in Background" : "Sharing Offline")
+        if core.hostPeers.isEmpty {
+            Text("No connected devices")
+        } else {
+            ForEach(core.hostPeers) { peer in
+                Text("Connected: \(peer.name)")
+            }
+        }
+        Divider()
+        Button("Open SRA") {
+            openWindow(id: "launcher")
+            NSApp.activate()
+        }
+        Button(paused ? "Start Sharing" : "Stop Sharing", action: toggleSharing)
+        Divider()
+        Button("Quit SRA") { NSApp.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+}
+
+private struct WindowCloseObserver: NSViewRepresentable {
+    let shouldShowNotice: Bool
+    let didShowNotice: () -> Void
+
+    final class TrackingView: NSView {
+        var onClose: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+            if let window {
+                NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose),
+                                                       name: NSWindow.willCloseNotification, object: window)
+            }
+        }
+
+        @objc private func windowWillClose() { onClose?() }
+    }
+
+    func makeNSView(context: Context) -> TrackingView { TrackingView() }
+
+    func updateNSView(_ view: TrackingView, context: Context) {
+        view.onClose = shouldShowNotice ? {
+            didShowNotice()
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = String(localized: "SRA keeps sharing after you close this window")
+                alert.informativeText = String(localized: "Use the SRA icon in the menu bar to reopen SRA, stop sharing, or quit.")
+                alert.runModal()
+            }
+        } : nil
     }
 }
 

@@ -42,6 +42,7 @@ private final class EventContext {
 final class CoreSession: ObservableObject {
     @Published private(set) var devices: [RemoteDevice] = []
     @Published private(set) var hosting = false
+    @Published private(set) var hostPeers: [RemoteDevice] = []
     @Published private(set) var paired: [RemoteDevice] = []
     @Published private(set) var prompt: PairingPrompt?
     @Published private(set) var connected: String?
@@ -84,10 +85,12 @@ final class CoreSession: ObservableObject {
         automaticHosts = AutomaticHostSelection(manualHosts: Set(defaults.stringArray(forKey: "requiresManualPairing") ?? []))
     }
 
-    func start(role: DeviceRole) {
+    func start(role: DeviceRole?) {
         guard role != self.role || handle == nil else { return }
+        pollTrust()
         stop()
         self.role = role
+        guard let role else { return }
         do {
             let trust = try CoreTrust(profile: profile)
             let seed: Data
@@ -253,6 +256,10 @@ final class CoreSession: ObservableObject {
         switch kind {
         case "host_started":
             hosting = true
+        case "host_peer":
+            guard let peer = payload["peer"] as? String, let connected = payload["connected"] as? Bool else { return }
+            hostPeers.removeAll { $0.id == peer }
+            if connected { hostPeers.append(RemoteDevice(id: peer, name: displayName(peer))) }
         case "discovered":
             guard let id = payload["device"] as? String, let name = payload["name"] as? String,
                   let address = payload["address"] as? String, !address.contains("[") else { return }
@@ -373,6 +380,7 @@ final class CoreSession: ObservableObject {
         automaticHosts.enabled = true
         devices = []
         hosting = false
+        hostPeers = []
         addresses = [:]
         found = [:]
     }
