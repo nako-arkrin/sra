@@ -4,6 +4,14 @@ import XCTest
 @testable import SRA
 
 final class RemoteProxyTests: XCTestCase {
+    func testOnlyNewMouseDownCanRequestFocus() {
+        let move = RemoteInput.Pointer(x: 0.5, y: 0.5, buttons: 0)
+        let press = RemoteInput.Pointer(x: 0.5, y: 0.5, buttons: 1)
+        XCTAssertTrue(press.beginsPress(previous: 0))
+        XCTAssertFalse(press.beginsPress(previous: 1))
+        XCTAssertFalse(move.beginsPress(previous: 1))
+    }
+
     @MainActor
     func testSimulatedLifecycleAndResize() throws {
         _ = NSApplication.shared
