@@ -15,7 +15,7 @@ final class MacHostBackend {
     private var nextID: UInt64 = 0
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
     private var windows: [UInt64: Surface] = [:]
-    private var inputTarget: pid_t?
+    private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date)?
     private var inputWindow: AXUIElement?
     private var buttons: UInt32 = 0
     private var keys: Set<CGKeyCode> = []
@@ -219,26 +219,29 @@ final class MacHostBackend {
               let surface = windows[input.window.value], model.policy.shares(surface.app.id),
               surface.app.launchURL != nil,
               let process = NSRunningApplication(processIdentifier: surface.pid),
-              process.launchDate == processes[surface.pid]?.launchDate else { return Data() }
+              let launchDate = process.launchDate,
+              launchDate == processes[surface.pid]?.launchDate else { return Data() }
         let pid = surface.pid
         let app = AXUIElementCreateApplication(pid)
         let unresolved = Data(#""input_target_unavailable""#.utf8)
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
         guard let target = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved }
-        let sameTarget = inputTarget == pid && inputWindow.map { CFEqual($0, target) } == true
+        let sameTarget = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID &&
+            inputTarget?.launchDate == launchDate && inputWindow.map { CFEqual($0, target) } == true
+        if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved }
         if !isFocused(target, in: app) {
+            guard buttons == 0, keys.isEmpty else { return unresolved }
             let previous = sameTarget ? buttons : 0
             guard let point = input.event.pointer, point.beginsPress(previous: previous) else {
                 return hover ? Data() : unresolved
             }
-            if !sameTarget { releaseInput() }
             guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return unresolved }
             _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
             _ = process.activate(options: [])
         }
         if !sameTarget {
             releaseInput()
-            inputTarget = pid
+            inputTarget = (pid, surface.window.windowID, launchDate)
             inputWindow = target
         }
         guard isFocused(target, in: app) else { return unresolved }
@@ -284,16 +287,24 @@ final class MacHostBackend {
 
     private func releaseInput() {
         defer { keys.removeAll(); buttons = 0; inputTarget = nil; inputWindow = nil }
-        guard let pid = inputTarget, let inputWindow, AXIsProcessTrusted(),
-              NSRunningApplication(processIdentifier: pid)?.launchDate == processes[pid]?.launchDate,
-              isFocused(inputWindow, in: AXUIElementCreateApplication(pid)) else { return }
-        for key in keys { CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)?.postToPid(pid) }
+        guard let target = inputTarget, AXIsProcessTrusted(),
+              NSRunningApplication(processIdentifier: target.pid)?.launchDate == target.launchDate else { return }
+        for key in keys {
+            CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)?.postToPid(target.pid)
+        }
         if buttons & 1 != 0 {
-            CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pointer, mouseButton: .left)?.postToPid(pid)
+            postMouseRelease(.leftMouseUp, button: .left, pid: target.pid, windowID: target.windowID)
         }
         if buttons & 2 != 0 {
-            CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: pointer, mouseButton: .right)?.postToPid(pid)
+            postMouseRelease(.rightMouseUp, button: .right, pid: target.pid, windowID: target.windowID)
         }
+    }
+
+    private func postMouseRelease(_ type: CGEventType, button: CGMouseButton, pid: pid_t, windowID: CGWindowID) {
+        let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pointer, mouseButton: button)
+        event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
+        event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
+        event?.postToPid(pid)
     }
 
     private func isFocused(_ target: AXUIElement, in app: AXUIElement) -> Bool {
