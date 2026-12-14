@@ -18,14 +18,15 @@ use sra_transport::{Channels, Sender};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
-    Approval, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, RECONNECT_GRACE,
-    Trust, auth, exchange, valid_clipboard,
+    Approval, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, Trust, auth,
+    exchange, valid_clipboard,
 };
 
 const MAX_SHARED_WINDOWS: usize = 8;
 const MAX_OPENED_INSTANCES: usize = 32;
 const MAX_PENDING_HANDSHAKES: usize = 8;
 const MAX_PENDING_APPROVALS: usize = 2;
+const MAX_SUSPENDED_SESSIONS: usize = 16;
 
 pub struct Host {
     identity: Identity,
@@ -35,14 +36,16 @@ pub struct Host {
     active: Semaphore,
     pending: Semaphore,
     approvals: Arc<Semaphore>,
-    suspended: Mutex<Option<Suspended>>,
+    suspended: Mutex<BTreeMap<DeviceId, Suspended>>,
 }
 
+/// A paired peer's last session, kept until the peer resumes it, is revoked or the Host stops.
+#[derive(Clone)]
 struct Suspended {
-    peer: DeviceId,
     id: SessionId,
-    expires: Instant,
+    saved: Instant,
     launched: BTreeMap<u64, Launched>,
+    paused: BTreeSet<u64>,
 }
 
 #[derive(Clone)]
@@ -77,6 +80,11 @@ impl Host {
 
     pub fn set_policy(&self, peer: DeviceId, policy: PeerPolicy) {
         self.policies.lock().unwrap().insert(peer, policy);
+    }
+
+    /// Discard the peer's resumable session, e.g. when its trust is revoked.
+    pub fn forget_session(&self, peer: &DeviceId) {
+        self.suspended.lock().unwrap().remove(peer);
     }
 
     pub async fn serve(&self, connection: quinn::Connection, approval: Approval) -> Result<()> {
@@ -152,7 +160,12 @@ impl Host {
             Ok::<_, anyhow::Error>((request, support.capabilities))
         })
         .await??;
-        let (id, launched) = self.open(peer, request)?;
+        let Suspended {
+            id,
+            launched,
+            paused,
+            ..
+        } = self.open(peer, request)?;
         channels
             .control
             .tx
@@ -187,7 +200,7 @@ impl Host {
             encoders: BTreeMap::new(),
             capture_cursor: None,
             stale: BTreeMap::new(),
-            paused: BTreeSet::new(),
+            paused,
             input: InputState::default(),
             pointer_buttons: BTreeMap::new(),
             interrupted_buttons: 0,
@@ -224,12 +237,15 @@ impl Host {
         self.platform.reset(runtime.input.reset());
         status(peer, false);
         if self.trust.knows(&peer) {
-            *self.suspended.lock().unwrap() = Some(Suspended {
+            self.suspend(
                 peer,
-                id,
-                launched: std::mem::take(&mut runtime.launched),
-                expires: Instant::now() + RECONNECT_GRACE,
-            });
+                Suspended {
+                    id,
+                    saved: Instant::now(),
+                    launched: std::mem::take(&mut runtime.launched),
+                    paused: std::mem::take(&mut runtime.paused),
+                },
+            );
         }
         result
     }
@@ -265,36 +281,47 @@ impl Host {
         })
     }
 
-    fn open(&self, peer: DeviceId, request: Body) -> Result<(SessionId, BTreeMap<u64, Launched>)> {
+    /// Resume the peer's saved session, or open a new one when it has none matching the request.
+    fn open(&self, peer: DeviceId, request: Body) -> Result<Suspended> {
+        let fresh = || Suspended {
+            id: SessionId {
+                value: sra_security::random::<32>().to_vec(),
+            },
+            saved: Instant::now(),
+            launched: BTreeMap::new(),
+            paused: BTreeSet::new(),
+        };
         match request {
-            Body::SessionOpen(open) if open.session.is_none() => Ok((
-                SessionId {
-                    value: sra_security::random::<32>().to_vec(),
-                },
-                BTreeMap::new(),
-            )),
-            Body::SessionResume(resume) => {
-                let suspended = self.suspended.lock().unwrap();
-                let previous = suspended.as_ref().context("no session to resume")?;
-                ensure!(
-                    previous.peer == peer
-                        && Some(&previous.id) == resume.session.as_ref()
-                        && previous.expires > Instant::now(),
-                    "session cannot be resumed"
-                );
-                Ok((previous.id.clone(), previous.launched.clone()))
-            }
+            Body::SessionOpen(open) if open.session.is_none() => Ok(fresh()),
+            Body::SessionResume(resume) => Ok(self
+                .suspended
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .filter(|saved| Some(&saved.id) == resume.session.as_ref())
+                .cloned()
+                .unwrap_or_else(fresh)),
             _ => anyhow::bail!("expected session open or resume"),
         }
     }
 
     fn consume_resume(&self, peer: DeviceId, id: &SessionId) {
         let mut suspended = self.suspended.lock().unwrap();
-        if suspended
-            .as_ref()
-            .is_some_and(|saved| saved.peer == peer && saved.id == *id)
-        {
-            suspended.take();
+        if suspended.get(&peer).is_some_and(|saved| saved.id == *id) {
+            suspended.remove(&peer);
+        }
+    }
+
+    fn suspend(&self, peer: DeviceId, session: Suspended) {
+        let mut suspended = self.suspended.lock().unwrap();
+        suspended.insert(peer, session);
+        while suspended.len() > MAX_SUSPENDED_SESSIONS {
+            let oldest = suspended
+                .iter()
+                .min_by_key(|(_, saved)| saved.saved)
+                .map(|(peer, _)| *peer)
+                .unwrap();
+            suspended.remove(&oldest);
         }
     }
 }
@@ -791,8 +818,13 @@ impl Runtime<'_> {
                     self.encoders.insert(id, Encoder::default());
                     tx.send(Body::StreamAttach(stream_for(id))).await?;
                 }
+                if self.paused.contains(&id) {
+                    tx.send(Body::WindowMinimize(WindowRef { window: new.window }))
+                        .await?;
+                }
             }
         }
+        self.paused.retain(|id| updated.contains_key(id));
         self.windows = updated;
         Ok(())
     }
@@ -1224,25 +1256,91 @@ mod tests {
         Ok(())
     }
 
+    fn suspended(id: u8, saved: Instant) -> Suspended {
+        Suspended {
+            id: SessionId {
+                value: vec![id; 32],
+            },
+            saved,
+            launched: BTreeMap::from([(
+                7,
+                Launched {
+                    app: AppId {
+                        value: "editor".into(),
+                    },
+                    new_instance: true,
+                    created_windows: BTreeSet::new(),
+                },
+            )]),
+            paused: BTreeSet::from([3]),
+        }
+    }
+
+    fn resume(id: u8) -> Body {
+        Body::SessionResume(sra_protocol::SessionResume {
+            session: Some(SessionId {
+                value: vec![id; 32],
+            }),
+        })
+    }
+
     #[test]
     fn unfinished_resume_does_not_consume_saved_session() -> Result<()> {
         let host = host();
         let peer = [1; 32];
-        let id = SessionId { value: vec![2; 32] };
-        *host.suspended.lock().unwrap() = Some(Suspended {
-            peer,
-            id: id.clone(),
-            expires: Instant::now() + RECONNECT_GRACE,
-            launched: BTreeMap::new(),
-        });
-        let request = Body::SessionResume(sra_protocol::SessionResume {
-            session: Some(id.clone()),
-        });
-        assert_eq!(host.open(peer, request.clone())?.0, id);
+        let saved = suspended(2, Instant::now());
+        host.suspend(peer, saved.clone());
+        assert_eq!(host.open(peer, resume(2))?.id, saved.id);
         // A failed setup after open has not committed the resume.
-        assert_eq!(host.open(peer, request.clone())?.0, id);
-        host.consume_resume(peer, &id);
-        assert!(host.open(peer, request).is_err());
+        assert_eq!(host.open(peer, resume(2))?.id, saved.id);
+        host.consume_resume(peer, &saved.id);
+        let fresh = host.open(peer, resume(2))?;
+        assert_ne!(fresh.id, saved.id);
+        assert!(fresh.launched.is_empty() && fresh.paused.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_session_outlives_reconnect_grace_with_its_windows() -> Result<()> {
+        let host = host();
+        let peer = [1; 32];
+        let old = Instant::now() - crate::RECONNECT_GRACE * 100;
+        host.suspend(peer, suspended(2, old));
+        let restored = host.open(peer, resume(2))?;
+        assert_eq!(restored.id.value, vec![2; 32]);
+        assert!(restored.launched.contains_key(&7));
+        assert_eq!(restored.paused, BTreeSet::from([3]));
+        Ok(())
+    }
+
+    #[test]
+    fn resume_is_scoped_to_the_peer_and_falls_back_to_a_new_session() -> Result<()> {
+        let host = host();
+        host.suspend([1; 32], suspended(2, Instant::now()));
+        for (peer, request) in [([9; 32], resume(2)), ([1; 32], resume(4))] {
+            let opened = host.open(peer, request)?;
+            assert_ne!(opened.id.value, vec![2; 32]);
+            assert!(opened.launched.is_empty());
+        }
+        assert_eq!(host.open([1; 32], resume(2))?.id.value, vec![2; 32]);
+        host.forget_session(&[1; 32]);
+        assert_ne!(host.open([1; 32], resume(2))?.id.value, vec![2; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_sessions_are_bounded_by_evicting_the_oldest() -> Result<()> {
+        let host = host();
+        let start = Instant::now();
+        for peer in 0..=MAX_SUSPENDED_SESSIONS as u8 {
+            host.suspend(
+                [peer; 32],
+                suspended(peer, start + Duration::from_secs(peer.into())),
+            );
+        }
+        assert_eq!(host.suspended.lock().unwrap().len(), MAX_SUSPENDED_SESSIONS);
+        assert_ne!(host.open([0; 32], resume(0))?.id.value, vec![0; 32]);
+        assert_eq!(host.open([1; 32], resume(1))?.id.value, vec![1; 32]);
         Ok(())
     }
 

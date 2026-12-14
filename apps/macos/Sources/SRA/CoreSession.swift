@@ -37,6 +37,28 @@ struct AutomaticHostSelection {
     }
 }
 
+/// The last session ID reported by each trusted Host, resumed on the next automatic connection.
+struct ResumableSessions: Equatable {
+    private(set) var sessions: [String: String]
+
+    init(_ stored: [String: String] = [:]) {
+        sessions = stored.filter { Self.valid($0.value) }
+    }
+
+    func session(for host: String) -> String? { sessions[host] }
+
+    mutating func record(_ session: String?, for host: String) {
+        guard let session, Self.valid(session) else { return }
+        sessions[host] = session
+    }
+
+    mutating func forget(_ host: String) { sessions.removeValue(forKey: host) }
+
+    private static func valid(_ session: String) -> Bool {
+        session.utf8.count == 64 && session.allSatisfy(\.isHexDigit)
+    }
+}
+
 private final class EventContext {
     weak var session: CoreSession?
     let generation: UUID
@@ -108,6 +130,11 @@ final class CoreSession: ObservableObject {
     private var manualConnection = false
     private var allowsPairing = false
     private var pendingDirectAddress: (address: String, lan: String?)?
+    private var resumableSessions: ResumableSessions {
+        didSet {
+            if oldValue != resumableSessions { defaults.set(resumableSessions.sessions, forKey: "resumableSessions") }
+        }
+    }
     private var lastDisconnectedHost: String?
     private var role: DeviceRole?
     private var timer: Task<Void, Never>?
@@ -128,6 +155,7 @@ final class CoreSession: ObservableObject {
         directAddresses = defaults.dictionary(forKey: "crossNetworkDirectAddresses") as? [String: String] ?? [:]
         names = defaults.dictionary(forKey: "pairedDeviceNames") as? [String: String] ?? [:]
         automaticHosts = AutomaticHostSelection(manualHosts: Set(defaults.stringArray(forKey: "requiresManualPairing") ?? []))
+        resumableSessions = ResumableSessions(defaults.dictionary(forKey: "resumableSessions") as? [String: String] ?? [:])
     }
 
     func start(role: DeviceRole?, keepTrustWhenInactive: Bool) {
@@ -393,6 +421,12 @@ final class CoreSession: ObservableObject {
             windowSurfaces.removeValue(forKey: id)
             detachedWindows.remove(id)
             removeRemoteWindow(id)
+        } else if let minimize = payload["WindowMinimize"] as? [String: Any],
+                  let id = (minimize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
+                  remoteWindows[id] == nil, let surface = windowSurfaces[id] {
+            // A resumed session reports windows this device had closed; keep them closed until relaunched.
+            pendingWindows.removeValue(forKey: id)
+            detachedWindows.insert(surface)
         } else if let resize = payload["WindowResize"] as? [String: Any],
                   let id = (resize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
                   let bounds = resize["bounds"] as? [String: Int], let w = bounds["width"], let h = bounds["height"] {
@@ -529,6 +563,7 @@ final class CoreSession: ObservableObject {
         automaticHosts.forget(device.id)
         directAddresses.removeValue(forKey: device.id)
         defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
+        resumableSessions.forget(device.id)
         approvedHostPeers.removeValue(forKey: device.id)
         if connected == device.id || connecting == device.id {
             disconnect(pauseAutomaticConnections: false)
@@ -547,14 +582,15 @@ final class CoreSession: ObservableObject {
             return
         }
         let trustedOnly = !manual || paired.contains { $0.id == device.id }
+        let session = trustedOnly ? resumableSessions.session(for: device.id) : nil
         let result: Int32
         if !routes.allowsFallback, let relay {
             guard configureRelay(nil, on: handle) else { return }
             // The core snapshots relay settings when starting a connection.
             defer { _ = configureRelay(relay, on: handle) }
-            result = sra_start_client_network(handle, device.id, json, trustedOnly)
+            result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
         } else {
-            result = sra_start_client_network(handle, device.id, json, trustedOnly)
+            result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
         }
         if result == 0 {
             connecting = device.id
@@ -627,6 +663,7 @@ final class CoreSession: ObservableObject {
             connectionRoute = route
             if let connected {
                 automaticHosts.manualHosts.remove(connected)
+                resumableSessions.record(payload["session"] as? String, for: connected)
                 if let pending = pendingDirectAddress,
                    let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pending.address, lan: pending.lan, via: route) {
                     directAddresses[connected] = confirmedAddress
