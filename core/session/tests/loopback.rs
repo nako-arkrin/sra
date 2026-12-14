@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sra_discovery::Discovery;
 use sra_graphics::{Decoder, FrameStatus, Image};
 use sra_platform_api::{AppLauncher, ClipboardProvider, MockPlatform, WindowManager};
@@ -60,6 +60,186 @@ fn launch(id: &str) -> Body {
     Body::AppLaunch(AppLaunch {
         app: Some(AppId { value: id.into() }),
     })
+}
+
+struct CatalogLoopback {
+    endpoint: quinn::Endpoint,
+    address: SocketAddr,
+    host: sra_security::DeviceId,
+    interactive_key: Identity,
+    interactive_trust: Trust,
+    catalog_key: Identity,
+    catalog_trust: Trust,
+    finished: tokio::sync::mpsc::UnboundedReceiver<Result<()>>,
+}
+
+impl CatalogLoopback {
+    async fn start() -> Result<(Self, Client)> {
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let key = Identity::generate();
+        let host_id = key.id();
+        let listener = sra_transport::listen(local, &key)?;
+        let address = listener.local_addr()?;
+        let platform = Arc::new(MockPlatform::default());
+        platform.add_app("editor", "Editor");
+        platform.add_app("private", "Not shared");
+        let host = Arc::new(Host::new(key, Trust::default(), platform));
+        let interactive_key = Identity::generate();
+        let catalog_key = Identity::generate();
+        for peer in [interactive_key.id(), catalog_key.id()] {
+            host.set_policy(
+                peer,
+                PeerPolicy {
+                    apps: AppAccessPolicy::Selected(["editor".into()].into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let approval: Approval = Arc::new(|_| Box::pin(async { true }));
+        let (completed, finished) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn({
+            let approval = approval.clone();
+            async move {
+                while let Some(incoming) = listener.accept().await {
+                    if let Ok(connection) = incoming.await {
+                        let (host, approval, completed) =
+                            (host.clone(), approval.clone(), completed.clone());
+                        tokio::spawn(async move {
+                            let _ = completed.send(host.serve(connection, approval).await);
+                        });
+                    }
+                }
+            }
+        });
+        let mut fixture = Self {
+            endpoint: sra_transport::client(local)?,
+            address,
+            host: host_id,
+            interactive_key,
+            interactive_trust: Trust::default(),
+            catalog_key,
+            catalog_trust: Trust::default(),
+            finished,
+        };
+        let mut paired = Client::connect(
+            &fixture.endpoint,
+            address,
+            host_id,
+            &fixture.catalog_key,
+            &fixture.catalog_trust,
+            approval.clone(),
+            None,
+        )
+        .await?;
+        until(&mut paired, |body| matches!(body, Body::SessionReady(_))).await?;
+        paired.close();
+        let _ = fixture
+            .finished
+            .recv()
+            .await
+            .context("pairing session did not end")?;
+        let mut interactive = Client::connect(
+            &fixture.endpoint,
+            address,
+            host_id,
+            &fixture.interactive_key,
+            &fixture.interactive_trust,
+            approval,
+            None,
+        )
+        .await?;
+        until(&mut interactive, |body| {
+            matches!(body, Body::SessionReady(_))
+        })
+        .await?;
+        Ok((fixture, interactive))
+    }
+
+    async fn fetch(&self) -> Result<Vec<String>> {
+        let list = Client::catalog(
+            &self.endpoint,
+            self.address,
+            self.host,
+            &self.catalog_key,
+            &self.catalog_trust,
+        )
+        .await?;
+        assert!(list.response);
+        Ok(list
+            .apps
+            .into_iter()
+            .map(|app| app.app.unwrap().value)
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn paired_catalog_does_not_take_busy_hosts_interactive_slot() -> Result<()> {
+    tokio::time::timeout(WAIT, async {
+        let (mut fixture, mut interactive) = CatalogLoopback::start().await?;
+        assert_eq!(fixture.fetch().await?, ["editor"]);
+        fixture
+            .finished
+            .recv()
+            .await
+            .context("catalog did not end")??;
+        assert_eq!(apps(&mut interactive).await?, ["editor"]);
+        interactive.close();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn paired_catalog_does_not_replace_another_clients_suspended_session() -> Result<()> {
+    tokio::time::timeout(WAIT, async {
+        let (mut fixture, mut interactive) = CatalogLoopback::start().await?;
+        interactive
+            .channels
+            .control
+            .tx
+            .send(launch("editor"))
+            .await?;
+        let Body::WindowCreate(original) = until(&mut interactive, |body| {
+            matches!(body, Body::WindowCreate(_))
+        })
+        .await?
+        else {
+            unreachable!()
+        };
+        let session = interactive.session.clone();
+        interactive.close();
+        let _ = fixture
+            .finished
+            .recv()
+            .await
+            .context("interactive session did not end")?;
+        assert_eq!(fixture.fetch().await?, ["editor"]);
+        fixture
+            .finished
+            .recv()
+            .await
+            .context("catalog did not end")??;
+        let mut resumed = Client::connect_trusted(
+            &fixture.endpoint,
+            fixture.address,
+            fixture.host,
+            &fixture.interactive_key,
+            &fixture.interactive_trust,
+            Some(session.clone()),
+        )
+        .await?;
+        assert_eq!(resumed.session, session);
+        let Body::WindowCreate(restored) =
+            until(&mut resumed, |body| matches!(body, Body::WindowCreate(_))).await?
+        else {
+            unreachable!()
+        };
+        assert_eq!(restored.window, original.window);
+        resumed.close();
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
