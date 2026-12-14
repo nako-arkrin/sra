@@ -529,6 +529,21 @@ pub unsafe extern "C" fn sra_pair_approve(
 /// # Safety
 /// Handle must be live and peer_hex a NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_peer_is_trusted(
+    handle: *const SraHandle,
+    peer_hex: *const c_char,
+) -> bool {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    (unsafe { string(peer_hex) })
+        .and_then(parse_id)
+        .is_some_and(|peer| handle.trust.knows(&peer))
+}
+
+/// # Safety
+/// Handle must be live and peer_hex a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sra_revoke_peer(handle: *const SraHandle, peer_hex: *const c_char) -> i32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return -1;

@@ -93,7 +93,18 @@ impl AppLauncher for NativePlatform {
     }
 
     fn launch(&self, app: &AppId) -> Result<LaunchResult> {
-        let bytes = self.request("launch", app)?;
+        let _ = app;
+        anyhow::bail!("native launch requires an authenticated peer")
+    }
+
+    fn launch_for_peer(&self, app: &AppId, peer: &[u8; 32]) -> Result<LaunchResult> {
+        let bytes = self.request(
+            "launch",
+            &serde_json::json!({
+                "value": app.value,
+                "peer": hex::encode(peer),
+            }),
+        )?;
         if bytes == br#""screen_recording_denied""# {
             return Err(ScreenRecordingDenied.into());
         }

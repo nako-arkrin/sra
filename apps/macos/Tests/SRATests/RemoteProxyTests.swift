@@ -69,9 +69,15 @@ final class RemoteProxyTests: XCTestCase {
     @MainActor
     func testHostRejectsLaunchWhenScreenRecordingIsUnavailable() async {
         let model = AppModel()
-        let backend = MacHostBackend(model: model, screenRecordingAllowed: { false })
-        let reply = await backend.launch(Data())
+        model.sharing = .all
+        var trusted = true
+        let backend = MacHostBackend(model: model, screenRecordingAllowed: { false }, peerIsTrusted: { _ in trusted })
+        let request = Data(#"{"value":"app","peer":"test"}"#.utf8)
+        let reply = await backend.launch(request)
         XCTAssertEqual(reply, Data(#""screen_recording_denied""#.utf8))
+        trusted = false
+        let revoked = await backend.launch(request)
+        XCTAssertNil(revoked)
     }
 }
 #endif
