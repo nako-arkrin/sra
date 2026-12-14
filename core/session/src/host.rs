@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use sra_graphics::Encoder;
 use sra_input::InputState;
-use sra_platform_api::{HostPlatform, ManagedWindow};
+use sra_platform_api::{FileAction, HostPlatform, ManagedWindow};
 use sra_protocol::{
     AppId, AppInstanceId, AppList, AppStateChanged, Body, Capability, ClipboardPermission,
-    ClipboardSync, Compression, RequestRejected, SessionId, SessionOpen, SessionReady, Stream,
-    StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle, input_event,
+    ClipboardSync, Compression, FilePermission, FileTransfer, FileTransferAction,
+    FileTransferResult, RequestRejected, SessionId, SessionOpen, SessionReady, Stream, StreamId,
+    WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle, input_event,
 };
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_transport::{Channels, Sender};
@@ -19,7 +20,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     Approval, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, RECONNECT_GRACE,
-    Trust, auth, exchange, valid_clipboard,
+    Trust, auth, exchange, files::FileStaging, valid_clipboard,
 };
 
 const MAX_SHARED_WINDOWS: usize = 8;
@@ -143,6 +144,7 @@ impl Host {
                                 | Capability::Zstd
                                 | Capability::Input
                                 | Capability::Clipboard
+                                | Capability::Files
                         )
                     })
                     .collect::<Vec<_>>(),
@@ -196,10 +198,13 @@ impl Host {
             suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
             clipboard_enabled: false,
+            files_enabled: false,
+            file_staging: FileStaging::new(&id),
             frames,
             qoi: caps(Capability::Qoi),
             input_cap: caps(Capability::Input),
             clipboard_cap: caps(Capability::Clipboard),
+            files_cap: caps(Capability::Files),
             compression,
         };
         let policy = runtime.policy()?;
@@ -209,6 +214,9 @@ impl Host {
         runtime
             .update_clipboard_permission(policy.clipboard, &mut channels.control.tx, true)
             .await?;
+        runtime
+            .update_file_permission(policy.files, &mut channels.control.tx, true)
+            .await?;
         channels
             .control
             .tx
@@ -217,7 +225,7 @@ impl Host {
         self.consume_resume(peer, &id);
         status(peer, true);
         let result = tokio::select! {
-            result = runtime.run(&mut channels.control, &mut channels.input, &mut channels.clipboard) => result,
+            result = runtime.run(&mut channels.control, &mut channels.input, &mut channels.clipboard, &mut channels.file) => result,
             result = graphics => result,
             error = connection.closed() => Err(error.into()),
         };
@@ -315,11 +323,14 @@ struct Runtime<'a> {
     suppressed_keys: BTreeSet<u32>,
     last_clipboard: Option<ClipboardSync>,
     clipboard_enabled: bool,
+    files_enabled: bool,
+    file_staging: FileStaging,
     frames: mpsc::Sender<PendingFrame>,
     stale: BTreeMap<u64, Option<Arc<AtomicBool>>>,
     qoi: bool,
     input_cap: bool,
     clipboard_cap: bool,
+    files_cap: bool,
     compression: Compression,
 }
 
@@ -345,6 +356,7 @@ impl Runtime<'_> {
         control: &mut sra_transport::Stream,
         input: &mut sra_transport::Stream,
         clipboard: &mut sra_transport::Stream,
+        file: &mut sra_transport::Stream,
     ) -> Result<()> {
         let mut ticks = tokio::time::interval(Duration::from_millis(100));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -414,6 +426,11 @@ impl Runtime<'_> {
                         self.last_clipboard = Some(value);
                     }
                 }
+                message = file.rx.receive() => {
+                    let policy = self.policy()?;
+                    let Body::FileTransfer(chunk) = message? else { anyhow::bail!("not a file transfer message"); };
+                    self.handle_file_chunk(chunk, &policy, &mut control.tx).await?;
+                }
                 _ = ticks.tick() => {
                     let policy = self.policy()?;
                     let allowed = self.input_cap && self.host.platform.remote_input_allowed();
@@ -428,6 +445,7 @@ impl Runtime<'_> {
                     self.set_local_input_pause(local, &policy, &mut control.tx).await?;
                     self.capture();
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
+                    self.update_file_permission(policy.files, &mut control.tx, false).await?;
                     self.sync_clipboard(&mut clipboard.tx).await?;
                 }
             }
@@ -904,6 +922,157 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    async fn update_file_permission(
+        &mut self,
+        allowed: bool,
+        tx: &mut Sender,
+        initial: bool,
+    ) -> Result<()> {
+        let allowed = self.files_cap && allowed;
+        if initial || allowed != self.files_enabled {
+            self.files_enabled = allowed;
+            tx.send(Body::FilePermission(FilePermission { allowed }))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_file_chunk(
+        &mut self,
+        chunk: FileTransfer,
+        policy: &PeerPolicy,
+        tx: &mut Sender,
+    ) -> Result<()> {
+        let transfer_id = chunk.transfer_id;
+        if !self.files_cap || !policy.files {
+            self.file_staging.abort(transfer_id);
+            return file_result(tx, transfer_id, false, "file_sharing_disabled", None).await;
+        }
+        let action = match FileTransferAction::try_from(chunk.action) {
+            Ok(FileTransferAction::DropOnWindow) => FileAction::DropOnWindow,
+            Ok(FileTransferAction::OpenWithApp) => FileAction::OpenWithApp,
+            _ => {
+                self.file_staging.abort(transfer_id);
+                return file_result(tx, transfer_id, false, "invalid_file_action", None).await;
+            }
+        };
+        let resolved_app = match action {
+            FileAction::DropOnWindow => {
+                let Some(window_id) = chunk.window.map(|w| w.value) else {
+                    self.file_staging.abort(transfer_id);
+                    return file_result(tx, transfer_id, false, "missing_target_window", None)
+                        .await;
+                };
+                let Some(entry) = self
+                    .windows
+                    .get(&window_id)
+                    .filter(|entry| self.visible(entry, policy))
+                else {
+                    self.file_staging.abort(transfer_id);
+                    return file_result(tx, transfer_id, false, "target_window_unavailable", None)
+                        .await;
+                };
+                entry.app.clone()
+            }
+            FileAction::OpenWithApp => {
+                let Some(app) = chunk.app.clone() else {
+                    self.file_staging.abort(transfer_id);
+                    return file_result(tx, transfer_id, false, "missing_target_app", None).await;
+                };
+                if !policy.apps.allows(&app.value)
+                    || !self
+                        .host
+                        .platform
+                        .apps()?
+                        .iter()
+                        .any(|candidate| candidate.app.as_ref() == Some(&app))
+                {
+                    self.file_staging.abort(transfer_id);
+                    return file_result(tx, transfer_id, false, "application is not shared", None)
+                        .await;
+                }
+                app
+            }
+        };
+
+        let incoming = match self
+            .file_staging
+            .accept_chunk(&chunk, resolved_app.clone(), action)
+        {
+            Ok(Some(incoming)) => incoming,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                return file_result(tx, transfer_id, false, &error.to_string(), None).await;
+            }
+        };
+
+        let policy = self.policy()?;
+        if !self.files_cap || !policy.files {
+            let _ = std::fs::remove_file(&incoming.path);
+            return file_result(tx, transfer_id, false, "file_sharing_disabled", None).await;
+        }
+        if !policy.apps.allows(&incoming.app.value) {
+            let _ = std::fs::remove_file(&incoming.path);
+            return file_result(tx, transfer_id, false, "application is not shared", None).await;
+        }
+        if !make_launch_room(&mut self.launched, self.host.platform.as_ref()) {
+            let _ = std::fs::remove_file(&incoming.path);
+            return file_result(
+                tx,
+                transfer_id,
+                false,
+                "too many app instances in this session",
+                None,
+            )
+            .await;
+        }
+
+        let launch = match self.host.platform.open_file(&incoming, &self.peer) {
+            Ok(launch) => launch,
+            Err(error) if error.is::<sra_platform_api::ScreenRecordingDenied>() => {
+                return file_result(tx, transfer_id, false, "screen_recording_denied", None).await;
+            }
+            Err(_) => {
+                return file_result(
+                    tx,
+                    transfer_id,
+                    false,
+                    "platform could not open file",
+                    None,
+                )
+                .await;
+            }
+        };
+        let id = launch.instance;
+        let managed = self.launched.entry(id).or_insert_with(|| Launched {
+            app: incoming.app.clone(),
+            new_instance: launch.new_instance,
+            created_windows: BTreeSet::new(),
+        });
+        ensure!(
+            managed.app == incoming.app,
+            "platform reused an application instance ID"
+        );
+        managed.created_windows.extend(launch.created_windows);
+        if launch.new_instance {
+            tx.send(Body::AppStateChanged(AppStateChanged {
+                app: Some(incoming.app),
+                instance: Some(AppInstanceId { value: id }),
+                running: true,
+            }))
+            .await?;
+        }
+        self.sync_windows(&policy, tx).await?;
+        file_result(
+            tx,
+            transfer_id,
+            true,
+            "",
+            Some(AppInstanceId { value: id }),
+        )
+        .await
+    }
+
     async fn sync_clipboard(&mut self, tx: &mut Sender) -> Result<()> {
         if !self.clipboard_enabled {
             return Ok(());
@@ -938,6 +1107,22 @@ fn make_launch_room(launched: &mut BTreeMap<u64, Launched>, platform: &dyn HostP
 async fn reject(tx: &mut Sender, reason: &str) -> Result<()> {
     tx.send(Body::RequestRejected(RequestRejected {
         reason: reason.into(),
+    }))
+    .await
+}
+
+async fn file_result(
+    tx: &mut Sender,
+    transfer_id: u64,
+    ok: bool,
+    error: &str,
+    instance: Option<AppInstanceId>,
+) -> Result<()> {
+    tx.send(Body::FileTransferResult(FileTransferResult {
+        transfer_id,
+        ok,
+        error: error.into(),
+        instance,
     }))
     .await
 }
@@ -1016,10 +1201,13 @@ mod tests {
             suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
             clipboard_enabled: false,
+            files_enabled: false,
+            file_staging: FileStaging::new(&SessionId { value: vec![1; 32] }),
             frames,
             qoi: true,
             input_cap: false,
             clipboard_cap: false,
+            files_cap: false,
             compression: Compression::None,
         }
     }

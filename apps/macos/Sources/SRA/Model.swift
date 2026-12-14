@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum DeviceRole: String, CaseIterable, Identifiable {
     case both = "Host and Client"
@@ -44,8 +45,29 @@ struct InstalledApp: Identifiable {
     let name: String
     let version: String?
     let url: URL
-
     let icon: NSImage
+    let fileExtensions: [String]
+    let contentTypes: [String]
+
+    init(
+        id: String,
+        bundleID: String,
+        name: String,
+        version: String?,
+        url: URL,
+        icon: NSImage,
+        fileExtensions: [String] = [],
+        contentTypes: [String] = []
+    ) {
+        self.id = id
+        self.bundleID = bundleID
+        self.name = name
+        self.version = version
+        self.url = url
+        self.icon = icon
+        self.fileExtensions = fileExtensions
+        self.contentTypes = contentTypes
+    }
 
     var launchURL: URL? {
         guard url.resolvingSymlinksInPath() == url,
@@ -78,9 +100,11 @@ struct InstalledApp: Identifiable {
                     else { continue }
                     let id = SHA256.hash(data: Data("\(bundleID)\u{0}\(target.path)".utf8))
                         .map { String(format: "%02x", $0) }.joined()
+                    let types = documentTypes(from: info)
                     apps[id] = Self(id: id, bundleID: bundleID, name: fm.displayName(atPath: url.path),
                                     version: info["CFBundleShortVersionString"] as? String, url: target,
-                                    icon: NSWorkspace.shared.icon(forFile: target.path))
+                                    icon: NSWorkspace.shared.icon(forFile: target.path),
+                                    fileExtensions: types.extensions, contentTypes: types.contentTypes)
                 } else if (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true {
                     files.skipDescendants()
                 }
@@ -90,6 +114,35 @@ struct InstalledApp: Identifiable {
             let nameOrder = $0.name.localizedStandardCompare($1.name)
             return nameOrder == .orderedSame ? $0.url.path < $1.url.path : nameOrder == .orderedAscending
         }
+    }
+
+    static func documentTypes(from info: [String: Any]) -> (extensions: [String], contentTypes: [String]) {
+        guard let types = info["CFBundleDocumentTypes"] as? [[String: Any]] else {
+            return ([], [])
+        }
+        var extensions: Set<String> = []
+        var contentTypes: Set<String> = []
+        for entry in types {
+            if let rawExts = entry["CFBundleTypeExtensions"] as? [String] {
+                for raw in rawExts {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                        .lowercased()
+                    if !trimmed.isEmpty && trimmed.count <= 32 {
+                        extensions.insert(trimmed)
+                    }
+                }
+            }
+            if let rawUTIs = entry["LSItemContentTypes"] as? [String] {
+                for raw in rawUTIs {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !trimmed.isEmpty && trimmed.count <= 128 {
+                        contentTypes.insert(trimmed)
+                    }
+                }
+            }
+        }
+        return (Array(extensions.sorted().prefix(64)), Array(contentTypes.sorted().prefix(64)))
     }
 
     private static func metadata(at url: URL) -> [String: Any]? {
@@ -118,6 +171,7 @@ struct HostPolicy {
     var mode: SharingMode = .selected
     var selected: Set<String> = []
     var openWindowPeers: Set<String> = []
+    var fileSharingPeers: Set<String> = []
 
     func shares(_ appID: String) -> Bool {
         mode == .all || selected.contains(appID)
@@ -127,9 +181,14 @@ struct HostPolicy {
         shares(appID) && openWindowPeers.contains(authenticatedPeerID)
     }
 
+    func allowsFiles(for authenticatedPeerID: String) -> Bool {
+        fileSharingPeers.contains(authenticatedPeerID)
+    }
+
     func wireValue(for peer: String) -> [String: Any] {
         ["apps": mode == .all ? "open" as Any : ["selected": selected.sorted()],
-         "allow_existing_windows": openWindowPeers.contains(peer)]
+         "allow_existing_windows": openWindowPeers.contains(peer),
+         "files": fileSharingPeers.contains(peer)]
     }
 }
 
@@ -143,6 +202,59 @@ struct RemoteApp: Identifiable, Equatable {
     let name: String
     let icon: Data?
     let device: RemoteDevice
+    let fileExtensions: [String]
+    let contentTypes: [String]
+
+    init(
+        id: String,
+        name: String,
+        icon: Data?,
+        device: RemoteDevice,
+        fileExtensions: [String] = [],
+        contentTypes: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.device = device
+        self.fileExtensions = fileExtensions
+        self.contentTypes = contentTypes
+    }
+
+    func supportsFile(extension rawExtension: String, contentType: UTType? = nil) -> Bool {
+        let ext = rawExtension.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        if fileExtensions.contains("*") || (!ext.isEmpty && fileExtensions.contains(ext)) {
+            return true
+        }
+        let resolvedType = contentType ?? (!ext.isEmpty ? UTType(filenameExtension: ext) : nil)
+        for identifier in contentTypes {
+            if identifier == "public.item" || identifier == "public.data" {
+                return true
+            }
+            if let resolvedType, let declared = UTType(identifier), resolvedType.conforms(to: declared) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func supportsFile(at url: URL) -> Bool {
+        let contentType = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType
+        return supportsFile(extension: url.pathExtension, contentType: contentType)
+    }
+
+    static func partitionApps(for url: URL, from apps: [Self]) -> (recommended: [Self], other: [Self]) {
+        var recommended: [Self] = []
+        var other: [Self] = []
+        for app in apps {
+            if app.supportsFile(at: url) {
+                recommended.append(app)
+            } else {
+                other.append(app)
+            }
+        }
+        return (recommended, other)
+    }
 
     static func catalog(from payload: [String: Any], device: RemoteDevice) -> [Self]? {
         guard payload["response"] as? Bool == true, let apps = payload["apps"] as? [[String: Any]] else {
@@ -157,7 +269,20 @@ struct RemoteApp: Identifiable, Equatable {
                bytes.allSatisfy({ (0...255).contains($0.intValue) && $0.doubleValue == Double($0.intValue) }) {
                 icon = Data(bytes.map(\.uint8Value))
             }
-            return Self(id: id, name: name, icon: icon, device: device)
+            let fileExtensions = (app["file_extensions"] as? [String] ?? [])
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() }
+                .filter { !$0.isEmpty }
+            let contentTypes = (app["content_types"] as? [String] ?? [])
+                .map { $0.lowercased() }
+                .filter { !$0.isEmpty }
+            return Self(
+                id: id,
+                name: name,
+                icon: icon,
+                device: device,
+                fileExtensions: fileExtensions,
+                contentTypes: contentTypes
+            )
         }
     }
 }
@@ -186,6 +311,12 @@ final class AppModel: ObservableObject {
             core.updateHostPolicies()
         }
     }
+    @Published var fileSharingPeers: Set<String> {
+        didSet {
+            defaults.set(fileSharingPeers.sorted(), forKey: "fileSharingPeers")
+            core.updateHostPolicies()
+        }
+    }
 
     private let defaults: UserDefaults
     private var selectedAppNames: [String: String]
@@ -193,7 +324,12 @@ final class AppModel: ObservableObject {
     private var scanTask: Task<Void, Never>?
 
     var policy: HostPolicy {
-        HostPolicy(mode: sharing, selected: selected, openWindowPeers: openWindowPeers)
+        HostPolicy(
+            mode: sharing,
+            selected: selected,
+            openWindowPeers: openWindowPeers,
+            fileSharingPeers: fileSharingPeers
+        )
     }
 
     var unavailableSelections: [(id: String, name: String)] {
@@ -221,6 +357,7 @@ final class AppModel: ObservableObject {
         selected = Set(defaults.stringArray(forKey: "selectedApps") ?? [])
         selectedAppNames = defaults.dictionary(forKey: "selectedAppNames") as? [String: String] ?? [:]
         openWindowPeers = Set(defaults.stringArray(forKey: "openWindowPeers") ?? [])
+        fileSharingPeers = Set(defaults.stringArray(forKey: "fileSharingPeers") ?? [])
         core.model = self
     }
 

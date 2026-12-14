@@ -69,6 +69,11 @@ struct SRAApp: App {
             .onChange(of: keepRunning, initial: true) { _, value in
                 appDelegate.keepRunningAfterLastWindow = value
             }
+            .onOpenURL { url in
+                if url.isFileURL {
+                    model.core.pendingOpenFileURL = url
+                }
+            }
         }
         .defaultSize(width: 860, height: 610)
         .windowStyle(.hiddenTitleBar)
@@ -671,10 +676,25 @@ struct SettingsView: View {
                                 Text("Off by default. This lets this device access windows that are already open, and only in shared apps. It does not change pairing or reconnection.")
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
+                                Toggle("Allow file drops and opening files", isOn: Binding(get: {
+                                    model.fileSharingPeers.contains(device.id)
+                                }, set: { enabled in
+                                    if enabled {
+                                        model.fileSharingPeers.insert(device.id)
+                                    } else {
+                                        model.fileSharingPeers.remove(device.id)
+                                    }
+                                }))
+                                Text("Off by default. Lets this device drop local files onto shared windows or open them with shared apps.")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
                             }
                             Button("Forget Device", role: .destructive) {
                                 core.forget(device)
-                                if !core.paired.contains(device) { model.openWindowPeers.remove(device.id) }
+                                if !core.paired.contains(device) {
+                                    model.openWindowPeers.remove(device.id)
+                                    model.fileSharingPeers.remove(device.id)
+                                }
                             }
                         }
                     }

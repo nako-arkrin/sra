@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension FocusedValues {
     @Entry var findApplications: (() -> Void)?
@@ -47,6 +48,12 @@ struct Launcher: View {
                     .padding([.bottom, .trailing])
             }
             .frame(width: 510, height: 480)
+        }
+        .sheet(item: Binding(
+            get: { core.pendingOpenFileURL.map(PendingOpenFile.init) },
+            set: { value in if value == nil { core.pendingOpenFileURL = nil } }
+        )) { item in
+            openFileSheet(item.url)
         }
     }
 
@@ -132,6 +139,13 @@ struct Launcher: View {
                 }
                 .padding(24)
                 .toolbar {
+                    if core.connected != nil && !core.applications.isEmpty {
+                        ToolbarItem {
+                            Button { pickFileForRemoteApp() } label: {
+                                Label("Open File…", systemImage: "doc.badge.arrow.up")
+                            }
+                        }
+                    }
                     ToolbarItem {
                         Button { showReadiness = true } label: {
                             Label("Setup Summary", systemImage: "checklist")
@@ -157,6 +171,15 @@ struct Launcher: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 24)
                         .padding(.bottom, 12)
+                }
+
+                if let status = core.fileTransferStatus {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(status).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 12)
                 }
 
                 if permissions.network == .blocked {
@@ -191,11 +214,22 @@ struct Launcher: View {
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14)], spacing: 14) {
                             ForEach(apps) { app in
-                                if CoreSession.experimentalRemoteWindows {
-                                    Button { core.launch(app) } label: { applicationCard(app) }
-                                        .buttonStyle(.plain)
-                                } else {
-                                    applicationCard(app)
+                                Group {
+                                    if CoreSession.experimentalRemoteWindows {
+                                        Button { core.launch(app) } label: { applicationCard(app) }
+                                            .buttonStyle(.plain)
+                                    } else {
+                                        applicationCard(app)
+                                    }
+                                }
+                                .contextMenu {
+                                    Button("Open File with \(app.name)…") {
+                                        pickFile(for: app)
+                                    }
+                                    .disabled(!core.filesAllowed)
+                                }
+                                .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                                    handleDrop(providers: providers, onto: app)
                                 }
                             }
                         }
@@ -276,6 +310,137 @@ struct Launcher: View {
         }
         .frame(maxWidth: 430)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private struct PendingOpenFile: Identifiable {
+        let url: URL
+        var id: String { url.path }
+    }
+
+    private func pickFileForRemoteApp() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = String(localized: "Choose")
+        if panel.runModal() == .OK, let url = panel.url {
+            core.pendingOpenFileURL = url
+        }
+    }
+
+    private func pickFile(for app: RemoteApp) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = String(localized: "Open")
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                core.openFile(url, with: app)
+            }
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider], onto app: RemoteApp) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+        for provider in matching {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL?
+                if let data = item as? Data {
+                    url = URL(dataRepresentation: data, relativeTo: nil)
+                } else {
+                    url = item as? URL
+                }
+                guard let url else { return }
+                Task { @MainActor in
+                    core.openFile(url, with: app)
+                }
+            }
+        }
+        return true
+    }
+
+    private func openFileSheet(_ url: URL) -> some View {
+        let groups = RemoteApp.partitionApps(for: url, from: core.applications)
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 40, height: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Open with Remote App").font(.title3.bold())
+                    Text(url.lastPathComponent).foregroundStyle(.secondary)
+                }
+            }
+
+            if !core.filesAllowed {
+                Label(
+                    "File sharing is turned off for this device on the Host. Enable it in Host Settings › Sharing.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            }
+
+            if core.applications.isEmpty {
+                Text("Connect to a Host Mac to choose a remote application.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+            } else {
+                List {
+                    if !groups.recommended.isEmpty {
+                        Section("Recommended Apps") {
+                            ForEach(groups.recommended) { app in
+                                remoteAppPickerRow(app, url: url)
+                            }
+                        }
+                    }
+                    if !groups.other.isEmpty {
+                        Section(groups.recommended.isEmpty ? "Shared Apps" : "Other Shared Apps") {
+                            ForEach(groups.other) { app in
+                                remoteAppPickerRow(app, url: url)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.inset)
+                .frame(minHeight: 200, maxHeight: 300)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { core.pendingOpenFileURL = nil }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+
+    private func remoteAppPickerRow(_ app: RemoteApp, url: URL) -> some View {
+        Button {
+            core.pendingOpenFileURL = nil
+            core.openFile(url, with: app)
+        } label: {
+            HStack(spacing: 10) {
+                if let data = app.icon, let image = NSImage(data: data) {
+                    Image(nsImage: image).resizable().scaledToFit().frame(width: 24, height: 24)
+                } else {
+                    Image(systemName: "app").frame(width: 24, height: 24)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(app.name)
+                    Text(app.device.name).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!core.filesAllowed)
     }
 
     private func empty(_ title: LocalizedStringKey, icon: String, detail: LocalizedStringKey) -> some View {
