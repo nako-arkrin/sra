@@ -308,11 +308,13 @@ struct Onboarding: View {
 
     private var welcome: some View {
         VStack(spacing: 24) {
-            header("Seamless Remote Applications", subtitle: "Find apps shared by nearby Macs.",
+            header("Seamless Remote Applications", subtitle: "Find apps shared by another Mac.",
                    icon: "macwindow.on.rectangle")
             VStack(alignment: .leading, spacing: 17) {
                 feature("Browse apps from another Mac", "Find shared apps on nearby Macs in one launcher.",
                         icon: "macbook.and.iphone")
+                feature("Connect across networks", "Connect directly when possible. You can add your own fallback relay in Network settings.",
+                        icon: "network")
                 #if SRA_EXPERIMENTAL_TRIAL
                 feature("Experimental remote windows", "Try opening a shared app after pairing. Remote windows are not yet verified end to end.",
                         icon: "macwindow")
@@ -684,6 +686,9 @@ struct SettingsView: View {
             }
             .formStyle(.grouped)
             .tabItem { Label("Sharing", systemImage: "square.and.arrow.up") }
+
+            NetworkSettings(core: core, role: role)
+                .tabItem { Label("Network", systemImage: "network") }
 
             ScrollView {
                 PermissionSteps(permissions: permissions, host: role.hosts).padding()

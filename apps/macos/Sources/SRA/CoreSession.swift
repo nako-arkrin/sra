@@ -66,6 +66,11 @@ final class CoreSession: ObservableObject {
     @Published private(set) var paired: [RemoteDevice] = []
     @Published private(set) var prompt: PairingPrompt?
     @Published private(set) var connected: String?
+    @Published private(set) var connectionRoute: ConnectionRoute?
+    @Published private(set) var reconnecting = false
+    @Published private(set) var deviceID: String?
+    @Published private(set) var hostPort: UInt16?
+    @Published private(set) var relay: RelayConfiguration?
     @Published private(set) var disconnecting = false
     @Published private(set) var applications: [RemoteApp] = []
     @Published private(set) var remoteInputPaused = false
@@ -89,6 +94,7 @@ final class CoreSession: ObservableObject {
     private var generation = UUID()
     private var trust: CoreTrust?
     private var addresses: [String: String] = [:]
+    @Published private(set) var directAddresses: [String: String]
     private var found: [String: (RemoteDevice, String)] = [:]
     private var names: [String: String]
     @Published private(set) var connecting: String?
@@ -99,7 +105,9 @@ final class CoreSession: ObservableObject {
             }
         }
     }
-    private var explicitlyPairing = false
+    private var manualConnection = false
+    private var allowsPairing = false
+    private var pendingDirectAddress: String?
     private var lastDisconnectedHost: String?
     private var role: DeviceRole?
     private var timer: Task<Void, Never>?
@@ -115,6 +123,9 @@ final class CoreSession: ObservableObject {
         self.profile = profile
         self.name = name
         self.defaults = defaults
+        let relaySettings = defaults.dictionary(forKey: "crossNetworkRelay") as? [String: String]
+        relay = RelayConfiguration(address: relaySettings?["address"] ?? "", id: relaySettings?["id"] ?? "")
+        directAddresses = defaults.dictionary(forKey: "crossNetworkDirectAddresses") as? [String: String] ?? [:]
         names = defaults.dictionary(forKey: "pairedDeviceNames") as? [String: String] ?? [:]
         automaticHosts = AutomaticHostSelection(manualHosts: Set(defaults.stringArray(forKey: "requiresManualPairing") ?? []))
     }
@@ -176,6 +187,11 @@ final class CoreSession: ObservableObject {
             self.handle = handle
             self.context = context
             self.trust = trust
+            guard configureRelay(relay, on: handle) else { throw CoreError.failed }
+            var id = [UInt8](repeating: 0, count: 32)
+            if sra_device_id(handle, &id) == 0 {
+                deviceID = id.map { String(format: "%02x", $0) }.joined()
+            }
             publishPaired()
             if role?.hosts == true { startHost(handle, context: context) }
             if connects { _ = sra_discover(handle, 1_500) }
@@ -237,15 +253,38 @@ final class CoreSession: ObservableObject {
         hostBackend?.stop()
         hostBackend = nil
         hosting = false
+        hostPort = nil
         hostPeers = []
     }
 
-    func pair(_ device: RemoteDevice) {
+    func applyRelay(_ configuration: RelayConfiguration?) -> Bool {
+        guard configuration != relay else { return true }
+        if let handle, !configureRelay(configuration, on: handle) { return false }
+        relay = configuration
+        defaults.set(configuration.map { ["address": $0.address, "id": $0.id] }, forKey: "crossNetworkRelay")
+        if role?.hosts == true, let handle, let context {
+            stopHost(handle)
+            startHost(handle, context: context)
+        }
+        return true
+    }
+
+    private func configureRelay(_ configuration: RelayConfiguration?, on handle: OpaquePointer) -> Bool {
+        if let configuration { return sra_set_relay(handle, configuration.address, configuration.id) == 0 }
+        return sra_set_relay(handle, nil, nil) == 0
+    }
+
+    func connectManually(to device: RemoteDevice, directAddress: String? = nil) {
         guard connected == nil, connecting == nil, !disconnecting else {
             error = String(localized: "Disconnect from the current Mac before connecting to another.")
             return
         }
-        connect(device, explicitly: true)
+        connect(device, manual: true, directAddress: directAddress)
+    }
+
+    func connectManually(to id: String, directAddress: String?) {
+        connectManually(to: devices.first { $0.id == id } ?? RemoteDevice(id: id, name: displayName(id)),
+                        directAddress: directAddress)
     }
 
     func disconnect() {
@@ -291,7 +330,10 @@ final class CoreSession: ObservableObject {
         }
         guard let prompt, prompt.secondsRemaining(at: now) == 0 else { return }
         self.prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
-        if !prompt.host { explicitlyPairing = false }
+        if !prompt.host {
+            allowsPairing = false
+            manualConnection = false
+        }
         _ = sra_pair_approve(handle, prompt.id, false)
         showPairingExpired()
     }
@@ -485,6 +527,8 @@ final class CoreSession: ObservableObject {
             return
         }
         automaticHosts.forget(device.id)
+        directAddresses.removeValue(forKey: device.id)
+        defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
         approvedHostPeers.removeValue(forKey: device.id)
         if connected == device.id || connecting == device.id {
             disconnect(pauseAutomaticConnections: false)
@@ -492,24 +536,31 @@ final class CoreSession: ObservableObject {
         pollTrust()
     }
 
-    private func connect(_ device: RemoteDevice, explicitly: Bool) {
-        guard let handle, let address = addresses[device.id], connecting == nil, connected == nil, !disconnecting else {
-            if explicitly { error = CoreError.failed.localizedDescription }
+    private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil) {
+        let routes = NetworkAddresses(lan: addresses[device.id], direct: [directAddress ?? directAddresses[device.id]].compactMap { $0 })
+        guard let handle, role?.connects == true, device.id != deviceID,
+              routes.hasPath(relay: relay), let json = routes.json,
+              connecting == nil, connected == nil, !disconnecting else {
+            if manual { error = CoreError.failed.localizedDescription }
             return
         }
-        let result = explicitly
-            ? sra_start_client(handle, address, device.id)
-            : sra_start_client_trusted(handle, address, device.id)
+        let trustedOnly = !manual || paired.contains { $0.id == device.id }
+        let result = sra_start_client_network(handle, device.id, json, trustedOnly)
         if result == 0 {
             connecting = device.id
             lastDisconnectedHost = nil
-            explicitlyPairing = explicitly
+            manualConnection = manual
+            allowsPairing = !trustedOnly
+            pendingDirectAddress = directAddress
             names[device.id] = device.name
             defaults.set(names, forKey: "pairedDeviceNames")
-        } else if !explicitly && result == SRA_ERR_NOT_PAIRED {
-            automaticHosts.forget(device.id)
-        } else if explicitly {
-            error = CoreError.failed.localizedDescription
+        } else {
+            if result == SRA_ERR_NOT_PAIRED { automaticHosts.forget(device.id) }
+            if manual {
+                error = result == SRA_ERR_NOT_PAIRED
+                    ? String(localized: "This Mac is no longer paired. Forget it in Settings, then pair again.")
+                    : CoreError.failed.localizedDescription
+            }
         }
     }
 
@@ -523,6 +574,7 @@ final class CoreSession: ObservableObject {
         switch kind {
         case "host_started":
             hosting = true
+            hostPort = (payload["port"] as? NSNumber)?.uint16Value
         case "host_peer":
             guard let peer = payload["peer"] as? String, let connected = payload["connected"] as? Bool else { return }
             hostPeers.removeAll { $0.id == peer }
@@ -536,7 +588,7 @@ final class CoreSession: ObservableObject {
             addresses = found.mapValues(\.1)
             found = [:]
             if let known = automaticHosts.nextHost(in: devices, trusted: trust?.trustedIDs ?? []) {
-                connect(known, explicitly: false)
+                connect(known, manual: false)
             }
             requestCatalog()
             Task { [weak self] in
@@ -549,10 +601,10 @@ final class CoreSession: ObservableObject {
                   let peer = payload["peer"] as? String, let code = payload["code"] as? String,
                   let role = payload["role"] as? String else { return }
             let host = role == "host"
-            if !host && !explicitlyPairing && connecting == peer {
+            if !host && !allowsPairing && connecting == peer {
                 automaticHosts.manualHosts.insert(peer)
             }
-            if (!host && (!explicitlyPairing || disconnecting)) || promptQueue.count >= 3 {
+            if (!host && (!allowsPairing || disconnecting)) || promptQueue.count >= 3 {
                 _ = sra_pair_approve(handle, token, false)
                 return
             }
@@ -561,9 +613,15 @@ final class CoreSession: ObservableObject {
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
         case "connected":
             connected = connecting ?? connected
-            if let connected { automaticHosts.manualHosts.remove(connected) }
-            connecting = nil
-            explicitlyPairing = false
+            connectionRoute = (payload["path"] as? String).flatMap(ConnectionRoute.init(rawValue:))
+            if let connected {
+                automaticHosts.manualHosts.remove(connected)
+                if let pendingDirectAddress {
+                    directAddresses[connected] = pendingDirectAddress
+                    defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
+                }
+            }
+            resetConnectionAttempt()
             pollTrust()
             requestCatalog()
         case "protocol":
@@ -580,36 +638,47 @@ final class CoreSession: ObservableObject {
             closeRemoteWindows()
             connecting = connected
             connected = nil
-            explicitlyPairing = false
+            connectionRoute = nil
+            reconnecting = true
         case "disconnected":
             closeRemoteWindows()
             lastDisconnectedHost = connecting ?? connected
             applications = []
             disconnecting = false
-            connecting = nil
             connected = nil
-            explicitlyPairing = false
+            connectionRoute = nil
+            resetConnectionAttempt()
         case "error":
-            if payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED,
+            let notPaired = payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED
+            if notPaired,
                let peer = connecting ?? lastDisconnectedHost {
                 automaticHosts.forget(peer)
             }
-            if explicitlyPairing && !disconnecting {
+            if manualConnection && !disconnecting {
                 if prompt?.host == false {
                     prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
                 }
                 promptQueue.removeAll { !$0.host }
-                error = envelope["data"] as? String ?? CoreError.failed.localizedDescription
+                error = notPaired
+                    ? String(localized: "This Mac is no longer paired. Forget it in Settings, then pair again.")
+                    : (envelope["data"] as? String ?? CoreError.failed.localizedDescription)
             }
             disconnecting = false
-            connecting = nil
-            explicitlyPairing = false
+            resetConnectionAttempt()
         default:
             break
         }
     }
 
-    private func displayName(_ id: String) -> String {
+    private func resetConnectionAttempt() {
+        connecting = nil
+        reconnecting = false
+        manualConnection = false
+        allowsPairing = false
+        pendingDirectAddress = nil
+    }
+
+    func displayName(_ id: String) -> String {
         names[id] ?? String(localized: "Mac · \(String(id.prefix(8)))")
     }
 
@@ -655,9 +724,11 @@ final class CoreSession: ObservableObject {
         applications = []
         hostBackend = nil
         connected = nil
-        connecting = nil
+        connectionRoute = nil
+        deviceID = nil
+        hostPort = nil
         disconnecting = false
-        explicitlyPairing = false
+        resetConnectionAttempt()
         lastDisconnectedHost = nil
         automaticHosts.enabled = true
         devices = []
