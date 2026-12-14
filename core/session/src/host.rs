@@ -1011,15 +1011,15 @@ impl Runtime<'_> {
 
         let policy = self.policy()?;
         if !self.files_cap || !policy.files {
-            let _ = std::fs::remove_file(&incoming.path);
+            self.file_staging.remove_completed(transfer_id);
             return file_result(tx, transfer_id, false, "file_sharing_disabled", None).await;
         }
         if !policy.apps.allows(&incoming.app.value) {
-            let _ = std::fs::remove_file(&incoming.path);
+            self.file_staging.remove_completed(transfer_id);
             return file_result(tx, transfer_id, false, "application is not shared", None).await;
         }
         if !make_launch_room(&mut self.launched, self.host.platform.as_ref()) {
-            let _ = std::fs::remove_file(&incoming.path);
+            self.file_staging.remove_completed(transfer_id);
             return file_result(
                 tx,
                 transfer_id,
@@ -1033,9 +1033,11 @@ impl Runtime<'_> {
         let launch = match self.host.platform.open_file(&incoming, &self.peer) {
             Ok(launch) => launch,
             Err(error) if error.is::<sra_platform_api::ScreenRecordingDenied>() => {
+                self.file_staging.remove_completed(transfer_id);
                 return file_result(tx, transfer_id, false, "screen_recording_denied", None).await;
             }
             Err(_) => {
+                self.file_staging.remove_completed(transfer_id);
                 return file_result(tx, transfer_id, false, "platform could not open file", None)
                     .await;
             }
