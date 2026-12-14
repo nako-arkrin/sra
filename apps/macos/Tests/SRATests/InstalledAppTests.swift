@@ -38,6 +38,23 @@ final class InstalledAppTests: XCTestCase {
         }
     }
 
+    func testUnavailableSelectionReturnsOnlyAtItsOriginalPath() throws {
+        try withCatalog { root in
+            let original = try makeApp("Original", at: root)
+            let initial = try XCTUnwrap(InstalledApp.scan(directories: [root]).first)
+            let selected: Set<String> = [initial.id]
+            try files.removeItem(at: original)
+            _ = try makeApp("Another Copy", at: root)
+            let offline = InstalledApp.scan(directories: [root])
+            XCTAssertEqual(InstalledApp.availableSelection(selected, in: offline), [])
+            XCTAssertEqual(InstalledApp.unavailableSelection(selected, in: offline), selected)
+            _ = try makeApp("Original", at: root)
+            let online = InstalledApp.scan(directories: [root])
+            XCTAssertEqual(InstalledApp.availableSelection(selected, in: online), selected)
+            XCTAssertEqual(InstalledApp.unavailableSelection(selected, in: online), [])
+        }
+    }
+
     private func withCatalog(_ test: (URL) throws -> Void) throws {
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
         try files.createDirectory(at: root, withIntermediateDirectories: false)

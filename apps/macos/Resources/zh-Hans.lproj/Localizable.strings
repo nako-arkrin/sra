@@ -20,6 +20,7 @@
 "Share" = "共享";
 "Find installed apps" = "查找已安装的应用";
 "%lld selected" = "已选择 %lld 项";
+"%lld selected · %lld unavailable" = "已选择 %lld 项 · %lld 项不可用";
 "Paired Macs can see all eligible apps in Applications, your Applications folder, and System Applications." = "已配对的 Mac 可以看到“应用程序”、你的“应用程序”文件夹及系统应用程序中符合条件的应用。";
 "No installed apps found" = "未找到已安装的应用";
 "No matching applications" = "没有匹配的应用";
