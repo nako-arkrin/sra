@@ -100,6 +100,42 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testClickHoldsKeyDownAndUpUntilMatchingContext() throws {
+        var messages: [String] = []
+        var events: [RemoteInput] = []
+        var requests: [String] = []
+        let canvas = RemoteCanvas(id: 9, localIME: true) { input in
+            messages.append("input")
+            events.append(input)
+        }
+        canvas.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+        canvas.requestTextContext = { request in messages.append("refresh"); requests.append(request) }
+        canvas.applyTextContext(editable: true, requestID: nil)
+        let mouseUp = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: CGPoint(x: 20, y: 20),
+                                                       modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                       context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+        canvas.refreshTextContext()
+        canvas.mouseUp(with: mouseUp)
+        XCTAssertEqual(messages, ["refresh", "input", "refresh"])
+        let letter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                  timestamp: 0, windowNumber: 0, context: nil, characters: "b",
+                                                  charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11))
+        canvas.keyDown(with: letter)
+        canvas.keyUp(with: letter)
+        canvas.applyTextContext(editable: false, requestID: requests[0])
+        canvas.applyTextContext(editable: false, requestID: nil)
+        XCTAssertEqual(events.count, 1)
+        canvas.applyTextContext(editable: false, requestID: requests[1])
+        XCTAssertEqual(events.dropFirst().compactMap(\.event.key),
+                       [.init(usage: 5, pressed: true), .init(usage: 5, pressed: false)])
+        canvas.refreshTextContext()
+        canvas.keyDown(with: letter)
+        canvas.keyUp(with: letter)
+        canvas.finishTextContext(requests[2])
+        XCTAssertEqual(events.dropFirst().compactMap(\.event.key?.pressed), [true, false, true, false])
+    }
+
+    @MainActor
     func testCaretMapsThroughLetterboxedImageAndWindowScreenOrigin() {
         let caret = RemoteWindowContext.Caret(x: 0.25, y: 0.5, width: 0, height: 0.125)
         XCTAssertEqual(caret.inImage(CGRect(x: 20, y: 40, width: 200, height: 80)),

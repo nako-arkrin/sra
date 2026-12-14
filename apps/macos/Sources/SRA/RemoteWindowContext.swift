@@ -29,10 +29,12 @@ struct RemoteWindowContext: Codable, Equatable {
     let menus: [Item]
     let caret: Caret?
     let editableText: Bool?
+    var requestID: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case window, menus, caret
         case editableText = "editable_text"
+        case requestID = "request_id"
     }
 }
 

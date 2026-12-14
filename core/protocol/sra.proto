@@ -71,7 +71,11 @@ message MenuItem {
   string shortcut = 5; uint32 modifiers = 6; repeated MenuItem children = 7;
 }
 message Caret { double x = 1; double y = 2; double width = 3; double height = 4; }
-message WindowContext { WindowId window = 1; repeated MenuItem menus = 2; Caret caret = 3; bool editable_text = 4; }
+message WindowContext {
+  WindowId window = 1; repeated MenuItem menus = 2; Caret caret = 3; bool editable_text = 4;
+  optional string request_id = 5;
+}
+message WindowContextRefresh { WindowId window = 1; string request_id = 2; }
 message Key { uint32 usage = 1; bool pressed = 2; }
 message Pointer { double x = 1; double y = 2; uint32 buttons = 3; optional uint32 click_count = 4; }
 message Scroll { double dx = 1; double dy = 2; }
@@ -120,5 +124,6 @@ message Envelope {
     ClipboardPermission clipboard_permission = 54;
     WindowRef window_context_request = 55;
     WindowContext window_context = 56;
+    WindowContextRefresh window_context_refresh = 57;
   }
 }

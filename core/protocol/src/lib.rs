@@ -108,6 +108,10 @@ mod tests {
         let action = input_event::Event::MenuAction("a".repeat(64));
         let bodies = [
             Body::WindowContextRequest(WindowRef { window }),
+            Body::WindowContextRefresh(WindowContextRefresh {
+                window,
+                request_id: "refresh".into(),
+            }),
             Body::WindowContext(WindowContext {
                 window,
                 menus: vec![MenuItem {
@@ -130,6 +134,7 @@ mod tests {
                     height: 0.03,
                 }),
                 editable_text: true,
+                request_id: Some("refresh".into()),
             }),
             Body::InputEvent(InputEvent {
                 window,

@@ -135,6 +135,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     var didClose: (() -> Void)?
     var didSetMinimized: ((Bool) -> Void)?
     var didBecomeKey: (() -> Void)?
+    var requestTextContext: ((String) -> Void)? {
+        didSet { canvas.requestTextContext = requestTextContext }
+    }
 
     init(surface: RemoteSurface, localIME: Bool = false, deliver: @escaping (RemoteInput) -> Void) {
         let size = Self.contentSize(surface.bounds)
@@ -166,14 +169,20 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     func windowDidMiniaturize(_ notification: Notification) { didSetMinimized?(true) }
     func windowDidDeminiaturize(_ notification: Notification) { didSetMinimized?(false) }
-    func windowDidBecomeKey(_ notification: Notification) { didBecomeKey?() }
-    func windowDidResignKey(_ notification: Notification) { canvas.cancelComposition() }
+    func windowDidBecomeKey(_ notification: Notification) {
+        didBecomeKey?()
+        canvas.refreshTextContext()
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        canvas.discardHeldKeys()
+        canvas.cancelComposition()
+    }
     func windowDidMove(_ notification: Notification) { canvas.updateCaretAnchor() }
     func windowDidResize(_ notification: Notification) { canvas.updateCaretAnchor() }
 
     func updateContext(_ context: RemoteWindowContext) {
-        canvas.editableText = context.editableText == true
         canvas.caret = context.caret
+        canvas.applyTextContext(editable: context.editableText == true, requestID: context.requestID)
     }
     func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
 
@@ -204,8 +213,17 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     private var interpretedEvent: NSEvent?
     private var discardingComposition = false
     private var forwardedKeys = Set<UInt16>()
+    private enum KeyRoute { case down, up, equivalent }
+    private var heldKeys: [(NSEvent, KeyRoute)] = []
+    private var pendingTextContext: String?
+    var requestTextContext: ((String) -> Void)?
     var inputPaused = false {
-        didSet { if inputPaused { cancelComposition() } }
+        didSet {
+            if inputPaused {
+                discardHeldKeys()
+                cancelComposition()
+            }
+        }
     }
     var editableText = false {
         didSet { if !editableText { cancelComposition() } }
@@ -255,12 +273,65 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         guard event.modifierFlags.contains(.command),
               let usage = RemoteInput.usage(for: event.keyCode),
               ![UInt32(0x2b), 0x14, 0x0b].contains(usage) else { return false }
-        key(event, pressed: true)
-        key(event, pressed: false)
+        route(event, as: .equivalent)
         return true
     }
 
-    override func keyDown(with event: NSEvent) {
+    override func keyDown(with event: NSEvent) { route(event, as: .down) }
+    override func keyUp(with event: NSEvent) { route(event, as: .up) }
+
+    private func route(_ event: NSEvent, as route: KeyRoute) {
+        if let request = pendingTextContext {
+            if heldKeys.count < 64 {
+                heldKeys.append((event, route))
+                return
+            }
+            finishTextContext(request)
+        }
+        dispatchKey(event, as: route)
+    }
+
+    private func dispatchKey(_ event: NSEvent, as route: KeyRoute) {
+        switch route {
+        case .equivalent:
+            key(event, pressed: true)
+            key(event, pressed: false)
+        case .up:
+            if forwardedKeys.remove(event.keyCode) != nil { key(event, pressed: false) }
+        case .down:
+            routeKeyDown(event)
+        }
+    }
+
+    func refreshTextContext() {
+        guard localIME, !inputPaused, let requestTextContext else { return }
+        let request = UUID().uuidString
+        pendingTextContext = request
+        requestTextContext(request)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+            self?.finishTextContext(request)
+        }
+    }
+
+    func applyTextContext(editable: Bool, requestID: String?) {
+        guard requestID == pendingTextContext else { return }
+        editableText = editable
+        if let requestID { finishTextContext(requestID) }
+    }
+
+    func discardHeldKeys() {
+        pendingTextContext = nil
+        heldKeys.removeAll()
+    }
+
+    func finishTextContext(_ request: String) {
+        guard pendingTextContext == request else { return }
+        let events = heldKeys
+        discardHeldKeys()
+        for (event, route) in events { dispatchKey(event, as: route) }
+    }
+
+    private func routeKeyDown(_ event: NSEvent) {
         let flags = event.modifierFlags
         let nonText = [UInt16(36), 48, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126]
         if !localIME || !editableText || inputPaused || flags.contains(.command) || flags.contains(.control)
@@ -271,10 +342,6 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
             defer { interpretedEvent = nil }
             interpretKeyEvents([event])
         }
-    }
-
-    override func keyUp(with event: NSEvent) {
-        if forwardedKeys.remove(event.keyCode) != nil { key(event, pressed: false) }
     }
 
     private func forwardKeyDown(_ event: NSEvent) {
@@ -361,9 +428,17 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         buttons |= 1
         move(event, clickCount: UInt32(clamping: event.clickCount))
     }
-    override func mouseUp(with event: NSEvent) { buttons &= ~1; move(event, clickCount: UInt32(clamping: event.clickCount)) }
+    override func mouseUp(with event: NSEvent) {
+        buttons &= ~1
+        move(event, clickCount: UInt32(clamping: event.clickCount))
+        refreshTextContext()
+    }
     override func rightMouseDown(with event: NSEvent) { buttons |= 2; move(event, clickCount: UInt32(clamping: event.clickCount)) }
-    override func rightMouseUp(with event: NSEvent) { buttons &= ~2; move(event, clickCount: UInt32(clamping: event.clickCount)) }
+    override func rightMouseUp(with event: NSEvent) {
+        buttons &= ~2
+        move(event, clickCount: UInt32(clamping: event.clickCount))
+        refreshTextContext()
+    }
     override func mouseDragged(with event: NSEvent) { move(event) }
     override func rightMouseDragged(with event: NSEvent) { move(event) }
     override func mouseMoved(with event: NSEvent) { if event.timestamp - lastClick > 0.04 { lastClick = event.timestamp; move(event) } }
