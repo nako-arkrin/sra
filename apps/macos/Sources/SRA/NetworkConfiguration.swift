@@ -12,6 +12,15 @@ enum ConnectionRoute: String {
 struct NetworkAddresses: Encodable {
     let lan: String?
     let direct: [String]
+    let allowsFallback: Bool
+
+    private enum CodingKeys: String, CodingKey { case lan, direct }
+
+    init(lan: String?, direct: [String], allowsFallback: Bool = true) {
+        self.lan = lan
+        self.direct = allowsFallback ? direct : []
+        self.allowsFallback = allowsFallback
+    }
 
     var json: String? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }
@@ -19,7 +28,7 @@ struct NetworkAddresses: Encodable {
     }
 
     func hasPath(relay: RelayConfiguration?) -> Bool {
-        lan != nil || !direct.isEmpty || relay != nil
+        lan != nil || !direct.isEmpty || (allowsFallback && relay != nil)
     }
 
     static func numericEndpoint(_ input: String) -> String? {
