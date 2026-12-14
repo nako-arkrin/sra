@@ -12,6 +12,8 @@ final class VideoToolboxCodec: @unchecked Sendable {
     static let maxHeight: Int = 2160
     static let maxEncodeRequestBytes: Int = maxWidth * maxHeight * 4 + 17
     static let maxDecodeRequestBytes: Int = 48 * 1024 * 1024
+    static let maxNALUCount: Int = 256
+    static let maxParameterSets: Int = 16
 
     static let isAvailable: Bool = {
         VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
@@ -268,8 +270,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
               codec == Self.codecH264 || codec == Self.codecHEVC else {
             return nil
         }
-        let nalus = Self.parseAnnexB(bitstream)
-        guard !nalus.isEmpty else { return nil }
+        guard let nalus = Self.parseAnnexB(bitstream), !nalus.isEmpty else { return nil }
 
         lock.lock()
         defer { lock.unlock() }
@@ -520,62 +521,65 @@ final class VideoToolboxCodec: @unchecked Sendable {
         }
 
         guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
-        var totalLength = 0
-        var dataPointer: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(
+        let totalLength = CMBlockBufferGetDataLength(blockBuffer)
+        guard totalLength > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: totalLength)
+        guard CMBlockBufferCopyDataBytes(
             blockBuffer,
             atOffset: 0,
-            lengthAtOffsetOut: nil,
-            totalLengthOut: &totalLength,
-            dataPointerOut: &dataPointer
-        ) == kCMBlockBufferNoErr, let dataPointer else {
+            dataLength: totalLength,
+            destination: &buffer
+        ) == kCMBlockBufferNoErr else {
             return nil
         }
 
         var offset = 0
         while offset + 4 <= totalLength {
-            var naluLengthBE: UInt32 = 0
-            memcpy(&naluLengthBE, dataPointer.advanced(by: offset), 4)
-            let naluLength = Int(UInt32(bigEndian: naluLengthBE))
+            let naluLength =
+                (Int(buffer[offset]) << 24)
+                | (Int(buffer[offset + 1]) << 16)
+                | (Int(buffer[offset + 2]) << 8)
+                | Int(buffer[offset + 3])
             offset += 4
             guard naluLength > 0, offset + naluLength <= totalLength else { return nil }
             output.append(contentsOf: startCode)
-            output.append(
-                UnsafeRawPointer(dataPointer.advanced(by: offset)).assumingMemoryBound(to: UInt8.self),
-                count: naluLength
-            )
+            output.append(contentsOf: buffer[offset..<(offset + naluLength)])
             offset += naluLength
         }
         return output.isEmpty ? nil : output
     }
 
-    private static func parseAnnexB(_ data: Data) -> [Data] {
-        let bytes = [UInt8](data)
-        let count = bytes.count
-        var nalus: [Data] = []
-        var i = 0
-        var naluStart: Int?
+    private static func parseAnnexB(_ data: Data) -> [Data]? {
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var nalus: [Data] = []
+            var i = 0
+            var naluStart: Int?
 
-        while i < count {
-            let startCodeLen: Int
-            if i + 3 < count && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                startCodeLen = 4
-            } else if i + 2 < count && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
-                startCodeLen = 3
-            } else {
-                i += 1
-                continue
+            while i < count {
+                let startCodeLen: Int
+                if i + 3 < count && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                    startCodeLen = 4
+                } else if i + 2 < count && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+                    startCodeLen = 3
+                } else {
+                    i += 1
+                    continue
+                }
+                if let start = naluStart, i > start {
+                    guard nalus.count < maxNALUCount else { return nil }
+                    nalus.append(Data(bytes[start..<i]))
+                }
+                i += startCodeLen
+                naluStart = i
             }
-            if let start = naluStart, i > start {
-                nalus.append(Data(bytes[start..<i]))
+            if let start = naluStart, count > start {
+                guard nalus.count < maxNALUCount else { return nil }
+                nalus.append(Data(bytes[start..<count]))
             }
-            i += startCodeLen
-            naluStart = i
+            return nalus
         }
-        if let start = naluStart, count > start {
-            nalus.append(Data(bytes[start..<count]))
-        }
-        return nalus
     }
 
     private static func partitionNALUs(_ nalus: [Data], codec: UInt8) -> ([Data], [Data]) {
@@ -605,7 +609,8 @@ final class VideoToolboxCodec: @unchecked Sendable {
         codec: UInt8,
         parameterSets: [Data]
     ) -> CMVideoFormatDescription? {
-        guard parameterSets.count >= (codec == codecHEVC ? 3 : 2) else { return nil }
+        guard parameterSets.count >= (codec == codecHEVC ? 3 : 2),
+              parameterSets.count <= maxParameterSets else { return nil }
         var buffers: [UnsafeMutablePointer<UInt8>] = []
         var pointers: [UnsafePointer<UInt8>] = []
         var sizes: [Int] = []

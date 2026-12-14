@@ -249,7 +249,7 @@ impl Node {
             .negotiated
             .capabilities
             .contains(&(sra_protocol::Capability::WindowContext as i32));
-        let mut windows = BTreeMap::<u64, Decoder>::new();
+        let mut windows = WindowDecoders::new(self.video_decoder.as_deref());
         let mut pending = BTreeMap::<u64, FrameUpdate>::new();
         let mut clipboard_allowed = false;
         let audio = client.audio_receiver();
@@ -281,159 +281,156 @@ impl Node {
         };
 
         let main_loop = async {
-        loop {
-            tokio::select! {
-                biased;
-                _ = commands.disconnect.changed() => return Ok(()),
-                event = control.rx.receive() => {
-                    let event = event?;
-                    self.callbacks.event("protocol", serde_json::to_value(&event)?);
-                    match event {
-                        Body::WindowCreate(window) => {
-                            if let Some(id) = window.window {
-                                ensure!(windows.contains_key(&id.value) || windows.len() < 8, "too many incoming windows");
-                                let decoder = windows.entry(id.value).or_default();
-                                if let Some(instance) = window.instance {
-                                    window_instances.insert(id.value, instance.value);
-                                }
-                                if let Some(frame) = pending.remove(&id.value) {
-                                    self.frame(frame, decoder, &mut control.tx).await?;
-                                }
-                            }
-                        }
-                        Body::WindowDestroy(window) => {
-                            if let Some(id) = window.window {
-                                windows.remove(&id.value);
-                                pending.remove(&id.value);
-                                if let Some(instance) = window_instances.remove(&id.value)
-                                    && !window_instances.values().any(|value| *value == instance)
-                                {
-                                    audio_sequences.remove(&instance);
-                                    self.callbacks.audio(instance, &[]);
-                                }
-                                if let Some(video) = &self.video_decoder {
-                                    video.reset(id.value);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = commands.disconnect.changed() => return Ok(()),
+                    event = control.rx.receive() => {
+                        let event = event?;
+                        self.callbacks.event("protocol", serde_json::to_value(&event)?);
+                        match event {
+                            Body::WindowCreate(window) => {
+                                if let Some(id) = window.window {
+                                    ensure!(windows.windows.contains_key(&id.value) || windows.windows.len() < 8, "too many incoming windows");
+                                    let decoder = windows.windows.entry(id.value).or_default();
+                                    if let Some(instance) = window.instance {
+                                        window_instances.insert(id.value, instance.value);
+                                    }
+                                    if let Some(frame) = pending.remove(&id.value) {
+                                        self.frame(frame, decoder, &mut control.tx).await?;
+                                    }
                                 }
                             }
-                        }
-                        Body::ClipboardPermission(permission) => clipboard_allowed = permission.allowed,
-                        Body::FilePermission(permission) => files_allowed = permission.allowed,
-                        _ => {}
-                    }
-                }
-                event = graphics.rx.receive() => {
-                    let frame = match event? {
-                        Body::FrameUpdate(frame) | Body::RegionUpdate(frame) => frame,
-                        Body::StreamResync(stream) => {
-                            if let Some(id) = stream.window {
-                                pending.remove(&id.value);
-                                if let Some(video) = &self.video_decoder {
-                                    video.reset(id.value);
+                            Body::WindowDestroy(window) => {
+                                if let Some(id) = window.window {
+                                    windows.remove(id.value);
+                                    pending.remove(&id.value);
+                                    if let Some(instance) = window_instances.remove(&id.value)
+                                        && !window_instances.values().any(|value| *value == instance)
+                                    {
+                                        audio_sequences.remove(&instance);
+                                        self.callbacks.audio(instance, &[]);
+                                    }
                                 }
                             }
-                            self.callbacks.event("protocol", serde_json::to_value(Body::StreamResync(stream))?);
-                            continue;
+                            Body::ClipboardPermission(permission) => clipboard_allowed = permission.allowed,
+                            Body::FilePermission(permission) => files_allowed = permission.allowed,
+                            _ => {}
                         }
-                        _ => anyhow::bail!("unexpected graphics message"),
-                    };
-                    let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
-                    if let Some(decoder) = windows.get_mut(&id) {
-                        self.frame(frame, decoder, &mut control.tx).await?;
-                    } else if pending.len() < 2 {
-                        pending.entry(id).or_insert(frame);
                     }
-                }
-                event = clipboard.rx.receive() => {
-                    let Body::ClipboardSync(content) = event? else { anyhow::bail!("unexpected clipboard message"); };
-                    if clipboard_allowed && content.mime == "text/plain" && content.data.len() <= 1024 * 1024 {
-                        self.callbacks.event("clipboard", json!(String::from_utf8(content.data)?));
+                    event = graphics.rx.receive() => {
+                        let frame = match event? {
+                            Body::FrameUpdate(frame) | Body::RegionUpdate(frame) => frame,
+                            Body::StreamResync(stream) => {
+                                if let Some(id) = stream.window {
+                                    pending.remove(&id.value);
+                                    if let Some(video) = &self.video_decoder {
+                                        video.reset(id.value);
+                                    }
+                                }
+                                self.callbacks.event("protocol", serde_json::to_value(Body::StreamResync(stream))?);
+                                continue;
+                            }
+                            _ => anyhow::bail!("unexpected graphics message"),
+                        };
+                        let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
+                        if let Some(decoder) = windows.windows.get_mut(&id) {
+                            self.frame(frame, decoder, &mut control.tx).await?;
+                        } else if pending.len() < 2 {
+                            pending.entry(id).or_insert(frame);
+                        }
                     }
-                }
-                command = commands.rx.recv() => {
-                    let Some(command) = command else { return Ok(()); };
-                    let control = &mut control.tx;
-                    match command {
-                        Command::ListApps => control.send(Body::AppList(AppList::default())).await?,
-                        Command::Launch { app } => control.send(Body::AppLaunch(AppLaunch { app: Some(AppId { value: app }) })).await?,
-                        Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
-                        Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
-                        Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,
-                        Command::WindowContext { window, request_id } => {
-                            if window_context {
-                                if let Some(request_id) = request_id {
-                                    input.tx.send(Body::WindowContextRefresh(sra_protocol::WindowContextRefresh {
-                                        window: Some(WindowId { value: window }), request_id,
-                                    })).await?;
+                    event = clipboard.rx.receive() => {
+                        let Body::ClipboardSync(content) = event? else { anyhow::bail!("unexpected clipboard message"); };
+                        if clipboard_allowed && content.mime == "text/plain" && content.data.len() <= 1024 * 1024 {
+                            self.callbacks.event("clipboard", json!(String::from_utf8(content.data)?));
+                        }
+                    }
+                    command = commands.rx.recv() => {
+                        let Some(command) = command else { return Ok(()); };
+                        let control = &mut control.tx;
+                        match command {
+                            Command::ListApps => control.send(Body::AppList(AppList::default())).await?,
+                            Command::Launch { app } => control.send(Body::AppLaunch(AppLaunch { app: Some(AppId { value: app }) })).await?,
+                            Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
+                            Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
+                            Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,
+                            Command::WindowContext { window, request_id } => {
+                                if window_context {
+                                    if let Some(request_id) = request_id {
+                                        input.tx.send(Body::WindowContextRefresh(sra_protocol::WindowContextRefresh {
+                                            window: Some(WindowId { value: window }), request_id,
+                                        })).await?;
+                                    } else {
+                                        control.send(Body::WindowContextRequest(window_ref(window))).await?;
+                                    }
+                                }
+                            }
+                            Command::Input { event } if !window_context && event.requires_window_context() => {}
+                            Command::Input { event } => match sra_input::validate(&event) {
+                                Ok(()) => input.tx.send(Body::InputEvent(event)).await?,
+                                Err(error) => self.callbacks.error(error),
+                            },
+                            Command::Clipboard { text } => {
+                                if !clipboard_allowed {
+                                    self.callbacks.error("clipboard sharing is off");
+                                } else if text.len() <= 1024 * 1024 {
+                                    clipboard.tx.send(Body::ClipboardSync(ClipboardSync { mime: "text/plain".into(), data: text.into_bytes() })).await?;
                                 } else {
-                                    control.send(Body::WindowContextRequest(window_ref(window))).await?;
+                                    self.callbacks.error("clipboard text exceeds limit");
                                 }
                             }
-                        }
-                        Command::Input { event } if !window_context && event.requires_window_context() => {}
-                        Command::Input { event } => match sra_input::validate(&event) {
-                            Ok(()) => input.tx.send(Body::InputEvent(event)).await?,
-                            Err(error) => self.callbacks.error(error),
-                        },
-                        Command::Clipboard { text } => {
-                            if !clipboard_allowed {
-                                self.callbacks.error("clipboard sharing is off");
-                            } else if text.len() <= 1024 * 1024 {
-                                clipboard.tx.send(Body::ClipboardSync(ClipboardSync { mime: "text/plain".into(), data: text.into_bytes() })).await?;
-                            } else {
-                                self.callbacks.error("clipboard text exceeds limit");
+                            Command::Audio { enabled } => {
+                                if audio_cap {
+                                    audio_enabled = enabled;
+                                    control.send(Body::AudioSubscription(AudioSubscription { enabled })).await?;
+                                }
                             }
-                        }
-                        Command::Audio { enabled } => {
-                            if audio_cap {
-                                audio_enabled = enabled;
-                                control.send(Body::AudioSubscription(AudioSubscription { enabled })).await?;
+                            Command::SendFile {
+                                transfer_id,
+                                path,
+                                name,
+                                app,
+                                window,
+                                drop_x,
+                                drop_y,
+                                action,
+                            } => {
+                                if !files_allowed {
+                                    self.file_error(transfer_id, "file_sharing_disabled");
+                                } else if upload_tx
+                                    .try_send(FileUpload {
+                                        transfer_id,
+                                        path,
+                                        name,
+                                        app,
+                                        window,
+                                        drop_x,
+                                        drop_y,
+                                        action,
+                                    })
+                                    .is_err()
+                                {
+                                    self.file_error(transfer_id, "transfer_queue_full");
+                                }
                             }
+                            Command::Disconnect => return Ok(()),
                         }
-                        Command::SendFile {
-                            transfer_id,
-                            path,
-                            name,
-                            app,
-                            window,
-                            drop_x,
-                            drop_y,
-                            action,
-                        } => {
-                            if !files_allowed {
-                                self.file_error(transfer_id, "file_sharing_disabled");
-                            } else if upload_tx
-                                .try_send(FileUpload {
-                                    transfer_id,
-                                    path,
-                                    name,
-                                    app,
-                                    window,
-                                    drop_x,
-                                    drop_y,
-                                    action,
-                                })
-                                .is_err()
-                            {
-                                self.file_error(transfer_id, "transfer_queue_full");
-                            }
-                        }
-                        Command::Disconnect => return Ok(()),
                     }
-                }
-                block = audio.receive(), if audio_cap => {
-                    if let Some(block) = block? && audio_enabled {
-                        let instance = block.instance.unwrap().value;
-                        if window_instances.values().any(|value| *value == instance) {
-                            let sequence = audio_sequences.entry(instance).or_insert(0);
-                            if block.sequence > *sequence {
-                                *sequence = block.sequence;
-                                self.callbacks.audio(instance, &block.pcm);
+                    block = audio.receive(), if audio_cap => {
+                        if let Some(block) = block? && audio_enabled {
+                            let instance = block.instance.unwrap().value;
+                            if window_instances.values().any(|value| *value == instance) {
+                                let sequence = audio_sequences.entry(instance).or_insert(0);
+                                if block.sequence > *sequence {
+                                    *sequence = block.sequence;
+                                    self.callbacks.audio(instance, &block.pcm);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
         };
         tokio::select! {
             result = main_loop => result,
@@ -573,6 +570,37 @@ impl Node {
     }
 }
 
+struct WindowDecoders<'a> {
+    windows: BTreeMap<u64, Decoder>,
+    video: Option<&'a dyn VideoDecoder>,
+}
+
+impl<'a> WindowDecoders<'a> {
+    fn new(video: Option<&'a dyn VideoDecoder>) -> Self {
+        Self {
+            windows: BTreeMap::new(),
+            video,
+        }
+    }
+
+    fn remove(&mut self, window: u64) {
+        self.windows.remove(&window);
+        if let Some(video) = self.video {
+            video.reset(window);
+        }
+    }
+}
+
+impl Drop for WindowDecoders<'_> {
+    fn drop(&mut self) {
+        if let Some(video) = self.video {
+            for &window in self.windows.keys() {
+                video.reset(window);
+            }
+        }
+    }
+}
+
 fn window_ref(window: u64) -> WindowRef {
     WindowRef {
         window: Some(WindowId { value: window }),
@@ -597,5 +625,35 @@ mod tests {
         assert!(!commands.submit(Command::ListApps));
         assert!(commands.submit(Command::Disconnect));
         assert!(*worker.disconnect.borrow());
+    }
+
+    struct RecordingDecoder(std::sync::Mutex<Vec<u64>>);
+
+    impl VideoDecoder for RecordingDecoder {
+        fn decode(
+            &self,
+            _window: u64,
+            _width: u32,
+            _height: u32,
+            _video: &sra_protocol::VideoFrame,
+        ) -> Result<sra_graphics::Image> {
+            anyhow::bail!("unused in test")
+        }
+
+        fn reset(&self, window: u64) {
+            self.0.lock().unwrap().push(window);
+        }
+    }
+
+    #[test]
+    fn dropping_window_decoders_resets_open_video_sessions() {
+        let video = RecordingDecoder(std::sync::Mutex::new(Vec::new()));
+        {
+            let mut decoders = WindowDecoders::new(Some(&video));
+            decoders.windows.insert(10, Decoder::default());
+            decoders.windows.insert(20, Decoder::default());
+            decoders.remove(10);
+        }
+        assert_eq!(*video.0.lock().unwrap(), vec![10, 20]);
     }
 }

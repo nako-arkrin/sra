@@ -328,22 +328,25 @@ impl Encoder {
         // 2. Check whether sustained non-text dynamic content should use hardware video encoding.
         let changed_ratio = dirty_coords.len() as f32 / total_tiles as f32;
         let text_like = is_text_like(&image, &dirty_coords);
-        if video.is_some() && !text_like {
-            if self.mode != QualityMode::Video {
-                if changed_ratio >= VIDEO_ENTER_RATIO {
-                    self.dynamic_streak = self.dynamic_streak.saturating_add(1);
+        let should_use_video = if video.is_some() && !text_like {
+            if self.mode == QualityMode::Video {
+                if changed_ratio >= VIDEO_STAY_RATIO {
+                    true
                 } else {
                     self.dynamic_streak = 0;
+                    false
                 }
+            } else if changed_ratio >= VIDEO_ENTER_RATIO {
+                self.dynamic_streak = self.dynamic_streak.saturating_add(1);
+                self.dynamic_streak >= VIDEO_ENTER_STREAK
+            } else {
+                self.dynamic_streak = 0;
+                false
             }
         } else {
             self.dynamic_streak = 0;
-        }
-
-        let should_use_video = video.is_some()
-            && !text_like
-            && ((self.mode == QualityMode::Video && changed_ratio >= VIDEO_STAY_RATIO)
-                || self.dynamic_streak >= VIDEO_ENTER_STREAK);
+            false
+        };
 
         if should_use_video
             && let Some(video_encoder) = video
@@ -959,6 +962,55 @@ mod tests {
             decoder.apply_with_video(1, &gap_video, Some(&codec))?,
             FrameStatus::Resync
         );
+        Ok(())
+    }
+
+    #[test]
+    fn video_mode_exits_when_motion_drops_below_stay_threshold() -> Result<()> {
+        let codec = TestVideoCodec::new();
+        let mut encoder = Encoder::default();
+        let mut decoder = Decoder::default();
+
+        // 256x256 = 16 tiles (4x4). Enter video mode with full-frame rich motion.
+        let mut last = rich_video_frame(256, 256, 0);
+        let baseline = encoder
+            .update_adaptive(3, last.clone(), Compression::Lz4Block, Some(&codec))?
+            .unwrap();
+        assert_eq!(
+            decoder.apply_with_video(3, &baseline, Some(&codec))?,
+            FrameStatus::Applied
+        );
+        for phase in 1..=3 {
+            last = rich_video_frame(256, 256, phase);
+            let frame = encoder
+                .update_adaptive(3, last.clone(), Compression::Lz4Block, Some(&codec))?
+                .unwrap();
+            assert_eq!(
+                decoder.apply_with_video(3, &frame, Some(&codec))?,
+                FrameStatus::Applied
+            );
+        }
+        assert_eq!(encoder.mode(), QualityMode::Video);
+
+        // Now change only 1 of 16 tiles (6.25% < 15% VIDEO_STAY_RATIO) with non-text colors.
+        let mut small_motion = last.clone();
+        let next_rich = rich_video_frame(256, 256, 4);
+        for y in 0..64 {
+            let start = (y * 256) * 4;
+            small_motion.rgba[start..start + 64 * 4]
+                .copy_from_slice(&next_rich.rgba[start..start + 64 * 4]);
+        }
+        let recovered = encoder
+            .update_adaptive(3, small_motion.clone(), Compression::Lz4Block, Some(&codec))?
+            .unwrap();
+        assert!(recovered.video.is_none());
+        assert!(recovered.full);
+        assert_eq!(encoder.mode(), QualityMode::Lossless);
+        assert_eq!(
+            decoder.apply_with_video(3, &recovered, Some(&codec))?,
+            FrameStatus::Applied
+        );
+        assert_eq!(decoder.image(), Some(&small_motion));
         Ok(())
     }
 }
