@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,9 +48,24 @@ pub struct SraHandle {
     identity: Identity,
     trust: Trust,
     callbacks: Callbacks,
-    host: Mutex<Option<Arc<Host>>>,
+    host: Mutex<Option<HostService>>,
+    next_host: AtomicU64,
     client: Mutex<Option<client::Commands>>,
     approval: Arc<Approvals>,
+}
+
+struct HostService {
+    generation: u64,
+    host: Arc<Host>,
+    endpoint: quinn::Endpoint,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HostService {
+    fn drop(&mut self) {
+        self.endpoint.close(0u32.into(), b"sharing stopped");
+        self.task.abort();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -100,7 +116,7 @@ impl Drop for Pending {
 }
 
 impl SraHandle {
-    fn approval(&self, role: &'static str) -> Approval {
+    fn approval(&self, role: &'static str, generation: u64) -> Approval {
         let approvals = self.approval.clone();
         let callbacks = self.callbacks;
         Arc::new(move |request| {
@@ -114,6 +130,7 @@ impl SraHandle {
                 let _pending = Pending(approvals, token);
                 callbacks.event("pairing", json!({
                     "token": token, "peer": hex::encode(request.peer), "code": format!("{:06}", request.code), "role": role,
+                    "host_generation": generation,
                 }));
                 rx.await.unwrap_or(false)
             })
@@ -178,6 +195,7 @@ pub unsafe extern "C" fn sra_create(
             context: context as usize,
         },
         host: Mutex::default(),
+        next_host: AtomicU64::new(1),
         client: Mutex::default(),
         approval: Arc::default(),
     }))
@@ -278,22 +296,29 @@ pub unsafe extern "C" fn sra_start_host(
     {
         return -1;
     }
-    *current = Some(host.clone());
-    drop(current);
-    let approval = handle.approval("host");
+    let generation = handle.next_host.fetch_add(1, Ordering::Relaxed);
+    let approval = handle.approval("host", generation);
     let callbacks = handle.callbacks;
-    handle.runtime.spawn(async move {
+    let listener = endpoint.clone();
+    let serving_host = host.clone();
+    let task = handle.runtime.spawn(async move {
         let _discovery = discovery;
         let handshakes = Arc::new(tokio::sync::Semaphore::new(16));
-        callbacks.event("host_started", json!({ "port": address.port() }));
-        while let Some(incoming) = endpoint.accept().await {
+        let mut sessions = tokio::task::JoinSet::new();
+        callbacks.event("host_started", json!({ "port": address.port(), "host_generation": generation }));
+        loop {
+            let incoming = tokio::select! {
+                incoming = listener.accept() => incoming,
+                _ = sessions.join_next(), if !sessions.is_empty() => continue,
+            };
+            let Some(incoming) = incoming else { break };
             let Ok(pending) = handshakes.clone().try_acquire_owned() else {
                 incoming.refuse();
                 continue;
             };
-            let host = host.clone();
+            let host = serving_host.clone();
             let approval = approval.clone();
-            tokio::spawn(async move {
+            sessions.spawn(async move {
                 let connection = tokio::time::timeout(Duration::from_secs(5), incoming).await;
                 drop(pending);
                 if let Ok(Ok(connection)) = connection {
@@ -301,7 +326,7 @@ pub unsafe extern "C" fn sra_start_host(
                         .serve_with_status(connection, approval, |peer, connected| {
                             callbacks.event(
                                 "host_peer",
-                                json!({ "peer": hex::encode(peer), "connected": connected }),
+                                json!({ "peer": hex::encode(peer), "connected": connected, "host_generation": generation }),
                             );
                         })
                         .await;
@@ -309,7 +334,43 @@ pub unsafe extern "C" fn sra_start_host(
             });
         }
     });
+    *current = Some(HostService {
+        generation,
+        host,
+        endpoint,
+        task,
+    });
     0
+}
+
+/// Stop the listener and its incoming sessions without disconnecting the outgoing client.
+///
+/// # Safety
+/// Handle must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_stop_host(handle: *const SraHandle) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    drop(handle.host.lock().unwrap().take());
+    0
+}
+
+/// Return the active Host generation, or zero when not hosting.
+///
+/// # Safety
+/// Handle must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_host_generation(handle: *const SraHandle) -> u64 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    handle
+        .host
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(0, |service| service.generation)
 }
 
 /// Browse for up to timeout_ms milliseconds; events are "discovered" and "discovery_ended".
@@ -405,7 +466,7 @@ unsafe fn start_client(
     let node = client::Node {
         identity: handle.identity.clone(),
         trust: handle.trust.clone(),
-        approval: (!trusted_only).then(|| handle.approval("client")),
+        approval: (!trusted_only).then(|| handle.approval("client", 0)),
         callbacks: handle.callbacks,
         address,
         host,
@@ -463,7 +524,7 @@ pub unsafe extern "C" fn sra_revoke_peer(handle: *const SraHandle, peer_hex: *co
         return -1;
     }
     if let Some(host) = handle.host.lock().unwrap().as_ref() {
-        host.set_policy(peer, PeerPolicy::default());
+        host.host.set_policy(peer, PeerPolicy::default());
     }
     0
 }
@@ -491,7 +552,7 @@ pub unsafe extern "C" fn sra_set_peer_policy(
     let Some(host) = current.as_ref() else {
         return -1;
     };
-    host.set_policy(peer, policy);
+    host.host.set_policy(peer, policy);
     0
 }
 
@@ -510,7 +571,13 @@ pub unsafe extern "C" fn sra_get_peer_policy(
     let Some(peer) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
         return -1;
     };
-    let Some(host) = handle.host.lock().unwrap().clone() else {
+    let Some(host) = handle
+        .host
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|service| service.host.clone())
+    else {
         return -1;
     };
     handle.callbacks.event(

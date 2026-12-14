@@ -91,6 +91,35 @@ fn check_trusted_client(
     assert_eq!(start(), 0);
     let next = || events.recv_timeout(Duration::from_secs(5));
     assert_eq!(next()?["event"], "connected");
+    let next_matching = |matches: fn(&Value) -> bool| -> anyhow::Result<Value> {
+        for _ in 0..10 {
+            let value = next()?;
+            assert_ne!(value["event"], "disconnected");
+            if matches(&value) {
+                return Ok(value);
+            }
+        }
+        anyhow::bail!("missing expected event")
+    };
+    let name = c"Local sharing test";
+    for _ in 0..2 {
+        assert_eq!(
+            unsafe { sra_start_host(handle, 0, name.as_ptr(), None, std::ptr::null_mut()) },
+            0
+        );
+        let started = next_matching(|value| value["event"] == "host_started")?;
+        assert_eq!(
+            started["data"]["host_generation"].as_u64(),
+            Some(unsafe { sra_host_generation(handle) })
+        );
+        assert_eq!(unsafe { sra_stop_host(handle) }, 0);
+        assert_eq!(unsafe { sra_host_generation(handle) }, 0);
+    }
+    assert_eq!(
+        unsafe { sra_client_send(handle, c"{\"command\":\"list_apps\"}".as_ptr()) },
+        0
+    );
+    next_matching(|value| value["event"] == "protocol" && value["data"]["AppList"].is_object())?;
     host_trust.revoke(&client.identity.id())?;
     let mut disconnected = false;
     for _ in 0..10 {
