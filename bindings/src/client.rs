@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sra_graphics::{Decoder, FrameStatus};
 use sra_protocol::{
-    AppId, AppLaunch, AppList, Body, ClipboardSync, FrameUpdate, InputEvent, Stream, WindowId,
-    WindowRef,
+    AppId, AppLaunch, AppList, Body, ClipboardSync, FrameUpdate, InputEvent, SessionId, Stream,
+    WindowId, WindowRef,
 };
 use sra_security::{DeviceId, Identity};
 use sra_session::{Approval, Client, NotPaired, RECONNECT_GRACE, Trust};
@@ -93,6 +93,8 @@ pub(crate) struct Node {
     pub callbacks: Callbacks,
     pub address: SocketAddr,
     pub host: DeviceId,
+    /// A session from an earlier connection to this Host, resumed with trust only.
+    pub resume: Option<SessionId>,
 }
 
 impl Node {
@@ -124,7 +126,7 @@ impl Node {
                         self.host,
                         &self.identity,
                         &self.trust,
-                        None,
+                        self.resume.clone(),
                     )
                     .await
                 }
@@ -137,10 +139,17 @@ impl Node {
                 return Ok(());
             }
         };
+        let mut requested = self.resume.clone().filter(|_| self.approval.is_none());
         loop {
             commands.set_connected(true);
-            self.callbacks
-                .event("connected", json!({ "capabilities": client.negotiated }));
+            self.callbacks.event(
+                "connected",
+                json!({
+                    "capabilities": client.negotiated,
+                    "session": hex::encode(&client.session.value),
+                    "resumed": requested.as_ref() == Some(&client.session),
+                }),
+            );
             let outcome = self.interact(&mut client, &mut commands).await;
             commands.set_connected(false);
             client.close();
@@ -148,6 +157,7 @@ impl Node {
                 break;
             };
             let session = client.session.clone();
+            requested = Some(session.clone());
             self.callbacks.event(
                 "reconnecting",
                 json!({ "seconds": RECONNECT_GRACE.as_secs(), "reason": error.to_string() }),
