@@ -1,0 +1,136 @@
+use std::ffi::c_void;
+
+use anyhow::{Result, ensure};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sra_graphics::Image;
+use sra_input::InputState;
+use sra_platform_api::{
+    AppDiscovery, AppLauncher, ClipboardProvider, InputInjector, LaunchResult, ManagedWindow,
+    PermissionManager, WindowCapture, WindowManager,
+};
+use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent};
+
+use crate::SraPlatformCallback;
+
+pub(crate) struct NativePlatform {
+    callback: SraPlatformCallback,
+    context: usize,
+}
+
+impl NativePlatform {
+    pub(crate) fn new(callback: SraPlatformCallback, context: usize) -> Self {
+        Self { callback, context }
+    }
+
+    fn request(&self, operation: &str, input: &impl Serialize) -> Result<Vec<u8>> {
+        let mut response = Vec::new();
+        let request = serde_json::to_vec(input)?;
+        let result = (self.callback.unwrap())(
+            self.context as *mut c_void,
+            operation.as_ptr(),
+            operation.len(),
+            request.as_ptr(),
+            request.len(),
+            reply,
+            (&mut response as *mut Vec<u8>).cast(),
+        );
+        ensure!(
+            result == 0,
+            "platform callback failed: {operation} ({result})"
+        );
+        Ok(response)
+    }
+
+    fn json<T: DeserializeOwned>(&self, operation: &str, input: &impl Serialize) -> Result<T> {
+        Ok(serde_json::from_slice(&self.request(operation, input)?)?)
+    }
+}
+
+extern "C" fn reply(context: *mut c_void, bytes: *const u8, len: usize) -> i32 {
+    // The callback may only use the sink synchronously with the supplied context.
+    if context.is_null() || bytes.is_null() || len > 4096 * 2160 * 4 + 8 {
+        return -1;
+    }
+    let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+    output.clear();
+    output.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) });
+    0
+}
+
+impl WindowCapture for NativePlatform {
+    fn capture(&self, window: u64) -> Result<Option<Image>> {
+        let bytes = self.request("capture", &window)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        ensure!(bytes.len() >= 8, "invalid platform RGBA image header");
+        let width = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+        Ok(Some(Image::new(width, height, bytes[8..].to_vec())?))
+    }
+}
+
+impl WindowManager for NativePlatform {
+    fn windows(&self) -> Result<Vec<ManagedWindow>> {
+        self.json("windows", &())
+    }
+
+    fn focus(&self, window: u64) -> Result<()> {
+        self.request("focus", &window).map(|_| ())
+    }
+}
+
+impl AppDiscovery for NativePlatform {
+    fn apps(&self) -> Result<Vec<App>> {
+        self.json("apps", &())
+    }
+}
+
+impl AppLauncher for NativePlatform {
+    fn is_running(&self, instance: u64) -> bool {
+        self.json("is_running", &instance).unwrap_or(true)
+    }
+
+    fn launch(&self, app: &AppId) -> Result<LaunchResult> {
+        self.json("launch", app)
+    }
+
+    fn activate(&self, instance: u64) -> Result<()> {
+        self.request("activate", &instance).map(|_| ())
+    }
+
+    fn terminate(&self, instance: u64) -> Result<()> {
+        self.request("terminate", &instance).map(|_| ())
+    }
+}
+
+impl InputInjector for NativePlatform {
+    fn inject(&self, event: &InputEvent) -> Result<()> {
+        self.request("input", event).map(|_| ())
+    }
+
+    fn reset(&self, pressed: InputState) {
+        let _ = self.request("reset_input", &pressed);
+    }
+}
+
+impl ClipboardProvider for NativePlatform {
+    fn read(&self) -> Result<Option<ClipboardSync>> {
+        self.json("read_clipboard", &())
+    }
+
+    fn write(&self, content: &ClipboardSync) -> Result<()> {
+        self.request("write_clipboard", content).map(|_| ())
+    }
+}
+
+impl PermissionManager for NativePlatform {
+    fn capabilities(&self) -> Vec<Capability> {
+        self.json("capabilities", &()).unwrap_or_default()
+    }
+
+    fn remote_input_allowed(&self) -> bool {
+        self.json("remote_input_allowed", &()).unwrap_or(false)
+    }
+}

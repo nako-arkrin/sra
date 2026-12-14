@@ -1,0 +1,111 @@
+syntax = "proto3";
+package sra.v1;
+
+message DeviceId { bytes value = 1; }
+message SessionId { bytes value = 1; }
+message AppId { string value = 1; }
+message AppInstanceId { uint64 value = 1; }
+message WindowId { uint64 value = 1; }
+message StreamId { uint64 value = 1; }
+
+message DeviceDiscover { DeviceId device = 1; string name = 2; uint32 port = 3; }
+message DevicePair {
+  DeviceId device = 1;
+  bytes public_key = 2;
+  bytes nonce = 3;
+  bytes signature = 4;
+  // Sent separately following the signed hello.
+  optional bool approved = 5;
+  bytes commitment = 6;
+  optional bool known = 7;
+  bool known_only = 8;
+}
+message SessionOpen { SessionId session = 1; }
+message SessionResume { SessionId session = 1; }
+message SessionReady {}
+message CapabilitiesExchange {
+  uint32 min_version = 1; uint32 max_version = 2; repeated Capability capabilities = 3;
+}
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  QOI = 1; LZ4 = 2; ZSTD = 3; INPUT = 4; CLIPBOARD = 5;
+  AUDIO = 6; FILES = 7; VIRTUAL_DISPLAY = 8; HARDWARE_VIDEO = 9;
+}
+message App { AppId app = 1; string name = 2; }
+message AppList { bool response = 1; repeated App apps = 2; }
+message AppLaunch { AppId app = 1; }
+message AppInstance { AppInstanceId instance = 1; }
+message AppStateChanged { AppId app = 1; AppInstanceId instance = 2; bool running = 3; }
+message Rect { sint32 x = 1; sint32 y = 2; uint32 width = 3; uint32 height = 4; }
+message Window {
+  WindowId window = 1; AppInstanceId instance = 2; WindowId parent = 3;
+  string title = 4; Rect bounds = 5;
+}
+message WindowRef { WindowId window = 1; }
+message WindowGeometry { WindowId window = 1; Rect bounds = 2; }
+message WindowTitle { WindowId window = 1; string title = 2; }
+message WindowParent { WindowId window = 1; WindowId parent = 2; }
+message WindowZorder { WindowId window = 1; sint32 order = 2; }
+enum Compression { NONE = 0; LZ4_BLOCK = 1; ZSTANDARD = 2; }
+message Tile {
+  uint32 x = 1; uint32 y = 2; uint32 width = 3; uint32 height = 4;
+  bytes qoi = 5; Compression compression = 6; uint32 qoi_size = 7;
+}
+message FrameUpdate {
+  WindowId window = 1; StreamId stream = 2; uint64 number = 3;
+  uint32 width = 4; uint32 height = 5; bool full = 6; repeated Tile tiles = 7;
+}
+message Stream { WindowId window = 1; StreamId stream = 2; }
+message InputEvent {
+  WindowId window = 1;
+  uint32 modifiers = 2;
+  oneof event { Key key = 3; Pointer pointer = 4; Scroll scroll = 5; string text = 6; }
+}
+message Key { uint32 usage = 1; bool pressed = 2; }
+message Pointer { double x = 1; double y = 2; uint32 buttons = 3; }
+message Scroll { double dx = 1; double dy = 2; }
+message CursorUpdate { WindowId window = 1; string shape = 2; }
+message ClipboardSync { string mime = 1; bytes data = 2; }
+message ClipboardPermission { bool allowed = 1; }
+message FileTransfer {
+  string name = 1; uint64 offset = 2; bytes data = 3; bool complete = 4;
+}
+message RequestRejected { string reason = 1; }
+
+message Envelope {
+  uint64 sequence = 1;
+  oneof body {
+    DeviceDiscover device_discover = 10;
+    DevicePair device_pair = 11;
+    SessionOpen session_open = 12;
+    SessionResume session_resume = 13;
+    CapabilitiesExchange capabilities_exchange = 14;
+    RequestRejected request_rejected = 15;
+    SessionReady session_ready = 16;
+    AppList app_list = 20;
+    AppLaunch app_launch = 21;
+    AppInstance app_activate = 22;
+    AppInstance app_terminate = 23;
+    AppStateChanged app_state_changed = 24;
+    Window window_create = 30;
+    WindowRef window_destroy = 31;
+    WindowGeometry window_move = 32;
+    WindowGeometry window_resize = 33;
+    WindowRef window_focus = 34;
+    WindowRef window_minimize = 35;
+    WindowRef window_restore = 36;
+    WindowTitle window_title_changed = 37;
+    WindowParent window_parent_changed = 38;
+    WindowZorder window_zorder_changed = 39;
+    FrameUpdate frame_update = 40;
+    FrameUpdate region_update = 41;
+    Stream stream_attach = 42;
+    Stream stream_detach = 43;
+    Stream stream_resync = 44;
+    InputEvent input_event = 50;
+    CursorUpdate cursor_update = 51;
+    ClipboardSync clipboard_sync = 52;
+    FileTransfer file_transfer = 53;
+    ClipboardPermission clipboard_permission = 54;
+  }
+}

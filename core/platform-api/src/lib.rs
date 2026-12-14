@@ -1,0 +1,289 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, ensure};
+use sra_graphics::Image;
+use sra_input::InputState;
+use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent, Rect, Window};
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ManagedWindow {
+    pub app: AppId,
+    pub window: Window,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LaunchResult {
+    pub instance: u64,
+    pub new_instance: bool,
+    #[serde(default)]
+    pub created_windows: BTreeSet<u64>,
+}
+
+pub trait WindowCapture: Send + Sync {
+    fn capture(&self, window: u64) -> Result<Option<Image>>;
+}
+
+pub trait WindowManager: Send + Sync {
+    fn windows(&self) -> Result<Vec<ManagedWindow>>;
+    fn focus(&self, window: u64) -> Result<()>;
+}
+
+pub trait WindowRenderer: Send + Sync {
+    fn update(&self, window: u64, image: &Image) -> Result<()>;
+    fn remove(&self, window: u64) -> Result<()>;
+}
+
+pub trait AppDiscovery: Send + Sync {
+    fn apps(&self) -> Result<Vec<App>>;
+}
+
+pub trait AppLauncher: Send + Sync {
+    // Must not bring an already-open, unauthorized window to the foreground.
+    fn launch(&self, app: &AppId) -> Result<LaunchResult>;
+    fn activate(&self, instance: u64) -> Result<()>;
+    fn terminate(&self, instance: u64) -> Result<()>;
+    fn is_running(&self, _instance: u64) -> bool {
+        true
+    }
+}
+
+pub trait AppProxy: Send + Sync {
+    fn register(&self, app: &App) -> Result<()>;
+    fn unregister(&self, app: &AppId) -> Result<()>;
+}
+
+pub trait InputInjector: Send + Sync {
+    fn inject(&self, event: &InputEvent) -> Result<()>;
+    fn reset(&self, pressed: InputState);
+}
+
+pub trait VirtualDisplay: Send + Sync {
+    fn create(&self, width: u32, height: u32) -> Result<u64>;
+    fn destroy(&self, display: u64) -> Result<()>;
+}
+
+pub trait HardwareEncoder: Send + Sync {
+    fn encode(&self, image: &Image) -> Result<Vec<u8>>;
+}
+
+pub trait HardwareDecoder: Send + Sync {
+    fn decode(&self, data: &[u8]) -> Result<Image>;
+}
+
+pub trait ClipboardProvider: Send + Sync {
+    fn read(&self) -> Result<Option<ClipboardSync>>;
+    fn write(&self, content: &ClipboardSync) -> Result<()>;
+}
+
+pub trait AudioCapture: Send + Sync {
+    fn next_block(&self) -> Result<Option<Vec<f32>>>;
+}
+
+pub trait PermissionManager: Send + Sync {
+    fn capabilities(&self) -> Vec<Capability>;
+    fn remote_input_allowed(&self) -> bool;
+}
+
+pub trait HostPlatform:
+    WindowCapture
+    + WindowManager
+    + AppDiscovery
+    + AppLauncher
+    + InputInjector
+    + ClipboardProvider
+    + PermissionManager
+{
+}
+
+impl<T> HostPlatform for T where
+    T: WindowCapture
+        + WindowManager
+        + AppDiscovery
+        + AppLauncher
+        + InputInjector
+        + ClipboardProvider
+        + PermissionManager
+{
+}
+
+#[derive(Default)]
+struct Memory {
+    apps: BTreeMap<String, String>,
+    windows: BTreeMap<u64, ManagedWindow>,
+    instances: BTreeMap<u64, String>,
+    active_window: Option<u64>,
+    images: BTreeMap<u64, Image>,
+    clipboard: Option<ClipboardSync>,
+    input: Vec<InputEvent>,
+    resets: Vec<InputState>,
+    local_input: bool,
+    next: u64,
+}
+
+#[derive(Default)]
+pub struct MockPlatform(Mutex<Memory>);
+
+impl MockPlatform {
+    pub fn add_app(&self, id: &str, name: &str) {
+        self.0.lock().unwrap().apps.insert(id.into(), name.into());
+    }
+
+    pub fn inputs(&self) -> Vec<InputEvent> {
+        self.0.lock().unwrap().input.clone()
+    }
+
+    pub fn take_resets(&self) -> Vec<InputState> {
+        std::mem::take(&mut self.0.lock().unwrap().resets)
+    }
+
+    pub fn set_local_input(&self, active: bool) {
+        self.0.lock().unwrap().local_input = active;
+    }
+
+    pub fn set_image(&self, window: u64, image: Image) {
+        self.0.lock().unwrap().images.insert(window, image);
+    }
+}
+
+impl AppDiscovery for MockPlatform {
+    fn apps(&self) -> Result<Vec<App>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .apps
+            .iter()
+            .map(|(id, name)| App {
+                app: Some(AppId { value: id.clone() }),
+                name: name.clone(),
+            })
+            .collect())
+    }
+}
+
+impl AppLauncher for MockPlatform {
+    fn is_running(&self, instance: u64) -> bool {
+        self.0.lock().unwrap().instances.contains_key(&instance)
+    }
+
+    fn launch(&self, app: &AppId) -> Result<LaunchResult> {
+        use sra_protocol::{AppInstanceId, WindowId};
+        let mut state = self.0.lock().unwrap();
+        let title = state.apps.get(&app.value).context("unknown app")?.clone();
+        state.next += 1;
+        let id = state.next;
+        state.instances.insert(id, app.value.clone());
+        state.windows.insert(
+            id,
+            ManagedWindow {
+                app: app.clone(),
+                window: Window {
+                    window: Some(WindowId { value: id }),
+                    instance: Some(AppInstanceId { value: id }),
+                    parent: None,
+                    title,
+                    bounds: Some(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 64,
+                        height: 64,
+                    }),
+                },
+            },
+        );
+        state
+            .images
+            .insert(id, Image::new(64, 64, vec![255; 64 * 64 * 4])?);
+        Ok(LaunchResult {
+            instance: id,
+            new_instance: true,
+            created_windows: BTreeSet::new(),
+        })
+    }
+
+    fn activate(&self, instance: u64) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        let window = state
+            .windows
+            .iter()
+            .find(|(_, item)| item.window.instance.is_some_and(|id| id.value == instance))
+            .map(|(&id, _)| id);
+        state.active_window = window;
+        Ok(())
+    }
+
+    fn terminate(&self, instance: u64) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        let windows: BTreeSet<_> = state
+            .windows
+            .iter()
+            .filter(|(_, item)| item.window.instance.is_some_and(|id| id.value == instance))
+            .map(|(&id, _)| id)
+            .collect();
+        state.instances.remove(&instance);
+        state.windows.retain(|id, _| !windows.contains(id));
+        state.images.retain(|id, _| !windows.contains(id));
+        Ok(())
+    }
+}
+
+impl WindowManager for MockPlatform {
+    fn windows(&self) -> Result<Vec<ManagedWindow>> {
+        Ok(self.0.lock().unwrap().windows.values().cloned().collect())
+    }
+
+    fn focus(&self, window: u64) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        ensure!(state.windows.contains_key(&window), "unknown window");
+        state.active_window = Some(window);
+        Ok(())
+    }
+}
+
+impl WindowCapture for MockPlatform {
+    fn capture(&self, window: u64) -> Result<Option<Image>> {
+        Ok(self.0.lock().unwrap().images.get(&window).cloned())
+    }
+}
+
+impl InputInjector for MockPlatform {
+    fn inject(&self, event: &InputEvent) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if !state.local_input {
+            state.input.push(event.clone());
+        }
+        Ok(())
+    }
+
+    fn reset(&self, pressed: InputState) {
+        self.0.lock().unwrap().resets.push(pressed);
+    }
+}
+
+impl ClipboardProvider for MockPlatform {
+    fn read(&self) -> Result<Option<ClipboardSync>> {
+        Ok(self.0.lock().unwrap().clipboard.clone())
+    }
+
+    fn write(&self, content: &ClipboardSync) -> Result<()> {
+        self.0.lock().unwrap().clipboard = Some(content.clone());
+        Ok(())
+    }
+}
+
+impl PermissionManager for MockPlatform {
+    fn capabilities(&self) -> Vec<Capability> {
+        vec![
+            Capability::Qoi,
+            Capability::Lz4,
+            Capability::Zstd,
+            Capability::Input,
+            Capability::Clipboard,
+        ]
+    }
+
+    fn remote_input_allowed(&self) -> bool {
+        !self.0.lock().unwrap().local_input
+    }
+}
