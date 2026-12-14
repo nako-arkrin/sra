@@ -3,6 +3,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 configuration="${1:-release}"
+trial=false
+if [[ "$configuration" == experimental ]]; then
+    trial=true
+    configuration=release
+fi
 if ! command -v cargo > /dev/null && command -v rustup > /dev/null; then
     export PATH="$(dirname "$(rustup which cargo)"):$PATH"
 fi
@@ -23,15 +28,33 @@ if [[ "$configuration" == test ]]; then
     swift test "${swift_flags[@]}"
     exit
 fi
-swift build -c "$configuration" "${swift_flags[@]}"
-binary_dir="$(swift build -c "$configuration" --show-bin-path)"
+swift_build_options=(-c "$configuration" "${swift_flags[@]}")
 bundle="dist/Seamless Remote Applications.app"
+zip="dist/SRA-macOS.zip"
+if "$trial"; then
+    output="$PWD/dist/remote-window-trial"
+    package="$output/package"
+    bundle="$package/SRA Remote Window Experiment.app"
+    zip="$output/SRA-Remote-Window-Experiment.zip"
+    swift_build_options+=(--scratch-path "$output/.swift-build" -Xswiftc -DSRA_EXPERIMENTAL_TRIAL)
+fi
+swift build "${swift_build_options[@]}"
+binary_dir="$(swift build "${swift_build_options[@]}" --show-bin-path)"
 mkdir -p "$bundle/Contents/MacOS"
 cp Info.plist "$bundle/Contents/Info.plist"
 cp "$binary_dir/SRA" "$bundle/Contents/MacOS/"
 ditto Resources "$bundle/Contents/Resources"
+if "$trial"; then
+    plutil -replace CFBundleIdentifier -string io.github.nako-arkrin.sra.remote-window-trial "$bundle/Contents/Info.plist"
+    plutil -replace CFBundleName -string "SRA Remote Window Experiment" "$bundle/Contents/Info.plist"
+    cp README.remote-window-trial.zh-Hans.md "$package/"
+fi
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
-rm -f dist/SRA-macOS.zip
-ditto -c -k --keepParent "$bundle" dist/SRA-macOS.zip
-printf 'App: %s/%s\nZip: %s/dist/SRA-macOS.zip\n' "$PWD" "$bundle" "$PWD"
+rm -f "$zip"
+if "$trial"; then
+    ditto -c -k "$package" "$zip"
+else
+    ditto -c -k --keepParent "$bundle" "$zip"
+fi
+printf 'App: %s\nZip: %s\n' "$(realpath "$bundle")" "$(realpath "$zip")"

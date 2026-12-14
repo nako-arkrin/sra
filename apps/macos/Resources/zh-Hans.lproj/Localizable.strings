@@ -29,6 +29,8 @@
 "Change these permissions any time in System Settings." = "你可以随时在系统设置中更改这些权限。";
 "Screen Recording" = "屏幕录制";
 "Host has not authorized Screen Recording." = "Host 未授权屏幕录制";
+"Experimental remote windows" = "实验性远程窗口";
+"Try opening a shared app after pairing. Remote windows are not yet verified end to end." = "配对后可尝试打开共享应用。远程窗口尚未通过端到端实测。";
 "Advanced" = "高级";
 "Persistent Content Capture" = "持续内容捕捉";
 "This build has Apple’s Persistent Content Capture entitlement. Screen Recording permission and other macOS requirements still apply." = "此版本具有 Apple 的持续内容捕捉授权，仍须获得屏幕录制权限并遵守 macOS 的其他要求。";
