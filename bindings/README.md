@@ -24,6 +24,7 @@ Requests use operation names below and JSON arguments. Call the provided sink sy
 | `windows` | null | array of `{"app":{"value":"app.id"},"window":{…}}` objects |
 | `launch` | AppID | `{"instance":1,"new_instance":true,"created_windows":[]}`; report true only for a new process, otherwise report only window IDs explicitly created for that launch. Never foreground an unauthorized existing window. |
 | `activate`, `terminate` | app-instance ID | no response |
+| `is_running` | app-instance ID | boolean, independent of window count; an unavailable response is treated as still running |
 | `focus` | window ID | no response |
 | `capture` | window ID | no bytes for no image; otherwise two big-endian u32 values (width and height), then tightly packed RGBA8 |
 | `input`, `reset_input` | input event, or keys/modifiers/buttons state to release | no response |
