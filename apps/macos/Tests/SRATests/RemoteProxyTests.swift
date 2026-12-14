@@ -161,6 +161,30 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testMouseDownCommitsMarkedTextBeforeMovingTheRemoteCaret() throws {
+        for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown] {
+            var sent: [RemoteInput] = []
+            let canvas = RemoteCanvas(id: 1, localIME: true) { sent.append($0) }
+            canvas.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+            canvas.editableText = true
+            canvas.setMarkedText("中文", selectedRange: NSRange(location: 2, length: 0),
+                                 replacementRange: NSRange(location: NSNotFound, length: 0))
+            let click = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: 20, y: 20),
+                                                        modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                        context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+            if type == .leftMouseDown {
+                canvas.mouseDown(with: click)
+            } else {
+                canvas.rightMouseDown(with: click)
+            }
+            XCTAssertFalse(canvas.hasMarkedText())
+            XCTAssertEqual(sent.count, 2)
+            XCTAssertEqual(sent.first?.event.textInsert, .init(text: "中文", macKeyCode: nil))
+            XCTAssertEqual(sent.last?.event.pointer?.buttons, type == .leftMouseDown ? 1 : 2)
+        }
+    }
+
+    @MainActor
     func testCaretMapsThroughLetterboxedImageAndWindowScreenOrigin() {
         let caret = RemoteWindowContext.Caret(x: 0.25, y: 0.5, width: 0, height: 0.125)
         XCTAssertEqual(caret.inImage(CGRect(x: 20, y: 40, width: 200, height: 80)),
