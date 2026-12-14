@@ -33,7 +33,9 @@ struct SRAApp: App {
         }.flatMap { name in
             name.range(of: "^[A-Za-z0-9-]{1,40}$", options: .regularExpression) != nil ? name : nil
         }
-        #if SRA_EXPERIMENTAL_TRIAL
+        #if SRA_INTEGRATED_PREVIEW
+        let storageProfile = "preview-integrated.\(profile ?? "default")"
+        #elseif SRA_EXPERIMENTAL_TRIAL
         let storageProfile = "remote-window-trial.\(profile ?? "default")"
         #else
         let storageProfile = profile ?? "default"

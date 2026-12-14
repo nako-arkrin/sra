@@ -23,7 +23,8 @@ struct Launcher: View {
     @State private var connectionTarget: ConnectionTarget?
 
     private var pairedAway: [RemoteDevice] {
-        core.paired.filter { paired in !core.devices.contains { $0.id == paired.id } }
+        let listed = Set(libraryDevices.map(\.id) + core.devices.map(\.id))
+        return core.paired.filter { !listed.contains($0.id) }
     }
 
     private var canConnect: Bool { core.connected == nil && core.connecting == nil && !core.disconnecting }
@@ -184,7 +185,7 @@ struct Launcher: View {
                 }
                 .padding(24)
                 .toolbar {
-                    if core.connected != nil && !core.applications.isEmpty {
+                    if core.connected != nil && !core.activeApplications.isEmpty {
                         ToolbarItem {
                             Button { pickFileForRemoteApp() } label: {
                                 Label("Open File…", systemImage: "doc.badge.arrow.up")
@@ -250,7 +251,7 @@ struct Launcher: View {
                         .padding(.horizontal, 24)
                         .padding(.bottom, 12)
                 }
-                if let peer = selectedPeer, libraryDevices.contains(where: { $0.id == peer }), core.connected != peer {
+                if let peer = selectedPeer, core.paired.contains(where: { $0.id == peer }), core.connected != peer {
                     Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: peer) }
                         .disabled(!canConnect)
                         .padding(.horizontal, 24)
@@ -451,7 +452,7 @@ struct Launcher: View {
     }
 
     private func openFileSheet(_ url: URL) -> some View {
-        let groups = RemoteApp.partitionApps(for: url, from: core.applications)
+        let groups = RemoteApp.partitionApps(for: url, from: core.activeApplications)
         return VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
@@ -473,7 +474,7 @@ struct Launcher: View {
                 .foregroundStyle(.secondary)
             }
 
-            if core.applications.isEmpty {
+            if core.activeApplications.isEmpty {
                 Text("Connect to a Host Mac to choose a remote application.")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
