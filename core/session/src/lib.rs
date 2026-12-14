@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use sra_protocol::{Body, CapabilitiesExchange, Capability, SessionId, SessionOpen, SessionResume};
+use sra_protocol::{
+    AudioBlock, Body, CapabilitiesExchange, Capability, SessionId, SessionOpen, SessionResume,
+};
 use sra_security::{DeviceId, Identity};
 use sra_transport::Channels;
 
@@ -53,6 +55,14 @@ pub struct Client {
     pub channels: Channels,
     pub session: SessionId,
     pub negotiated: CapabilitiesExchange,
+}
+
+pub struct AudioReceiver(quinn::Connection);
+
+impl AudioReceiver {
+    pub async fn receive(&self) -> Result<Option<AudioBlock>> {
+        Ok(sra_protocol::decode_audio(&self.0.read_datagram().await?))
+    }
 }
 
 enum ConnectionMode {
@@ -153,6 +163,7 @@ impl Client {
                     Capability::Zstd,
                     Capability::Input,
                     Capability::Clipboard,
+                    Capability::Audio,
                 ],
             )
             .await?;
@@ -183,6 +194,10 @@ impl Client {
 
     pub fn close(&self) {
         self.connection.close(0u32.into(), b"client closed");
+    }
+
+    pub fn audio_receiver(&self) -> AudioReceiver {
+        AudioReceiver(self.connection.clone())
     }
 }
 

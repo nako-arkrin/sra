@@ -643,6 +643,9 @@ struct SettingsView: View {
                         Text(role.title).tag(role)
                     }
                 }
+                if CoreSession.experimentalRemoteWindows, role.connects {
+                    Toggle("Play remote app audio", isOn: $core.playAppAudio)
+                }
             }
             .formStyle(.grouped)
             .tabItem { Label("General", systemImage: "gear") }
@@ -650,6 +653,9 @@ struct SettingsView: View {
             Form {
                 if role.hosts {
                     Section("Shared Apps") { SharingPicker(model: model, sharing: $sharing) }
+                    if CoreSession.experimentalRemoteWindows {
+                        Toggle("Share app audio", isOn: $core.shareAppAudio)
+                    }
                 }
                 Section {
                     if core.paired.isEmpty {
