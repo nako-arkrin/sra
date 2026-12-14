@@ -162,7 +162,7 @@ final class CoreSession: ObservableObject {
         }
     }
     private var lastDisconnectedHost: String?
-    private var activeApplications: [RemoteApp] = []
+    private(set) var activeApplications: [RemoteApp] = []
     private var catalogRefresh: [String: ContinuousClock.Instant] = [:]
     private var role: DeviceRole?
     private var timer: Task<Void, Never>?
