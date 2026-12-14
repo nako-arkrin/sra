@@ -11,6 +11,7 @@
 | `sra-graphics` | 64×64 RGBA tiles, QOI with optional LZ4/Zstd, frame validity and recovery |
 | `sra-input` | HID event validation, shortcut and DPI mapping, pressed-state tracking |
 | `sra-bindings` | C ABI with callbacks for the native host and client |
+| `sra-relay` | Optional self-hosted packet relay; outer authenticated transport does not terminate the inner SRA session |
 
 ## Host controls
 
@@ -19,6 +20,12 @@ Pairing is explicit on first connection: match the six-digit code displayed on b
 A paired device defaults to **Selected apps** (initially empty); **Open** lists and permits launching all discovered apps. The separate **Existing windows** switch defaults off: by default, windows already open at launch are not shared. With the switch enabled, clients can attach to already-open windows of shared apps only. Users can configure this before reconnecting to an unattended Host; no headless setting, prompt bypass or priority change exists. Plain-text clipboard synchronization is bidirectional only when enabled for the peer; it is off by default.
 
 The native UI retains client windows in a reconnecting state for 30 seconds, as directed by the bindings events. Host apps continue running. Resume is scoped to the paired peer and session token, with fresh TLS and frame baselines. Client minimize pauses that window's capture without minimizing the Host window.
+
+## Cross-network transport
+
+The bindings try a LAN discovery address and then known direct UDP addresses before using an explicitly configured relay. A Host can register with the relay using an outbound connection. Both peers pin the relay's identity and prove possession of their own device keys. Operator authorization only permits forwarding; pairing, revocation, and window policy remain between the endpoints. The relay can observe device IDs, traffic timing and sizes, but never receives the keys for the inner QUIC session.
+
+Direct connection requires a reachable Host UDP address. Automatic public-address discovery, NAT hole punching, and relay-side discovery are not implemented. The relay streams packet frames reliably, so packet loss on the relay link can increase latency.
 
 ## Current limits
 

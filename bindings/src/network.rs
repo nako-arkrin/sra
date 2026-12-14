@@ -1,0 +1,126 @@
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use sra_relay::{Relay, Route};
+use sra_security::{DeviceId, Identity};
+
+const PROBE: Duration = Duration::from_millis(750);
+pub(crate) const MAX_DIRECT_ADDRESSES: usize = 4;
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Addresses {
+    pub lan: Option<SocketAddr>,
+    pub direct: Vec<SocketAddr>,
+}
+
+pub(crate) struct Path {
+    pub kind: &'static str,
+    pub relay: Option<Route>,
+    _endpoint: quinn::Endpoint,
+}
+
+impl Path {
+    pub async fn closed(&mut self) {
+        match &mut self.relay {
+            Some(route) => route.closed().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+pub(crate) async fn connect(
+    addresses: &Addresses,
+    relay: Option<Relay>,
+    identity: &Identity,
+    host: DeviceId,
+) -> Result<(quinn::Connection, Path)> {
+    let mut last_error = None;
+    let lan = addresses.lan.map(|address| ("lan", address));
+    let direct = addresses
+        .direct
+        .iter()
+        .copied()
+        .filter(|address| Some(*address) != addresses.lan)
+        .map(|address| ("direct", address));
+    let candidates: Vec<_> = lan.into_iter().chain(direct).collect();
+    let mut candidates = candidates.into_iter().peekable();
+    while let Some((kind, address)) = candidates.next() {
+        let has_fallback = relay.is_some() || candidates.peek().is_some();
+        let result = async {
+            let bind = if address.is_ipv4() {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            } else {
+                (Ipv6Addr::UNSPECIFIED, 0).into()
+            };
+            let endpoint = sra_transport::client(bind)?;
+            let connect = sra_transport::connect(&endpoint, address, host);
+            let connection = if has_fallback {
+                tokio::time::timeout(PROBE, connect)
+                    .await
+                    .context("direct connection timed out")??
+            } else {
+                connect.await?
+            };
+            Ok((
+                connection,
+                Path {
+                    kind,
+                    relay: None,
+                    _endpoint: endpoint,
+                },
+            ))
+        }
+        .await;
+        match result {
+            Ok(path) => return Ok(path),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if let Some(relay) = relay {
+        let endpoint = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
+        let route = relay.route(identity, host, endpoint.local_addr()?).await?;
+        let connection = sra_transport::connect(&endpoint, route.address, host).await?;
+        return Ok((
+            connection,
+            Path {
+                kind: "relay",
+                relay: Some(route),
+                _endpoint: endpoint,
+            },
+        ));
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no connection path configured")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_direct_candidate_can_handshake_after_probe_timeout() -> Result<()> {
+        let host = Identity::generate();
+        let client = Identity::generate();
+        let endpoint = sra_transport::listen((Ipv4Addr::LOCALHOST, 0).into(), &host)?;
+        let addresses = Addresses {
+            direct: vec![endpoint.local_addr()?],
+            ..Addresses::default()
+        };
+        let accept = async {
+            let incoming = endpoint
+                .accept()
+                .await
+                .context("missing incoming connection")?;
+            tokio::time::sleep(PROBE + Duration::from_millis(100)).await;
+            anyhow::Ok(incoming.await?)
+        };
+        let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(accept, connect(&addresses, None, &client, host.id()))
+        })
+        .await??;
+        assert_eq!(path.kind, "direct");
+        Ok(())
+    }
+}
