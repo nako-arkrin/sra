@@ -290,9 +290,18 @@ fn saved_session_resumes_on_a_later_connection() -> anyhow::Result<()> {
         };
         let resume = |session: &str| {
             let session = CString::new(session).unwrap();
-            unsafe {
+            let start = || unsafe {
                 sra_start_client_resume(handle, address.as_ptr(), peer.as_ptr(), session.as_ptr())
+            };
+            // The previous client task may still be winding down after `disconnected`.
+            for _ in 0..100 {
+                let result = start();
+                if result != -1 || hex::decode(session.to_bytes()).is_err() {
+                    return result;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
+            start()
         };
 
         assert_eq!(resume("not a session"), -1);
