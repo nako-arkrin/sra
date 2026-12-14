@@ -9,9 +9,10 @@ use sra_graphics::Encoder;
 use sra_input::InputState;
 use sra_platform_api::{HostPlatform, ManagedWindow};
 use sra_protocol::{
-    AppId, AppInstanceId, AppList, AppStateChanged, Body, Capability, ClipboardPermission,
-    ClipboardSync, Compression, RequestRejected, SessionId, SessionOpen, SessionReady, Stream,
-    StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle, input_event,
+    AUDIO_PCM_BYTES, AppId, AppInstanceId, AppList, AppStateChanged, AudioBlock, Body, Capability,
+    ClipboardPermission, ClipboardSync, Compression, Envelope, RequestRejected, SessionId,
+    SessionOpen, SessionReady, Stream, StreamId, WindowGeometry, WindowId, WindowParent, WindowRef,
+    WindowTitle, input_event,
 };
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_transport::{Channels, Sender};
@@ -143,6 +144,7 @@ impl Host {
                                 | Capability::Zstd
                                 | Capability::Input
                                 | Capability::Clipboard
+                                | Capability::Audio
                         )
                     })
                     .collect::<Vec<_>>(),
@@ -200,6 +202,9 @@ impl Host {
             qoi: caps(Capability::Qoi),
             input_cap: caps(Capability::Input),
             clipboard_cap: caps(Capability::Clipboard),
+            audio_cap: caps(Capability::Audio),
+            audio_enabled: false,
+            audio_sequence: 0,
             compression,
         };
         let policy = runtime.policy()?;
@@ -217,7 +222,7 @@ impl Host {
         self.consume_resume(peer, &id);
         status(peer, true);
         let result = tokio::select! {
-            result = runtime.run(&mut channels.control, &mut channels.input, &mut channels.clipboard) => result,
+            result = runtime.run(connection, &mut channels.control, &mut channels.input, &mut channels.clipboard) => result,
             result = graphics => result,
             error = connection.closed() => Err(error.into()),
         };
@@ -320,6 +325,9 @@ struct Runtime<'a> {
     qoi: bool,
     input_cap: bool,
     clipboard_cap: bool,
+    audio_cap: bool,
+    audio_enabled: bool,
+    audio_sequence: u64,
     compression: Compression,
 }
 
@@ -330,6 +338,9 @@ struct PendingFrame {
 
 impl Drop for Runtime<'_> {
     fn drop(&mut self) {
+        if self.audio_enabled {
+            let _ = self.host.platform.audio_blocks(&self.peer, &[]);
+        }
         self.release_input();
     }
 }
@@ -342,12 +353,15 @@ impl Runtime<'_> {
 
     async fn run(
         &mut self,
+        connection: &quinn::Connection,
         control: &mut sra_transport::Stream,
         input: &mut sra_transport::Stream,
         clipboard: &mut sra_transport::Stream,
     ) -> Result<()> {
         let mut ticks = tokio::time::interval(Duration::from_millis(100));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut audio_ticks = tokio::time::interval(Duration::from_millis(10));
+        audio_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_input_rejection = None;
         loop {
             tokio::select! {
@@ -414,6 +428,9 @@ impl Runtime<'_> {
                         self.last_clipboard = Some(value);
                     }
                 }
+                _ = audio_ticks.tick(), if self.audio_enabled => {
+                    self.send_audio(connection)?;
+                }
                 _ = ticks.tick() => {
                     let policy = self.policy()?;
                     let allowed = self.input_cap && self.host.platform.remote_input_allowed();
@@ -432,6 +449,59 @@ impl Runtime<'_> {
                 }
             }
         }
+    }
+
+    fn send_audio(&mut self, connection: &quinn::Connection) -> Result<()> {
+        let policy = self.policy()?;
+        let mut instances = BTreeSet::new();
+        let windows: Vec<_> = self
+            .windows
+            .iter()
+            .filter_map(|(&id, window)| {
+                let instance = window.window.instance?;
+                (self.audio_visible(window, &policy) && instances.insert(instance.value))
+                    .then_some(id)
+            })
+            .collect();
+        let Ok(blocks) = self.host.platform.audio_blocks(&self.peer, &windows) else {
+            return Ok(());
+        };
+        let policy = self.policy()?;
+        if !windows
+            .iter()
+            .all(|id| self.audio_visible(&self.windows[id], &policy))
+        {
+            return Ok(());
+        }
+        for (instance, pcm) in blocks.into_iter().take(MAX_SHARED_WINDOWS * 3) {
+            if !instances.contains(&instance) || pcm.len() != AUDIO_PCM_BYTES {
+                continue;
+            }
+            self.audio_sequence += 1;
+            let Ok(frame) = sra_protocol::encode(&Envelope {
+                sequence: 0,
+                body: Some(Body::AudioBlock(AudioBlock {
+                    instance: Some(AppInstanceId { value: instance }),
+                    sequence: self.audio_sequence,
+                    pcm,
+                })),
+            }) else {
+                continue;
+            };
+            let _ = connection.send_datagram(frame[4..].to_vec().into());
+        }
+        Ok(())
+    }
+
+    fn audio_visible(&self, window: &ManagedWindow, policy: &PeerPolicy) -> bool {
+        // Process-wide audio cannot be isolated to a session-created window.
+        self.visible(window, policy)
+            && (policy.allow_existing_windows
+                || window.window.instance.is_some_and(|instance| {
+                    self.launched
+                        .get(&instance.value)
+                        .is_some_and(|app| app.app == window.app && app.new_instance)
+                }))
     }
 
     fn interrupt_for_local_input(&mut self) {
@@ -545,6 +615,12 @@ impl Runtime<'_> {
     async fn handle_control(&mut self, body: Body, tx: &mut Sender) -> Result<()> {
         let policy = self.policy()?;
         match body {
+            Body::AudioSubscription(request) if self.audio_cap => {
+                if self.audio_enabled && !request.enabled {
+                    let _ = self.host.platform.audio_blocks(&self.peer, &[]);
+                }
+                self.audio_enabled = request.enabled;
+            }
             Body::AppList(request) if !request.response => {
                 let apps = self.host.platform.apps()?;
                 let policy = self.policy()?;
@@ -1020,6 +1096,9 @@ mod tests {
             qoi: true,
             input_cap: false,
             clipboard_cap: false,
+            audio_cap: false,
+            audio_enabled: false,
+            audio_sequence: 0,
             compression: Compression::None,
         }
     }

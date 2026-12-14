@@ -67,6 +67,12 @@ message Scroll { double dx = 1; double dy = 2; }
 message CursorUpdate { WindowId window = 1; string shape = 2; }
 message ClipboardSync { string mime = 1; bytes data = 2; }
 message ClipboardPermission { bool allowed = 1; }
+message AudioSubscription { bool enabled = 1; }
+message AudioBlock {
+  AppInstanceId instance = 1;
+  uint64 sequence = 2;
+  bytes pcm = 3;
+}
 message FileTransfer {
   string name = 1; uint64 offset = 2; bytes data = 3; bool complete = 4;
 }
@@ -107,5 +113,7 @@ message Envelope {
     ClipboardSync clipboard_sync = 52;
     FileTransfer file_transfer = 53;
     ClipboardPermission clipboard_permission = 54;
+    AudioSubscription audio_subscription = 55;
+    AudioBlock audio_block = 56;
   }
 }

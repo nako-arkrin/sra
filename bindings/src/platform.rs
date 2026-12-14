@@ -6,11 +6,11 @@ use serde::de::DeserializeOwned;
 use sra_graphics::Image;
 use sra_input::InputState;
 use sra_platform_api::{
-    AppDiscovery, AppLauncher, ClipboardProvider, InputInjector, InputTargetUnavailable,
-    LaunchResult, LocalInputActive, ManagedWindow, PermissionManager, ScreenRecordingDenied,
-    WindowCapture, WindowManager,
+    AppDiscovery, AppLauncher, AudioCapture, ClipboardProvider, InputInjector,
+    InputTargetUnavailable, LaunchResult, LocalInputActive, ManagedWindow, PermissionManager,
+    ScreenRecordingDenied, WindowCapture, WindowManager,
 };
-use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent};
+use sra_protocol::{AUDIO_PCM_BYTES, App, AppId, Capability, ClipboardSync, InputEvent};
 
 use crate::SraPlatformCallback;
 
@@ -145,6 +145,32 @@ impl ClipboardProvider for NativePlatform {
 
     fn write(&self, content: &ClipboardSync) -> Result<()> {
         self.request("write_clipboard", content).map(|_| ())
+    }
+}
+
+impl AudioCapture for NativePlatform {
+    fn audio_blocks(&self, peer: &[u8; 32], windows: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
+        let bytes = self.request(
+            "audio",
+            &serde_json::json!({
+                "peer": hex::encode(peer),
+                "windows": windows,
+            }),
+        )?;
+        let size = 8 + AUDIO_PCM_BYTES;
+        ensure!(
+            bytes.len().is_multiple_of(size) && bytes.len() <= size * 24,
+            "invalid audio blocks"
+        );
+        Ok(bytes
+            .chunks_exact(size)
+            .map(|block| {
+                (
+                    u64::from_le_bytes(block[..8].try_into().unwrap()),
+                    block[8..].to_vec(),
+                )
+            })
+            .collect())
     }
 }
 

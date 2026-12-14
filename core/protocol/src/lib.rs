@@ -6,6 +6,26 @@ include!(concat!(env!("OUT_DIR"), "/sra.v1.rs"));
 pub use envelope::Body;
 pub const VERSION: u32 = 1;
 pub const MAX_MESSAGE: usize = 48 * 1024 * 1024;
+pub const AUDIO_PCM_BYTES: usize = 960;
+pub const MAX_AUDIO_DATAGRAM: usize = 1024;
+
+pub fn decode_audio(datagram: &[u8]) -> Option<AudioBlock> {
+    if datagram.len() > MAX_AUDIO_DATAGRAM {
+        return None;
+    }
+    let envelope = decode(datagram).ok()?;
+    match envelope.body? {
+        Body::AudioBlock(block)
+            if envelope.sequence == 0
+                && block.sequence != 0
+                && block.instance.is_some_and(|instance| instance.value != 0)
+                && block.pcm.len() == AUDIO_PCM_BYTES =>
+        {
+            Some(block)
+        }
+        _ => None,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -89,6 +109,29 @@ pub fn negotiate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_pcm_datagram() {
+        let mut block = AudioBlock {
+            instance: Some(AppInstanceId { value: 42 }),
+            sequence: 1,
+            pcm: vec![7; AUDIO_PCM_BYTES],
+        };
+        let frame = |block: &AudioBlock| {
+            encode(&Envelope {
+                sequence: 0,
+                body: Some(Body::AudioBlock(block.clone())),
+            })
+            .unwrap()
+        };
+        assert_eq!(decode_audio(&frame(&block)[4..]), Some(block.clone()));
+        assert!(decode_audio(&[0; MAX_AUDIO_DATAGRAM + 1]).is_none());
+        block.pcm.pop();
+        assert!(decode_audio(&frame(&block)[4..]).is_none());
+        block.pcm.push(7);
+        block.sequence = 0;
+        assert!(decode_audio(&frame(&block)[4..]).is_none());
+    }
 
     #[test]
     fn framing_and_negotiation() {

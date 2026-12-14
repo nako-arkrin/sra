@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sra_graphics::{Decoder, FrameStatus};
 use sra_protocol::{
-    AppId, AppLaunch, AppList, Body, ClipboardSync, FrameUpdate, InputEvent, Stream, WindowId,
-    WindowRef,
+    AppId, AppLaunch, AppList, AudioSubscription, Body, Capability, ClipboardSync, FrameUpdate,
+    InputEvent, Stream, WindowId, WindowRef,
 };
 use sra_security::{DeviceId, Identity};
 use sra_session::{Approval, Client, NotPaired, RECONNECT_GRACE, Trust};
@@ -28,6 +28,7 @@ pub(crate) enum Command {
     Focus { window: u64 },
     Input { event: InputEvent },
     Clipboard { text: String },
+    Audio { enabled: bool },
     Disconnect,
 }
 
@@ -195,6 +196,15 @@ impl Node {
         let mut windows = BTreeMap::<u64, Decoder>::new();
         let mut pending = BTreeMap::<u64, FrameUpdate>::new();
         let mut clipboard_allowed = false;
+        let audio = client.audio_receiver();
+        let audio_cap = self.callbacks.audio.is_some()
+            && client
+                .negotiated
+                .capabilities
+                .contains(&(Capability::Audio as i32));
+        let mut audio_enabled = false;
+        let mut window_instances = BTreeMap::new();
+        let mut audio_sequences = BTreeMap::new();
         let channels = &mut client.channels;
         loop {
             tokio::select! {
@@ -208,6 +218,9 @@ impl Node {
                             if let Some(id) = window.window {
                                 ensure!(windows.contains_key(&id.value) || windows.len() < 8, "too many incoming windows");
                                 let decoder = windows.entry(id.value).or_default();
+                                if let Some(instance) = window.instance {
+                                    window_instances.insert(id.value, instance.value);
+                                }
                                 if let Some(frame) = pending.remove(&id.value) {
                                     self.frame(frame, decoder, &mut channels.control.tx).await?;
                                 }
@@ -217,6 +230,12 @@ impl Node {
                             if let Some(id) = window.window {
                                 windows.remove(&id.value);
                                 pending.remove(&id.value);
+                                if let Some(instance) = window_instances.remove(&id.value)
+                                    && !window_instances.values().any(|value| *value == instance)
+                                {
+                                    audio_sequences.remove(&instance);
+                                    self.callbacks.audio(instance, &[]);
+                                }
                             }
                         }
                         Body::ClipboardPermission(permission) => clipboard_allowed = permission.allowed,
@@ -270,7 +289,25 @@ impl Node {
                                 self.callbacks.error("clipboard text exceeds limit");
                             }
                         }
+                        Command::Audio { enabled } => {
+                            if audio_cap {
+                                audio_enabled = enabled;
+                                control.send(Body::AudioSubscription(AudioSubscription { enabled })).await?;
+                            }
+                        }
                         Command::Disconnect => return Ok(()),
+                    }
+                }
+                block = audio.receive(), if audio_cap => {
+                    if let Some(block) = block? && audio_enabled {
+                        let instance = block.instance.unwrap().value;
+                        if window_instances.values().any(|value| *value == instance) {
+                            let sequence = audio_sequences.entry(instance).or_insert(0);
+                            if block.sequence > *sequence {
+                                *sequence = block.sequence;
+                                self.callbacks.audio(instance, &block.pcm);
+                            }
+                        }
                     }
                 }
             }
