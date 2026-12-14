@@ -463,7 +463,9 @@ final class CoreSession: ObservableObject {
             sendRemoteCommand(["command": "input", "event": event])
         case .requestContext:
             guard remoteWindowContext, activeProxyWindows.contains(message.id) else { return }
-            sendRemoteCommand(["command": "window_context", "window": message.id])
+            var command: [String: Any] = ["command": "window_context", "window": message.id]
+            if let request = message.requestID { command["request_id"] = request }
+            sendRemoteCommand(command)
         case .close, .minimize:
             deactivateProxy(message.id)
             if message.kind == .close {

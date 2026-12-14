@@ -13,6 +13,7 @@ struct ProxyMessage: Codable {
     var localIME: Bool?
     var paused: Bool?
     var context: RemoteWindowContext?
+    var requestID: String?
 }
 
 final class ProxyChannel: @unchecked Sendable {
@@ -234,10 +235,12 @@ enum RemoteProxyHelper {
                     channel.send(.init(kind: minimized ? .minimize : .restore, id: surface.id))
                 }
                 if message.localIME == true {
+                    window.requestTextContext = { request in
+                        channel.send(.init(kind: .requestContext, id: surface.id, requestID: request))
+                    }
                     window.didBecomeKey = {
                         keyID = surface.id
                         menu.update(window: surface.id, items: contexts[surface.id]?.menus ?? [])
-                        channel.send(.init(kind: .requestContext, id: surface.id))
                     }
                 }
                 windows[surface.id] = window

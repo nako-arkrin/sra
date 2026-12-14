@@ -203,6 +203,7 @@ impl Host {
             clipboard_cap: caps(Capability::Clipboard),
             window_context_cap: caps(Capability::WindowContext),
             last_window_context: None,
+            window_context_refresh_budget: (Instant::now(), 0),
             compression,
         };
         let policy = runtime.policy()?;
@@ -325,6 +326,7 @@ struct Runtime<'a> {
     clipboard_cap: bool,
     window_context_cap: bool,
     last_window_context: Option<Instant>,
+    window_context_refresh_budget: (Instant, u8),
     compression: Compression,
 }
 
@@ -361,7 +363,16 @@ impl Runtime<'_> {
                 }
                 message = input.rx.receive() => {
                     let policy = self.policy()?;
-                    let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
+                    let event = match message? {
+                        Body::InputEvent(event) => event,
+                        Body::WindowContextRefresh(refresh) => {
+                            if refresh.request_id.len() == 36 {
+                                self.send_window_context(refresh.window, Some(refresh.request_id), &mut control.tx).await?;
+                            }
+                            continue;
+                        }
+                        _ => anyhow::bail!("not an input event"),
+                    };
                     sra_input::validate(&event)?;
                     if event.requires_window_context()
                         && (!self.window_context_cap || !event.window.is_some_and(|id| self.active_input_windows.contains(&id.value)))
@@ -663,34 +674,7 @@ impl Runtime<'_> {
                 }
             }
             Body::WindowContextRequest(reference) => {
-                let Some(id) = reference.window.map(|id| id.value) else {
-                    return Ok(());
-                };
-                if !self.window_context_cap
-                    || !self.input_cap
-                    || !self.active_input_windows.contains(&id)
-                    || !self
-                        .windows
-                        .get(&id)
-                        .is_some_and(|entry| self.visible(entry, &policy))
-                    || self
-                        .last_window_context
-                        .is_some_and(|last| last.elapsed() < Duration::from_millis(200))
-                {
-                    return Ok(());
-                }
-                self.last_window_context = Some(Instant::now());
-                if let Ok(Some(mut context)) = self.host.platform.window_context(id, &self.peer) {
-                    let policy = self.policy()?;
-                    if self
-                        .windows
-                        .get(&id)
-                        .is_some_and(|entry| self.visible(entry, &policy))
-                    {
-                        context.window = reference.window;
-                        tx.send(Body::WindowContext(context)).await?;
-                    }
-                }
+                self.send_window_context(reference.window, None, tx).await?;
             }
             Body::WindowMinimize(reference) => {
                 if let Some(window) = reference.window
@@ -725,6 +709,70 @@ impl Runtime<'_> {
                 }
             }
             _ => return reject(tx, "message is not supported on the control channel").await,
+        }
+        Ok(())
+    }
+
+    async fn send_window_context(
+        &mut self,
+        window: Option<WindowId>,
+        request_id: Option<String>,
+        tx: &mut Sender,
+    ) -> Result<()> {
+        let Some(id) = window.map(|id| id.value) else {
+            return Ok(());
+        };
+        let policy = self.policy()?;
+        if !self.window_context_cap
+            || !self.input_cap
+            || !self.active_input_windows.contains(&id)
+            || !self
+                .windows
+                .get(&id)
+                .is_some_and(|entry| self.visible(entry, &policy))
+        {
+            return Ok(());
+        }
+        if request_id.is_some() {
+            let (start, count) = &mut self.window_context_refresh_budget;
+            if start.elapsed() >= Duration::from_millis(200) {
+                *start = Instant::now();
+                *count = 0;
+            }
+            if *count >= 4 {
+                return Ok(());
+            }
+            *count += 1;
+            // Give the target app time to handle the mouse event posted before this request.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        } else {
+            if self
+                .last_window_context
+                .is_some_and(|last| last.elapsed() < Duration::from_millis(200))
+            {
+                return Ok(());
+            }
+            self.last_window_context = Some(Instant::now());
+        }
+        let policy = self.policy()?;
+        if !self
+            .windows
+            .get(&id)
+            .is_some_and(|entry| self.visible(entry, &policy))
+        {
+            return Ok(());
+        }
+        if let Ok(Some(mut context)) = self.host.platform.window_context(id, &self.peer) {
+            let policy = self.policy()?;
+            if self
+                .windows
+                .get(&id)
+                .is_some_and(|entry| self.visible(entry, &policy))
+            {
+                context.window = window;
+                context.request_id = request_id;
+                tx.send(Body::WindowContext(context)).await?;
+            }
         }
         Ok(())
     }
@@ -1062,6 +1110,7 @@ mod tests {
             clipboard_cap: false,
             window_context_cap: false,
             last_window_context: None,
+            window_context_refresh_budget: (Instant::now(), 0),
             compression: Compression::None,
         }
     }

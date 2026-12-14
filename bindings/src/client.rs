@@ -22,13 +22,28 @@ use crate::Callbacks;
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum Command {
     ListApps,
-    Launch { app: String },
-    Minimize { window: u64 },
-    Restore { window: u64 },
-    Focus { window: u64 },
-    WindowContext { window: u64 },
-    Input { event: InputEvent },
-    Clipboard { text: String },
+    Launch {
+        app: String,
+    },
+    Minimize {
+        window: u64,
+    },
+    Restore {
+        window: u64,
+    },
+    Focus {
+        window: u64,
+    },
+    WindowContext {
+        window: u64,
+        request_id: Option<String>,
+    },
+    Input {
+        event: InputEvent,
+    },
+    Clipboard {
+        text: String,
+    },
     Disconnect,
 }
 
@@ -262,9 +277,15 @@ impl Node {
                         Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
                         Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
                         Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,
-                        Command::WindowContext { window } => {
+                        Command::WindowContext { window, request_id } => {
                             if window_context {
-                                control.send(Body::WindowContextRequest(window_ref(window))).await?;
+                                if let Some(request_id) = request_id {
+                                    channels.input.tx.send(Body::WindowContextRefresh(sra_protocol::WindowContextRefresh {
+                                        window: Some(WindowId { value: window }), request_id,
+                                    })).await?;
+                                } else {
+                                    control.send(Body::WindowContextRequest(window_ref(window))).await?;
+                                }
                             }
                         }
                         Command::Input { event } if !window_context && event.requires_window_context() => {}
