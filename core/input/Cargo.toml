@@ -1,0 +1,10 @@
+[package]
+name = "sra-input"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+sra-protocol.workspace = true
