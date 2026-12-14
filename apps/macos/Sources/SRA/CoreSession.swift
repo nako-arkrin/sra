@@ -350,8 +350,7 @@ final class CoreSession: ObservableObject {
         }
         let transferID = nextTransferID
         nextTransferID += 1
-        fileTransferStatus = String(localized: "Sending \(url.lastPathComponent) to \(app.name)…")
-        sendRemoteCommand([
+        let ok = sendRemoteCommand([
             "command": "send_file",
             "transfer_id": transferID,
             "path": path,
@@ -359,6 +358,12 @@ final class CoreSession: ObservableObject {
             "app": app.id,
             "action": "open_with_app",
         ])
+        if ok {
+            fileTransferStatus = String(localized: "Sending \(url.lastPathComponent) to \(app.name)…")
+        } else {
+            fileTransferStatus = nil
+            error = Self.fileTransferError("transfer_queue_full")
+        }
     }
 
     func dropFiles(_ drop: RemoteFileDrop) {
@@ -367,12 +372,13 @@ final class CoreSession: ObservableObject {
             error = Self.fileTransferError("file_sharing_disabled")
             return
         }
+        var sent = 0
+        var failed = 0
         for path in drop.paths {
             let url = URL(fileURLWithPath: path)
             let transferID = nextTransferID
             nextTransferID += 1
-            fileTransferStatus = String(localized: "Sending \(url.lastPathComponent)…")
-            sendRemoteCommand([
+            let ok = sendRemoteCommand([
                 "command": "send_file",
                 "transfer_id": transferID,
                 "path": path,
@@ -382,6 +388,18 @@ final class CoreSession: ObservableObject {
                 "drop_y": drop.y,
                 "action": "drop_on_window",
             ])
+            if ok {
+                sent += 1
+                fileTransferStatus = String(localized: "Sending \(url.lastPathComponent)…")
+            } else {
+                failed += 1
+            }
+        }
+        if failed > 0 {
+            if sent == 0 {
+                fileTransferStatus = nil
+            }
+            error = Self.fileTransferError("transfer_queue_full")
         }
     }
 
@@ -413,15 +431,18 @@ final class CoreSession: ObservableObject {
             return String(localized: "That application is no longer shared by the Host.")
         case "screen_recording_denied":
             return String(localized: "Host has not authorized Screen Recording.")
+        case "transfer_queue_full":
+            return String(localized: "Too many files were queued at once. Send fewer files at a time and try again.")
         default:
             return reason
         }
     }
 
-    private func sendRemoteCommand(_ command: [String: Any]) {
+    @discardableResult
+    private func sendRemoteCommand(_ command: [String: Any]) -> Bool {
         guard let handle, connected != nil, !disconnecting,
-              let data = try? JSONSerialization.data(withJSONObject: command) else { return }
-        _ = sra_client_send(handle, String(decoding: data, as: UTF8.self))
+              let data = try? JSONSerialization.data(withJSONObject: command) else { return false }
+        return sra_client_send(handle, String(decoding: data, as: UTF8.self)) == 0
     }
 
     private func applyWindowEvent(_ payload: [String: Any]) {
