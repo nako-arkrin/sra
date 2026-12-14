@@ -979,13 +979,16 @@ impl Runtime<'_> {
                     self.file_staging.abort(transfer_id);
                     return file_result(tx, transfer_id, false, "missing_target_app", None).await;
                 };
+                let already_validated =
+                    self.file_staging.in_progress_app(transfer_id) == Some(&app);
                 if !policy.apps.allows(&app.value)
-                    || !self
-                        .host
-                        .platform
-                        .apps()?
-                        .iter()
-                        .any(|candidate| candidate.app.as_ref() == Some(&app))
+                    || (!already_validated
+                        && !self
+                            .host
+                            .platform
+                            .apps()?
+                            .iter()
+                            .any(|candidate| candidate.app.as_ref() == Some(&app)))
                 {
                     self.file_staging.abort(transfer_id);
                     return file_result(tx, transfer_id, false, "application is not shared", None)

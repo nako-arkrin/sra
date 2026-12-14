@@ -177,6 +177,10 @@ impl FileStaging {
         }
     }
 
+    pub(crate) fn in_progress_app(&self, transfer_id: u64) -> Option<&AppId> {
+        self.in_progress.get(&transfer_id).map(|p| &p.app)
+    }
+
     pub(crate) fn abort(&mut self, transfer_id: u64) {
         if let Some(pending) = self.in_progress.remove(&transfer_id) {
             pending.cleanup();
