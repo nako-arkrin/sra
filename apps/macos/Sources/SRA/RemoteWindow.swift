@@ -384,6 +384,14 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         discardingComposition = false
     }
 
+    private func prepareMouseDown() {
+        if let request = pendingTextContext { finishTextContext(request) }
+        guard hasMarkedText() else { return }
+        let text = marked.string
+        cancelComposition()
+        insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
     func hasMarkedText() -> Bool { marked.length != 0 }
     func markedRange() -> NSRange { NSRange(location: hasMarkedText() ? 0 : NSNotFound, length: marked.length) }
     func selectedRange() -> NSRange { selection }
@@ -424,8 +432,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func mouseDown(with event: NSEvent) {
-        if let request = pendingTextContext { finishTextContext(request) }
-        cancelComposition()
+        prepareMouseDown()
         buttons |= 1
         move(event, clickCount: UInt32(clamping: event.clickCount))
     }
@@ -435,8 +442,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         refreshTextContext()
     }
     override func rightMouseDown(with event: NSEvent) {
-        if let request = pendingTextContext { finishTextContext(request) }
-        cancelComposition()
+        prepareMouseDown()
         buttons |= 2
         move(event, clickCount: UInt32(clamping: event.clickCount))
     }
