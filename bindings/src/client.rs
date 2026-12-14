@@ -25,6 +25,17 @@ use tokio::time::Instant;
 
 use crate::{Callbacks, network};
 
+struct FileUpload {
+    transfer_id: u64,
+    path: String,
+    name: Option<String>,
+    app: Option<String>,
+    window: Option<u64>,
+    drop_x: Option<f64>,
+    drop_y: Option<f64>,
+    action: String,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum Command {
@@ -251,12 +262,30 @@ impl Node {
         let mut window_instances = BTreeMap::new();
         let mut audio_sequences = BTreeMap::new();
         let mut files_allowed = false;
-        let channels = &mut client.channels;
+        let sra_transport::Channels {
+            control,
+            input,
+            graphics,
+            clipboard,
+            file,
+        } = &mut client.channels;
+        let (upload_tx, mut upload_rx) = mpsc::channel::<FileUpload>(64);
+
+        let upload_loop = async {
+            while let Some(upload) = upload_rx.recv().await {
+                let transfer_id = upload.transfer_id;
+                if let Err(error) = self.send_file(&mut file.tx, upload).await {
+                    self.file_error(transfer_id, &error.to_string());
+                }
+            }
+        };
+
+        let main_loop = async {
         loop {
             tokio::select! {
                 biased;
                 _ = commands.disconnect.changed() => return Ok(()),
-                event = channels.control.rx.receive() => {
+                event = control.rx.receive() => {
                     let event = event?;
                     self.callbacks.event("protocol", serde_json::to_value(&event)?);
                     match event {
@@ -268,7 +297,7 @@ impl Node {
                                     window_instances.insert(id.value, instance.value);
                                 }
                                 if let Some(frame) = pending.remove(&id.value) {
-                                    self.frame(frame, decoder, &mut channels.control.tx).await?;
+                                    self.frame(frame, decoder, &mut control.tx).await?;
                                 }
                             }
                         }
@@ -292,7 +321,7 @@ impl Node {
                         _ => {}
                     }
                 }
-                event = channels.graphics.rx.receive() => {
+                event = graphics.rx.receive() => {
                     let frame = match event? {
                         Body::FrameUpdate(frame) | Body::RegionUpdate(frame) => frame,
                         Body::StreamResync(stream) => {
@@ -309,12 +338,12 @@ impl Node {
                     };
                     let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
                     if let Some(decoder) = windows.get_mut(&id) {
-                        self.frame(frame, decoder, &mut channels.control.tx).await?;
+                        self.frame(frame, decoder, &mut control.tx).await?;
                     } else if pending.len() < 2 {
                         pending.entry(id).or_insert(frame);
                     }
                 }
-                event = channels.clipboard.rx.receive() => {
+                event = clipboard.rx.receive() => {
                     let Body::ClipboardSync(content) = event? else { anyhow::bail!("unexpected clipboard message"); };
                     if clipboard_allowed && content.mime == "text/plain" && content.data.len() <= 1024 * 1024 {
                         self.callbacks.event("clipboard", json!(String::from_utf8(content.data)?));
@@ -322,7 +351,7 @@ impl Node {
                 }
                 command = commands.rx.recv() => {
                     let Some(command) = command else { return Ok(()); };
-                    let control = &mut channels.control.tx;
+                    let control = &mut control.tx;
                     match command {
                         Command::ListApps => control.send(Body::AppList(AppList::default())).await?,
                         Command::Launch { app } => control.send(Body::AppLaunch(AppLaunch { app: Some(AppId { value: app }) })).await?,
@@ -332,7 +361,7 @@ impl Node {
                         Command::WindowContext { window, request_id } => {
                             if window_context {
                                 if let Some(request_id) = request_id {
-                                    channels.input.tx.send(Body::WindowContextRefresh(sra_protocol::WindowContextRefresh {
+                                    input.tx.send(Body::WindowContextRefresh(sra_protocol::WindowContextRefresh {
                                         window: Some(WindowId { value: window }), request_id,
                                     })).await?;
                                 } else {
@@ -342,14 +371,14 @@ impl Node {
                         }
                         Command::Input { event } if !window_context && event.requires_window_context() => {}
                         Command::Input { event } => match sra_input::validate(&event) {
-                            Ok(()) => channels.input.tx.send(Body::InputEvent(event)).await?,
+                            Ok(()) => input.tx.send(Body::InputEvent(event)).await?,
                             Err(error) => self.callbacks.error(error),
                         },
                         Command::Clipboard { text } => {
                             if !clipboard_allowed {
                                 self.callbacks.error("clipboard sharing is off");
                             } else if text.len() <= 1024 * 1024 {
-                                channels.clipboard.tx.send(Body::ClipboardSync(ClipboardSync { mime: "text/plain".into(), data: text.into_bytes() })).await?;
+                                clipboard.tx.send(Body::ClipboardSync(ClipboardSync { mime: "text/plain".into(), data: text.into_bytes() })).await?;
                             } else {
                                 self.callbacks.error("clipboard text exceeds limit");
                             }
@@ -372,21 +401,20 @@ impl Node {
                         } => {
                             if !files_allowed {
                                 self.file_error(transfer_id, "file_sharing_disabled");
-                            } else if let Err(error) = self
-                                .send_file(
-                                    &mut channels.file.tx,
+                            } else if upload_tx
+                                .try_send(FileUpload {
                                     transfer_id,
-                                    &path,
-                                    name.as_deref(),
+                                    path,
+                                    name,
                                     app,
                                     window,
                                     drop_x,
                                     drop_y,
-                                    &action,
-                                )
-                                .await
+                                    action,
+                                })
+                                .is_err()
                             {
-                                self.file_error(transfer_id, &error.to_string());
+                                self.file_error(transfer_id, "transfer_queue_full");
                             }
                         }
                         Command::Disconnect => return Ok(()),
@@ -406,6 +434,11 @@ impl Node {
                 }
             }
         }
+        };
+        tokio::select! {
+            result = main_loop => result,
+            _ = upload_loop => Ok(()),
+        }
     }
 
     fn file_error(&self, transfer_id: u64, error: &str) {
@@ -420,43 +453,45 @@ impl Node {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn send_file(
-        &self,
-        tx: &mut sra_transport::Sender,
-        transfer_id: u64,
-        path: &str,
-        name: Option<&str>,
-        app: Option<String>,
-        window: Option<u64>,
-        drop_x: Option<f64>,
-        drop_y: Option<f64>,
-        action: &str,
-    ) -> Result<()> {
+    async fn send_file(&self, tx: &mut sra_transport::Sender, upload: FileUpload) -> Result<()> {
+        let FileUpload {
+            transfer_id,
+            path,
+            name,
+            app,
+            window,
+            drop_x,
+            drop_y,
+            action,
+        } = upload;
         ensure!(transfer_id != 0, "missing transfer_id");
-        let action = match action {
+        let action = match action.as_str() {
             "drop_on_window" => FileTransferAction::DropOnWindow,
             "open_with_app" => FileTransferAction::OpenWithApp,
             _ => anyhow::bail!("invalid_file_action"),
         };
-        let path_ref = Path::new(path);
-        let metadata =
-            std::fs::metadata(path_ref).map_err(|_| anyhow::anyhow!("file_not_readable"))?;
-        ensure!(metadata.is_file(), "not_a_regular_file");
-        let total_size = metadata.len();
-        ensure!(total_size <= MAX_FILE_SIZE, "file_too_large");
+        let (mut file, total_size, filename) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let path_ref = Path::new(&path);
+            let metadata =
+                std::fs::metadata(path_ref).map_err(|_| anyhow::anyhow!("file_not_readable"))?;
+            ensure!(metadata.is_file(), "not_a_regular_file");
+            let total_size = metadata.len();
+            ensure!(total_size <= MAX_FILE_SIZE, "file_too_large");
 
-        let raw_name = match name {
-            Some(value) if !value.is_empty() => value.to_string(),
-            _ => path_ref
-                .file_name()
-                .and_then(|value| value.to_str())
-                .ok_or_else(|| anyhow::anyhow!("invalid_filename"))?
-                .to_string(),
-        };
-        let filename = sanitize_filename(&raw_name)?;
+            let raw_name = match name {
+                Some(value) if !value.is_empty() => value,
+                _ => path_ref
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| anyhow::anyhow!("invalid_filename"))?
+                    .to_string(),
+            };
+            let filename = sanitize_filename(&raw_name)?;
+            let file = File::open(path_ref).map_err(|_| anyhow::anyhow!("file_not_readable"))?;
+            Ok((file, total_size, filename))
+        })
+        .await??;
 
-        let mut file = File::open(path_ref).map_err(|_| anyhow::anyhow!("file_not_readable"))?;
         let app_id = app.map(|value| AppId { value });
         let window_id = window.map(|value| WindowId { value });
 
@@ -479,18 +514,24 @@ impl Node {
         }
 
         let mut offset = 0u64;
-        let mut buffer = vec![0u8; MAX_FILE_CHUNK];
         while offset < total_size {
             let remaining = (total_size - offset) as usize;
-            let to_read = remaining.min(buffer.len());
-            let read = file.read(&mut buffer[..to_read])?;
-            ensure!(read > 0, "file_changed_during_read");
-            let next_offset = offset + read as u64;
+            let to_read = remaining.min(MAX_FILE_CHUNK);
+            let (next_file, chunk) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut buffer = vec![0u8; to_read];
+                let read = file.read(&mut buffer)?;
+                ensure!(read > 0, "file_changed_during_read");
+                buffer.truncate(read);
+                Ok((file, buffer))
+            })
+            .await??;
+            file = next_file;
+            let next_offset = offset + chunk.len() as u64;
             let complete = next_offset >= total_size;
             tx.send(Body::FileTransfer(FileTransfer {
                 name: filename.clone(),
                 offset,
-                data: buffer[..read].to_vec(),
+                data: chunk,
                 complete,
                 transfer_id,
                 total_size,
