@@ -41,6 +41,7 @@ private final class EventContext {
 @MainActor
 final class CoreSession: ObservableObject {
     @Published private(set) var devices: [RemoteDevice] = []
+    @Published private(set) var hosting = false
     @Published private(set) var paired: [RemoteDevice] = []
     @Published private(set) var prompt: PairingPrompt?
     @Published private(set) var connected: String?
@@ -250,6 +251,8 @@ final class CoreSession: ObservableObject {
               let kind = envelope["event"] as? String else { return }
         let payload = envelope["data"] as? [String: Any] ?? [:]
         switch kind {
+        case "host_started":
+            hosting = true
         case "discovered":
             guard let id = payload["device"] as? String, let name = payload["name"] as? String,
                   let address = payload["address"] as? String, !address.contains("[") else { return }
@@ -369,6 +372,7 @@ final class CoreSession: ObservableObject {
         lastDisconnectedHost = nil
         automaticHosts.enabled = true
         devices = []
+        hosting = false
         addresses = [:]
         found = [:]
     }

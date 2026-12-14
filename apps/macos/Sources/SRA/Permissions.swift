@@ -57,7 +57,8 @@ final class Permissions: ObservableObject {
     }
 
     func open(_ pane: String) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)") {
+        let destination = pane == "LocalNetwork" ? "" : "?Privacy_\(pane)"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security\(destination)") {
             NSWorkspace.shared.open(url)
         }
     }
@@ -109,12 +110,19 @@ struct PermissionSteps: View {
                     })
                 Divider().padding(.leading, 48)
             }
-            row("Local Network", icon: "network", detail: "Allow access in the macOS prompt to find nearby Macs.",
+            row("Local Network", icon: "network", detail: networkDetail,
                 status: networkLabel, allowed: false, pane: "LocalNetwork",
                 actionLabel: "Open System Settings for Local Network",
                 prepare: permissions.checkNetwork)
         }
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var networkDetail: LocalizedStringKey {
+        if #available(macOS 15, *), permissions.network == .blocked {
+            return "Allow SRA in System Settings › Privacy & Security › Local Network, then check again."
+        }
+        return "Allow access in the macOS prompt to find nearby Macs."
     }
 
     private var networkLabel: LocalizedStringKey {
@@ -140,7 +148,7 @@ struct PermissionSteps: View {
                 Text(title).fontWeight(.semibold)
                 Text(detail).font(.callout).foregroundStyle(.secondary)
                 Label(status, systemImage: allowed ? "checkmark.circle.fill" : "circle")
-                    .font(.caption)
+                    .font(.callout)
                     .foregroundStyle(allowed ? Color.green : Color.secondary)
                     .labelStyle(.titleOnly)
             }

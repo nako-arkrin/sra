@@ -5,6 +5,7 @@ import SwiftUI
 struct SRAApp: App {
     @AppStorage("setupComplete") private var setupComplete = false
     @AppStorage("role") private var role: DeviceRole = .both
+    @AppStorage("onboardingStep") private var onboardingStep: OnboardingStep = .welcome
     @StateObject private var model: AppModel
     @StateObject private var permissions = Permissions()
     @FocusedValue(\.findApplications) private var findApplications
@@ -19,6 +20,7 @@ struct SRAApp: App {
         let defaults = profile.flatMap { UserDefaults(suiteName: "io.github.nako-arkrin.sra.profile.\($0)") } ?? .standard
         _setupComplete = AppStorage(wrappedValue: false, "setupComplete", store: defaults)
         _role = AppStorage(wrappedValue: .both, "role", store: defaults)
+        _onboardingStep = AppStorage(wrappedValue: .welcome, "onboardingStep", store: defaults)
         _model = StateObject(wrappedValue: AppModel(defaults: defaults, profile: profile ?? "default", name: profile))
     }
 
@@ -26,9 +28,9 @@ struct SRAApp: App {
         Window("Seamless Remote Applications", id: "launcher") {
             Group {
                 if setupComplete {
-                    Launcher(model: model, core: model.core, role: role)
+                    Launcher(model: model, core: model.core, permissions: permissions, role: role)
                 } else {
-                    Onboarding(model: model, permissions: permissions, role: $role, sharing: $model.sharing) {
+                    Onboarding(model: model, permissions: permissions, role: $role, sharing: $model.sharing, savedStep: $onboardingStep) {
                         setupComplete = true
                     }
                 }
@@ -43,6 +45,7 @@ struct SRAApp: App {
             }
         }
         .defaultSize(width: 860, height: 610)
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(after: .textEditing) {
                 Button("Find Applications") { findApplications?() }
@@ -53,7 +56,32 @@ struct SRAApp: App {
 
         Settings {
             SettingsView(model: model, core: model.core, permissions: permissions, role: $role, sharing: $model.sharing)
+                .background(SettingsWindowStyle())
         }
+    }
+}
+
+private struct SettingsWindowStyle: NSViewRepresentable {
+    final class WindowView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.titleVisibility = .hidden
+        }
+    }
+
+    func makeNSView(context: Context) -> NSView { WindowView() }
+    func updateNSView(_ view: NSView, context: Context) {}
+}
+
+enum OnboardingStep: Int, CaseIterable {
+    case welcome, role, sharing, permissions
+
+    static func steps(for role: DeviceRole) -> [Self] {
+        role.hosts ? allCases : [.welcome, .role, .permissions]
+    }
+
+    func resumed(for role: DeviceRole) -> Self {
+        Self.steps(for: role).contains(self) ? self : .permissions
     }
 }
 
@@ -62,17 +90,18 @@ struct Onboarding: View {
     @ObservedObject var permissions: Permissions
     @Binding var role: DeviceRole
     @Binding var sharing: SharingMode
+    @Binding var savedStep: OnboardingStep
     let finish: () -> Void
 
-    @State private var step = Step.welcome
     @FocusState private var roleFocused: Bool
 
-    private enum Step: Int, CaseIterable {
-        case welcome, role, sharing, permissions
+    private var step: OnboardingStep {
+        get { savedStep.resumed(for: role) }
+        nonmutating set { savedStep = newValue }
     }
 
-    private var steps: [Step] {
-        role.hosts ? Step.allCases : [.welcome, .role, .permissions]
+    private var steps: [OnboardingStep] {
+        OnboardingStep.steps(for: role)
     }
 
     var body: some View {
@@ -96,17 +125,10 @@ struct Onboarding: View {
                 }
                 .disabled(step == .welcome)
                 Spacer()
-                HStack(spacing: 7) {
-                    ForEach(steps, id: \.self) { item in
-                        Circle()
-                            .fill(item == step ? Color.accentColor : Color.secondary.opacity(0.3))
-                            .frame(width: 6, height: 6)
-                    }
-                }
-                .accessibilityRepresentation {
-                    Text("Step \((steps.firstIndex(of: step) ?? 0) + 1) of \(steps.count)")
-                        .accessibilityAddTraits(.updatesFrequently)
-                }
+                Text("Step \((steps.firstIndex(of: step) ?? 0) + 1) of \(steps.count)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.updatesFrequently)
                 Spacer()
                 Button(step == .permissions ? "Open Launcher" : "Continue") {
                     if let index = steps.firstIndex(of: step), index + 1 < steps.count {
@@ -125,12 +147,12 @@ struct Onboarding: View {
 
     private var welcome: some View {
         VStack(spacing: 24) {
-            header("Seamless Remote Applications", subtitle: "Your apps, on whichever Mac you’re using.",
+            header("Seamless Remote Applications", subtitle: "Find apps shared by nearby Macs.",
                    icon: "macwindow.on.rectangle")
             VStack(alignment: .leading, spacing: 17) {
-                feature("Open apps from another Mac", "Find shared apps on nearby Macs in one launcher.",
+                feature("Browse apps from another Mac", "Find shared apps on nearby Macs in one launcher.",
                         icon: "macbook.and.iphone")
-                feature("Work in native windows", "Open remote apps in their own windows, alongside local apps.",
+                feature("Remote windows are not yet available", "This preview supports pairing and browsing shared apps.",
                         icon: "macwindow")
                 feature("You decide what to share", "Choose who can connect and which apps they can access.",
                         icon: "lock.shield")
@@ -174,6 +196,9 @@ struct Onboarding: View {
             header("Choose What to Share", subtitle: "Only Macs you pair with can see the apps you share.",
                    icon: "square.grid.2x2")
             SharingPicker(model: model, sharing: $sharing)
+            Text("Allow access to open windows is off by default. After pairing, enable it for individual devices in Sharing settings. It applies only to shared apps.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -477,6 +502,9 @@ struct SettingsView: View {
                                         model.openWindowPeers.remove(device.id)
                                     }
                                 }))
+                                Text("Off by default. This lets this device access windows that are already open, and only in shared apps. It does not change pairing or reconnection.")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
                             }
                             Button("Forget Device", role: .destructive) {
                                 core.forget(device)
@@ -486,10 +514,6 @@ struct SettingsView: View {
                     }
                 } header: {
                     Text("Paired Devices")
-                } footer: {
-                    if role.hosts {
-                        Text("Off by default. A paired device can reconnect without approval, but it can access existing windows only if you allow it here. This applies only to shared apps.")
-                    }
                 }
             }
             .formStyle(.grouped)
