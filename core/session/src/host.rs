@@ -172,6 +172,7 @@ impl Host {
             stale: BTreeMap::new(),
             paused: BTreeSet::new(),
             input: InputState::default(),
+            pointer_buttons: BTreeMap::new(),
             last_clipboard: None,
             clipboard_enabled: false,
             frames,
@@ -284,6 +285,7 @@ struct Runtime<'a> {
     capture_cursor: Option<u64>,
     paused: BTreeSet<u64>,
     input: InputState,
+    pointer_buttons: BTreeMap<u64, u32>,
     last_clipboard: Option<ClipboardSync>,
     clipboard_enabled: bool,
     frames: mpsc::Sender<PendingFrame>,
@@ -335,7 +337,7 @@ impl Runtime<'_> {
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
                         self.host.platform.inject(&event)?;
-                        self.input.record(&event);
+                        self.record_input(&event);
                     } else {
                         self.release_input();
                     }
@@ -363,9 +365,36 @@ impl Runtime<'_> {
         }
     }
 
+    fn record_input(&mut self, event: &sra_protocol::InputEvent) {
+        if let (Some(window), Some(input_event::Event::Pointer(pointer))) =
+            (event.window, &event.event)
+        {
+            self.pointer_buttons.retain(|_, buttons| {
+                *buttons &= pointer.buttons;
+                *buttons != 0
+            });
+            let pressed = pointer.buttons & !self.input.buttons;
+            if pressed != 0 {
+                *self.pointer_buttons.entry(window.value).or_default() |= pressed;
+            }
+        }
+        self.input.record(event);
+    }
+
     fn release_input(&mut self) {
+        self.pointer_buttons.clear();
         if self.input != InputState::default() {
             self.host.platform.reset(self.input.reset());
+        }
+    }
+
+    fn release_pointer_buttons(&mut self, window: u64) {
+        if let Some(buttons) = self.pointer_buttons.remove(&window) {
+            self.input.buttons &= !buttons;
+            self.host.platform.reset(InputState {
+                buttons,
+                ..InputState::default()
+            });
         }
     }
 
@@ -659,7 +688,7 @@ impl Runtime<'_> {
                             body: Body::StreamResync(stream_for(window)),
                             refreshed: None,
                         });
-                        self.release_input();
+                        self.release_pointer_buttons(window);
                     } else {
                         drop(slot);
                     }
@@ -760,6 +789,7 @@ mod tests {
             stale: BTreeMap::new(),
             paused: BTreeSet::new(),
             input: InputState::default(),
+            pointer_buttons: BTreeMap::new(),
             last_clipboard: None,
             clipboard_enabled: false,
             frames,
@@ -834,6 +864,77 @@ mod tests {
         assert!(runtime.pointer_blocked(&pointer));
         recovery.refreshed.unwrap().store(true, Ordering::Release);
         assert!(!runtime.pointer_blocked(&pointer));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_capture_releases_only_its_windows_pointer_buttons() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2, 3]);
+        for window in [2, 3] {
+            platform.set_image(window, sra_graphics::Image::new(1, 1, vec![1; 4])?);
+        }
+        let target = |value| Some(WindowId { value });
+        runtime.record_input(&sra_protocol::InputEvent {
+            window: target(2),
+            modifiers: sra_input::CTRL,
+            event: Some(input_event::Event::Key(sra_protocol::Key {
+                usage: 4,
+                pressed: true,
+            })),
+        });
+        let pointer = |window, buttons| sra_protocol::InputEvent {
+            window: target(window),
+            modifiers: sra_input::CTRL,
+            event: Some(input_event::Event::Pointer(sra_protocol::Pointer {
+                buttons,
+                ..Default::default()
+            })),
+        };
+        runtime.record_input(&pointer(2, 1));
+        runtime.record_input(&pointer(3, 3));
+
+        runtime.capture(); // Window 1 has no image and holds no buttons.
+        assert!(platform.take_resets().is_empty());
+        assert_eq!(runtime.input.buttons, 3);
+        while rx.try_recv().is_ok() {}
+
+        platform.set_image(
+            3,
+            sra_graphics::Image {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            },
+        );
+        runtime.capture(); // Window 3 now fails, but only owns the second button.
+        assert_eq!(
+            platform.take_resets(),
+            [InputState {
+                buttons: 2,
+                ..InputState::default()
+            }]
+        );
+        assert_eq!(
+            runtime.input,
+            InputState {
+                buttons: 1,
+                keys: BTreeSet::from([4]),
+                modifiers: sra_input::CTRL,
+            }
+        );
+        assert!(!runtime.pointer_blocked(&pointer(2, 1)));
+        runtime.release_input();
+        assert_eq!(
+            platform.take_resets(),
+            [InputState {
+                buttons: 1,
+                keys: BTreeSet::from([4]),
+                modifiers: sra_input::CTRL,
+            }]
+        );
         Ok(())
     }
 
