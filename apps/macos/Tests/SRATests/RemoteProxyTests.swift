@@ -68,7 +68,10 @@ final class RemoteProxyTests: XCTestCase {
 
     @MainActor
     func testHostRejectsLaunchWhenScreenRecordingIsUnavailable() async {
-        let model = AppModel()
+        let suite = "SRA.Test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(defaults: defaults)
         model.sharing = .all
         var trusted = true
         let backend = MacHostBackend(model: model, screenRecordingAllowed: { false }, peerIsTrusted: { _ in trusted })

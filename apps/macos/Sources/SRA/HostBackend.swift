@@ -10,6 +10,7 @@ final class MacHostBackend {
     private let peerIsTrusted: (String) -> Bool
     private var stopped = false
     private var cachedIcons: [String: Data] = [:]
+    private var catalogApps: [InstalledApp]?
     private var nextID: UInt64 = 0
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
     private var launched: Set<UInt64> = []
@@ -69,9 +70,12 @@ final class MacHostBackend {
         case "apps":
             let scan = self.scan
             let existingIcons = cachedIcons
-            let (catalog, icons) = await Task.detached {
-                Self.catalog(from: scan(), existingIcons: existingIcons)
+            let (snapshot, catalog, icons) = await Task.detached {
+                let snapshot = scan()
+                let (catalog, icons) = Self.catalog(from: snapshot, existingIcons: existingIcons)
+                return (snapshot, catalog, icons)
             }.value
+            catalogApps = snapshot
             cachedIcons = icons
             return catalog
         default: return nil
@@ -107,7 +111,7 @@ final class MacHostBackend {
         guard let payload = try? JSONDecoder().decode(Launch.self, from: body),
               canLaunch(payload.value, for: payload.peer) else { return nil }
         guard screenRecordingAllowed() else { return Data(#""screen_recording_denied""#.utf8) }
-        guard let app = model.installed.first(where: { $0.id == payload.value }),
+        guard let app = catalogApp(id: payload.value),
               let url = app.launchURL else { return nil }
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
         let configuration = NSWorkspace.OpenConfiguration()
@@ -131,6 +135,10 @@ final class MacHostBackend {
         !stopped && peerIsTrusted(peer) && model.policy.shares(app)
     }
 
+    func catalogApp(id: String) -> InstalledApp? {
+        catalogApps?.first { $0.id == id && $0.launchURL != nil }
+    }
+
     private func instanceID(for process: NSRunningApplication) -> UInt64? {
         guard let date = process.launchDate else { return nil }
         let pid = process.processIdentifier
@@ -147,7 +155,7 @@ final class MacHostBackend {
             windows.removeAll()
             return Data("[]".utf8)
         }
-        let catalog = Dictionary(grouping: model.installed.filter { model.policy.shares($0.id) }, by: \.bundleID)
+        let catalog = Dictionary(grouping: (catalogApps ?? model.installed).filter { model.policy.shares($0.id) }, by: \.bundleID)
         let previous = Dictionary(uniqueKeysWithValues: windows.values.map { ($0.window.windowID, $0) })
         var next: [UInt64: Surface] = [:]
         var catalogEntries: [[String: Any]] = []

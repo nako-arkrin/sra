@@ -92,6 +92,9 @@ final class InstalledAppTests: XCTestCase {
         let apps = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
         XCTAssertEqual(apps.compactMap { ($0["app"] as? [String: String])?["value"] }, [expected.id])
         XCTAssertTrue(model.installed.isEmpty)
+        XCTAssertEqual(host.catalogApp(id: expected.id)?.launchURL, bundle)
+        try files.removeItem(at: bundle)
+        XCTAssertNil(host.catalogApp(id: expected.id))
     }
 
     private func withCatalog(_ test: (URL) throws -> Void) throws {
