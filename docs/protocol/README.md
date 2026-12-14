@@ -13,3 +13,5 @@ The client opens four bidirectional streams, each prefixed with a single-byte ch
 A lost session retains Host apps and per-session launch provenance for a 30-second grace period, not a live input or graphics stream. Resumption follows the same identity exchange with persisted trust and fresh nonces; old stream sequences and stale window texture state are not reused.
 
 The Host signals current clipboard permission on control. The Client must not send clipboard data before receiving an enable signal. Enabling sharing does not send pre-existing clipboard contents.
+
+Host-to-Client `STREAM_RESYNC` on the graphics channel reports a capture failure. It is ordered with the affected stream's frames. Keep the window but indicate that its image is stale until the next full frame. The Host suppresses pointer and scroll input to that window until a fresh full frame has been sent.

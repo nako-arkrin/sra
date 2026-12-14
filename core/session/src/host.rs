@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use sra_platform_api::{HostPlatform, ManagedWindow};
 use sra_protocol::{
     AppId, AppInstanceId, AppList, AppStateChanged, Body, Capability, ClipboardPermission,
     ClipboardSync, Compression, RequestRejected, SessionId, SessionOpen, SessionReady, Stream,
-    StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle,
+    StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle, input_event,
 };
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_transport::{Channels, Sender};
@@ -144,11 +145,14 @@ impl Host {
         } else {
             Compression::None
         };
-        let (frames, mut frame_queue) = mpsc::channel(2);
+        let (frames, mut frame_queue) = mpsc::channel::<PendingFrame>(2);
         let mut graphics_tx = channels.graphics.tx;
         let graphics = async move {
             while let Some(frame) = frame_queue.recv().await {
-                graphics_tx.send(frame).await?;
+                graphics_tx.send(frame.body).await?;
+                if let Some(refreshed) = frame.refreshed {
+                    refreshed.store(true, Ordering::Release);
+                }
             }
             Ok::<_, anyhow::Error>(())
         };
@@ -159,6 +163,7 @@ impl Host {
             windows: BTreeMap::new(),
             encoders: BTreeMap::new(),
             capture_cursor: None,
+            stale: BTreeMap::new(),
             paused: BTreeSet::new(),
             input: InputState::default(),
             last_clipboard: None,
@@ -275,11 +280,17 @@ struct Runtime<'a> {
     input: InputState,
     last_clipboard: Option<ClipboardSync>,
     clipboard_enabled: bool,
-    frames: mpsc::Sender<Body>,
+    frames: mpsc::Sender<PendingFrame>,
+    stale: BTreeMap<u64, Option<Arc<AtomicBool>>>,
     qoi: bool,
     input_cap: bool,
     clipboard_cap: bool,
     compression: Compression,
+}
+
+struct PendingFrame {
+    body: Body,
+    refreshed: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for Runtime<'_> {
@@ -311,6 +322,9 @@ impl Runtime<'_> {
                     let policy = self.policy()?;
                     let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
                     sra_input::validate(&event)?;
+                    if self.pointer_blocked(&event) {
+                        continue;
+                    }
                     if self.input_cap && self.host.platform.remote_input_allowed()
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
@@ -525,6 +539,7 @@ impl Runtime<'_> {
         }
         for id in removed {
             self.encoders.remove(&id);
+            self.stale.remove(&id);
             self.paused.remove(&id);
             let window = Some(WindowId { value: id });
             if self.qoi {
@@ -580,6 +595,21 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    fn pointer_blocked(&self, event: &sra_protocol::InputEvent) -> bool {
+        matches!(
+            event.event,
+            Some(input_event::Event::Pointer(_) | input_event::Event::Scroll(_))
+        ) && event.window.is_some_and(|id| self.stream_stale(id.value))
+    }
+
+    fn stream_stale(&self, window: u64) -> bool {
+        self.stale.get(&window).is_some_and(|frame| {
+            frame
+                .as_ref()
+                .is_none_or(|sent| !sent.load(Ordering::Acquire))
+        })
+    }
+
     fn capture(&mut self) {
         let mut order: Vec<_> = self.encoders.keys().copied().collect();
         if let Some(last) = self.capture_cursor {
@@ -594,14 +624,40 @@ impl Runtime<'_> {
                 break;
             };
             self.capture_cursor = Some(window);
-            let Ok(Some(image)) = self.host.platform.capture(window) else {
-                continue;
-            };
             let encoder = self.encoders.get_mut(&window).unwrap();
-            if let Ok(Some(mut frame)) = encoder.update(image, self.compression) {
-                frame.window = Some(WindowId { value: window });
-                frame.stream = Some(StreamId { value: window });
-                slot.send(Body::FrameUpdate(frame));
+            let frame = self.host.platform.capture(window).and_then(|image| {
+                encoder.update(image.context("no captured image")?, self.compression)
+            });
+            match frame {
+                Ok(Some(mut frame)) => {
+                    frame.window = Some(WindowId { value: window });
+                    frame.stream = Some(StreamId { value: window });
+                    let refreshed = self.stale.get_mut(&window).and_then(|pending| {
+                        if pending.is_some() {
+                            return None;
+                        }
+                        let sent = Arc::new(AtomicBool::new(false));
+                        *pending = Some(sent.clone());
+                        Some(sent)
+                    });
+                    slot.send(PendingFrame {
+                        body: Body::FrameUpdate(frame),
+                        refreshed,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    encoder.resync();
+                    if !matches!(self.stale.insert(window, None), Some(None)) {
+                        slot.send(PendingFrame {
+                            body: Body::StreamResync(stream_for(window)),
+                            refreshed: None,
+                        });
+                        self.release_input();
+                    } else {
+                        drop(slot);
+                    }
+                }
             }
         }
     }
@@ -682,7 +738,7 @@ mod tests {
 
     fn capture_runtime<'a>(
         host: &'a Host,
-        frames: mpsc::Sender<Body>,
+        frames: mpsc::Sender<PendingFrame>,
         windows: &[u64],
     ) -> Runtime<'a> {
         Runtime {
@@ -695,6 +751,7 @@ mod tests {
                 .map(|window| (*window, Encoder::default()))
                 .collect(),
             capture_cursor: None,
+            stale: BTreeMap::new(),
             paused: BTreeSet::new(),
             input: InputState::default(),
             last_clipboard: None,
@@ -719,7 +776,11 @@ mod tests {
             }
             runtime.capture();
             let mut sent = Vec::new();
-            while let Ok(Body::FrameUpdate(frame)) = rx.try_recv() {
+            while let Ok(PendingFrame {
+                body: Body::FrameUpdate(frame),
+                ..
+            }) = rx.try_recv()
+            {
                 sent.push(frame.window.unwrap().value);
             }
             assert_eq!(sent, expected);
@@ -743,11 +804,30 @@ mod tests {
         );
         platform.set_image(2, sra_graphics::Image::new(1, 1, vec![2; 4])?);
         runtime.capture();
-        let Body::FrameUpdate(frame) = rx.try_recv()? else {
+        let Body::StreamResync(notice) = rx.try_recv()?.body else {
+            panic!("expected stale notice");
+        };
+        assert_eq!(notice.window.unwrap().value, 1);
+        let Body::FrameUpdate(frame) = rx.try_recv()?.body else {
             panic!("expected frame");
         };
         assert_eq!(frame.window.unwrap().value, 2);
         assert!(rx.try_recv().is_err());
+        let pointer = sra_protocol::InputEvent {
+            window: Some(WindowId { value: 1 }),
+            modifiers: 0,
+            event: Some(input_event::Event::Pointer(Default::default())),
+        };
+        assert!(runtime.pointer_blocked(&pointer));
+        runtime.capture();
+        assert!(rx.try_recv().is_err());
+        platform.set_image(1, sra_graphics::Image::new(1, 1, vec![1; 4])?);
+        runtime.capture();
+        let recovery = rx.try_recv()?;
+        assert!(matches!(recovery.body, Body::FrameUpdate(frame) if frame.full));
+        assert!(runtime.pointer_blocked(&pointer));
+        recovery.refreshed.unwrap().store(true, Ordering::Release);
+        assert!(!runtime.pointer_blocked(&pointer));
         Ok(())
     }
 
