@@ -67,6 +67,7 @@ private final class EventContext {
     weak var session: CoreSession?
     let generation: UUID
     let frames = RemoteFrameInbox()
+    let audio = RemoteAudioInbox()
 
     init(_ session: CoreSession, generation: UUID) {
         self.session = session
@@ -108,6 +109,20 @@ final class CoreSession: ObservableObject {
     private let defaults: UserDefaults
     weak var model: AppModel?
     private var hostBackend: MacHostBackend?
+    private lazy var audioPlayer = RemoteAudioPlayer()
+    @Published var shareAppAudio: Bool {
+        didSet {
+            defaults.set(shareAppAudio, forKey: "shareAppAudio")
+            if !shareAppAudio { hostBackend?.stopAudio() }
+        }
+    }
+    @Published var playAppAudio: Bool {
+        didSet {
+            defaults.set(playAppAudio, forKey: "playAppAudio")
+            if !playAppAudio { stopRemoteAudio() }
+            if connected != nil { sendRemoteCommand(["command": "audio", "enabled": playAppAudio]) }
+        }
+    }
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
     private var pendingWindows: [UInt64: (surface: RemoteSurface, frame: RemoteFrameInbox.Frame?)] = [:]
     private var windowSurfaces: [UInt64: RemoteSurface] = [:]
@@ -161,6 +176,8 @@ final class CoreSession: ObservableObject {
         let relaySettings = defaults.dictionary(forKey: "crossNetworkRelay") as? [String: String]
         relay = RelayConfiguration(address: relaySettings?["address"] ?? "", id: relaySettings?["id"] ?? "")
         directAddresses = defaults.dictionary(forKey: "crossNetworkDirectAddresses") as? [String: String] ?? [:]
+        shareAppAudio = defaults.bool(forKey: "shareAppAudio")
+        playAppAudio = defaults.bool(forKey: "playAppAudio")
         names = defaults.dictionary(forKey: "pairedDeviceNames") as? [String: String] ?? [:]
         automaticHosts = AutomaticHostSelection(manualHosts: Set(defaults.stringArray(forKey: "requiresManualPairing") ?? []))
         resumableSessions = ResumableSessions(defaults.dictionary(forKey: "resumableSessions") as? [String: String] ?? [:])
@@ -228,6 +245,35 @@ final class CoreSession: ObservableObject {
             if sra_device_id(handle, &id) == 0 {
                 deviceID = id.map { String(format: "%02x", $0) }.joined()
             }
+            if Self.experimentalRemoteWindows {
+                sra_set_audio_callback(handle) { context, instance, pcm, count in
+                    guard let context, count == 0 || count == UInt(RemotePCM.byteCount) else { return }
+                    let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
+                    let packet: RemoteAudioInbox.Packet
+                    if count == 0 {
+                        packet = .stop
+                    } else if let pcm {
+                        packet = .pcm(Data(bytes: pcm, count: Int(count)))
+                    } else {
+                        return
+                    }
+                    if owner.audio.append(instance: instance, packet: packet) {
+                        DispatchQueue.main.async {
+                            let pending = owner.audio.drain()
+                            guard let session = owner.session, session.generation == owner.generation,
+                                  session.connected != nil, !session.disconnecting, session.playAppAudio else { return }
+                            for (instance, packets) in pending {
+                                for packet in packets {
+                                    switch packet {
+                                    case .pcm(let data): session.audioPlayer.play(data, instance: instance)
+                                    case .stop: session.audioPlayer.stop(instance: instance)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             publishPaired()
             if role?.hosts == true { startHost(handle, context: context) }
             if connects { _ = sra_discover(handle, 1_500) }
@@ -248,7 +294,9 @@ final class CoreSession: ObservableObject {
     private func startHost(_ handle: OpaquePointer, context: UnsafeMutableRawPointer) {
         guard let model else { return }
         let generation = self.generation
-        hostBackend = MacHostBackend(model: model, peerIsTrusted: { [weak self] peer in
+        hostBackend = MacHostBackend(model: model, audioEnabled: { [weak self] in
+            self?.shareAppAudio == true
+        }, peerIsTrusted: { [weak self] peer in
             guard let self, self.generation == generation, let handle = self.handle else { return false }
             return sra_peer_is_trusted(handle, peer)
         })
@@ -334,6 +382,7 @@ final class CoreSession: ObservableObject {
             return
         }
         disconnecting = true
+        stopRemoteAudio()
         if pauseAutomaticConnections { automaticHosts.enabled = false }
         if prompt?.host == false { answer(false) }
         promptQueue.removeAll { !$0.host }
@@ -593,6 +642,7 @@ final class CoreSession: ObservableObject {
     #endif
 
     private func closeRemoteWindows() {
+        stopRemoteAudio()
         remoteInputPaused = false
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         pendingWindows.removeAll()
@@ -604,6 +654,12 @@ final class CoreSession: ObservableObject {
         proxies.removeAll()
         active.values.forEach { $0.proxy.stop() }
         #endif
+    }
+
+    private func stopRemoteAudio() {
+        guard Self.experimentalRemoteWindows else { return }
+        if let context { Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue().audio.clear() }
+        audioPlayer.stopAll()
     }
 
     func forget(_ device: RemoteDevice) {
@@ -737,6 +793,9 @@ final class CoreSession: ObservableObject {
             }
             resetConnectionAttempt()
             pollTrust()
+            if Self.experimentalRemoteWindows, playAppAudio {
+                sendRemoteCommand(["command": "audio", "enabled": true])
+            }
             requestCatalog()
         case "catalog":
             guard let peer = payload["peer"] as? String,

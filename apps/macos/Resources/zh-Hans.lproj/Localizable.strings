@@ -113,6 +113,8 @@
 "Paired Devices" = "已配对设备";
 "No paired devices" = "没有已配对设备";
 "Allow access to open windows" = "允许访问已打开的窗口";
+"Play remote app audio" = "播放远程应用音频";
+"Share app audio" = "共享应用音频";
 "Off by default. A paired device can reconnect without approval, but it can access existing windows only if you allow it here. This applies only to shared apps." = "默认关闭。已配对设备重新连接时无需批准；仅在此处开启后，才能访问共享应用中已打开的窗口。";
 "Choose a Host role in General to share from this Mac." = "在“通用”中选择主机角色，即可从这台 Mac 共享应用。";
 "Sharing" = "共享";

@@ -92,6 +92,8 @@ fn transport() -> Arc<TransportConfig> {
     config
         .max_concurrent_bidi_streams(4u32.into())
         .max_concurrent_uni_streams(0u32.into())
+        .datagram_receive_buffer_size(Some(16 * 1024))
+        .datagram_send_buffer_size(16 * 1024)
         .stream_receive_window((8u32 * 1024 * 1024).into())
         .max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()))
         .keep_alive_interval(Some(Duration::from_secs(15)));
