@@ -2,6 +2,14 @@ import XCTest
 @testable import SRA
 
 final class AutomaticHostSelectionTests: XCTestCase {
+    func testForgettingOneHostLeavesOtherTrustedHostsEligible() {
+        let forgotten = RemoteDevice(id: "forgotten", name: "Forgotten")
+        let other = RemoteDevice(id: "other", name: "Other")
+        var selection = AutomaticHostSelection(manualHosts: [])
+        selection.forget(forgotten.id)
+        XCTAssertEqual(selection.nextHost(in: [forgotten, other], trusted: [forgotten.id, other.id]), other)
+    }
+
     func testOnlyTrustedHostsThatDoNotRequirePairingAreEligible() {
         let unknown = RemoteDevice(id: "unknown", name: "Unknown")
         let needsPairing = RemoteDevice(id: "stale", name: "Previously Paired")
