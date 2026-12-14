@@ -330,7 +330,7 @@ impl Runtime<'_> {
                     let policy = self.policy()?;
                     let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
                     sra_input::validate(&event)?;
-                    if self.pointer_blocked(&event) {
+                    if self.handle_blocked_pointer(&event) {
                         continue;
                     }
                     if self.input_cap && self.host.platform.remote_input_allowed()
@@ -390,7 +390,17 @@ impl Runtime<'_> {
 
     fn release_pointer_buttons(&mut self, window: u64) {
         if let Some(buttons) = self.pointer_buttons.remove(&window) {
+            self.reset_pointer_buttons(buttons);
+        }
+    }
+
+    fn reset_pointer_buttons(&mut self, buttons: u32) {
+        if buttons != 0 {
             self.input.buttons &= !buttons;
+            self.pointer_buttons.retain(|_, held| {
+                *held &= !buttons;
+                *held != 0
+            });
             self.host.platform.reset(InputState {
                 buttons,
                 ..InputState::default()
@@ -628,6 +638,16 @@ impl Runtime<'_> {
         }
         self.windows = updated;
         Ok(())
+    }
+
+    fn handle_blocked_pointer(&mut self, event: &sra_protocol::InputEvent) -> bool {
+        if !self.pointer_blocked(event) {
+            return false;
+        }
+        if let Some(input_event::Event::Pointer(pointer)) = &event.event {
+            self.reset_pointer_buttons(self.input.buttons & !pointer.buttons);
+        }
+        true
     }
 
     fn pointer_blocked(&self, event: &sra_protocol::InputEvent) -> bool {
@@ -935,6 +955,43 @@ mod tests {
                 modifiers: sra_input::CTRL,
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_pointer_event_releases_held_buttons_without_moving_or_pressing() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, _rx) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2]);
+        platform.set_image(1, sra_graphics::Image::new(1, 1, vec![1; 4])?);
+        runtime.capture();
+        let pointer = |value, buttons| sra_protocol::InputEvent {
+            window: Some(WindowId { value }),
+            modifiers: sra_input::CTRL,
+            event: Some(input_event::Event::Pointer(sra_protocol::Pointer {
+                x: 100.0,
+                y: 100.0,
+                buttons,
+            })),
+        };
+        runtime.record_input(&pointer(1, 3));
+        assert!(runtime.handle_blocked_pointer(&pointer(2, 3)));
+        assert!(platform.take_resets().is_empty());
+        // One button is released, one stays held, and a third attempts a new press.
+        assert!(runtime.handle_blocked_pointer(&pointer(2, 6)));
+        assert!(runtime.handle_blocked_pointer(&pointer(2, 0)));
+        assert_eq!(runtime.input.buttons, 0);
+        assert!(runtime.pointer_buttons.is_empty());
+        assert_eq!(runtime.input.modifiers, sra_input::CTRL);
+        assert_eq!(
+            platform.take_resets(),
+            [1, 2].map(|buttons| InputState {
+                buttons,
+                ..InputState::default()
+            })
+        );
+        assert!(!runtime.handle_blocked_pointer(&pointer(1, 0)));
         Ok(())
     }
 
