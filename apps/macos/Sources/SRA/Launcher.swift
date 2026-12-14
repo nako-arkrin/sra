@@ -1,12 +1,17 @@
 import AppKit
 import SwiftUI
 
+extension FocusedValues {
+    @Entry var findApplications: (() -> Void)?
+}
+
 struct Launcher: View {
     @ObservedObject var model: AppModel
     @ObservedObject var core: CoreSession
     let role: DeviceRole
     @State private var selection: String? = ""
     @State private var query = ""
+    @State private var searchFocusRequest = 0
 
     private var apps: [RemoteApp] {
         model.applications.filter { app in
@@ -36,6 +41,7 @@ struct Launcher: View {
             .safeAreaInset(edge: .bottom) {
                 HStack {
                     Image(systemName: role.icon).foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
                     Text(role.title).font(.callout)
                     Spacer()
                     SettingsLink {
@@ -50,6 +56,7 @@ struct Launcher: View {
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Applications").font(.largeTitle.bold())
+                        .accessibilityAddTraits(.isHeader)
                     Text("Open apps shared by another Mac.").foregroundStyle(.secondary)
                 }
                 .padding(24)
@@ -60,7 +67,7 @@ struct Launcher: View {
                 } else if let device = core.devices.first(where: { $0.id == selection }),
                           !core.paired.contains(where: { $0.id == device.id }) {
                     ContentUnavailableView {
-                        Label(device.name, systemImage: "desktopcomputer")
+                        Text(device.name).accessibilityAddTraits(.isHeader)
                     } description: {
                         Text("Compare the six-digit code on both Macs to pair them.")
                     } actions: {
@@ -99,8 +106,14 @@ struct Launcher: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .searchable(text: $query, placement: .toolbar, prompt: "Search Applications")
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    AppSearchField(query: $query, prompt: "Search Applications", focusRequest: searchFocusRequest)
+                        .frame(width: 210, height: 25)
+                }
+            }
         }
+        .focusedSceneValue(\.findApplications, { searchFocusRequest += 1 })
         .sheet(item: Binding(get: { core.prompt }, set: { value in
             if value == nil { core.answer(false) }
         })) { prompt in
@@ -108,7 +121,9 @@ struct Launcher: View {
                 Image(systemName: "lock.shield")
                     .font(.system(size: 36, weight: .light))
                     .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
                 Text("Pair with \(prompt.device)").font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
                 Text("Verify that the same code appears on both Macs before continuing.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -138,7 +153,11 @@ struct Launcher: View {
 
     private func empty(_ title: LocalizedStringKey, icon: String, detail: LocalizedStringKey) -> some View {
         ContentUnavailableView {
-            Label(title, systemImage: icon)
+            Label {
+                Text(title).accessibilityAddTraits(.isHeader)
+            } icon: {
+                Image(systemName: icon).accessibilityHidden(true)
+            }
         } description: {
             Text(detail)
         }
