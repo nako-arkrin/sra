@@ -1,0 +1,11 @@
+[package]
+name = "sra-discovery"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mdns-sd = "0.17"
+anyhow.workspace = true
+hex.workspace = true
+sra-security.workspace = true

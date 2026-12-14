@@ -1,0 +1,501 @@
+mod client;
+mod platform;
+
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char, c_void};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sra_discovery::Discovery;
+use sra_platform_api::{HostPlatform, MockPlatform};
+use sra_security::{DeviceId, Identity, PeerPolicy};
+use sra_session::{Approval, Host, Trust};
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc, oneshot},
+};
+
+pub type SraEventCallback =
+    Option<extern "C" fn(context: *mut c_void, json: *const u8, length: usize)>;
+pub type SraFrameCallback = Option<
+    extern "C" fn(
+        context: *mut c_void,
+        window: u64,
+        width: u32,
+        height: u32,
+        rgba: *const u8,
+        length: usize,
+    ),
+>;
+pub type SraReply = extern "C" fn(context: *mut c_void, bytes: *const u8, length: usize) -> i32;
+pub type SraPlatformCallback = Option<
+    extern "C" fn(
+        context: *mut c_void,
+        operation: *const u8,
+        operation_len: usize,
+        request: *const u8,
+        request_len: usize,
+        reply: SraReply,
+        reply_context: *mut c_void,
+    ) -> i32,
+>;
+
+pub struct SraHandle {
+    runtime: Runtime,
+    identity: Identity,
+    trust: Trust,
+    callbacks: Callbacks,
+    host: Mutex<Option<Arc<Host>>>,
+    client: Mutex<Option<mpsc::Sender<client::Command>>>,
+    approval: Arc<Approvals>,
+}
+
+#[derive(Clone, Copy)]
+struct Callbacks {
+    context: usize,
+    event: SraEventCallback,
+    frame: SraFrameCallback,
+}
+
+impl Callbacks {
+    fn event(self, kind: &str, payload: Value) {
+        if let Some(callback) = self.event {
+            let data = json!({ "event": kind, "data": payload }).to_string();
+            callback(self.context as *mut c_void, data.as_ptr(), data.len());
+        }
+    }
+
+    fn frame(self, window: u64, image: &sra_graphics::Image) {
+        if let Some(callback) = self.frame {
+            callback(
+                self.context as *mut c_void,
+                window,
+                image.width,
+                image.height,
+                image.rgba.as_ptr(),
+                image.rgba.len(),
+            );
+        }
+    }
+
+    fn error(self, error: impl std::fmt::Display) {
+        self.event("error", json!(error.to_string()));
+    }
+}
+
+#[derive(Default)]
+struct Approvals {
+    pending: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+struct Pending(Arc<Approvals>, u64);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
+    }
+}
+
+impl SraHandle {
+    fn approval(&self, role: &'static str) -> Approval {
+        let approvals = self.approval.clone();
+        let callbacks = self.callbacks;
+        Arc::new(move |request| {
+            let approvals = approvals.clone();
+            Box::pin(async move {
+                let token = approvals
+                    .next
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (tx, rx) = oneshot::channel();
+                approvals.pending.lock().unwrap().insert(token, tx);
+                let _pending = Pending(approvals, token);
+                callbacks.event("pairing", json!({
+                    "token": token, "peer": hex::encode(request.peer), "code": format!("{:06}", request.code), "role": role,
+                }));
+                rx.await.unwrap_or(false)
+            })
+        })
+    }
+}
+
+fn parse_id(text: &str) -> Option<DeviceId> {
+    let mut id = [0; 32];
+    hex::decode_to_slice(text, &mut id).ok()?;
+    Some(id)
+}
+
+unsafe fn string<'a>(value: *const c_char) -> Option<&'a str> {
+    if value.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(value) }.to_str().ok()
+    }
+}
+
+/// Create a node. A null seed generates a fresh identity; a nonnull seed points to 32 bytes.
+/// A null trust_path uses an in-memory allowlist.
+///
+/// # Safety
+/// Nonnull inputs must point to readable memory of the indicated size. Callback context must
+/// remain valid until sra_destroy returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_create(
+    seed: *const u8,
+    trust_path: *const c_char,
+    event: SraEventCallback,
+    frame: SraFrameCallback,
+    context: *mut c_void,
+) -> *mut SraHandle {
+    let Ok(runtime) = Runtime::new() else {
+        return std::ptr::null_mut();
+    };
+    let trust = if trust_path.is_null() {
+        Trust::default()
+    } else {
+        let Some(path) = (unsafe { string(trust_path) }) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(trust) = Trust::load(PathBuf::from(path)) else {
+            return std::ptr::null_mut();
+        };
+        trust
+    };
+    let identity = if seed.is_null() {
+        Identity::generate()
+    } else {
+        Identity::from_seed(unsafe { &*seed.cast::<[u8; 32]>() })
+    };
+    Box::into_raw(Box::new(SraHandle {
+        runtime,
+        identity,
+        trust,
+        callbacks: Callbacks {
+            event,
+            frame,
+            context: context as usize,
+        },
+        host: Mutex::default(),
+        client: Mutex::default(),
+        approval: Arc::default(),
+    }))
+}
+
+/// # Safety
+/// Handle must be null or a live handle owned by the caller. Do not race other calls or call
+/// from an SRA callback. Destroy waits for callbacks to return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_destroy(handle: *mut SraHandle) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// # Safety
+/// Handle must be live and output writable for 32 bytes. Store the seed in a secure store.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_identity_seed(handle: *const SraHandle, output: *mut u8) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    if output.is_null() {
+        return -1;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(handle.identity.seed().as_ptr(), output, 32) };
+    0
+}
+
+/// # Safety
+/// Handle must be live and output writable for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_device_id(handle: *const SraHandle, output: *mut u8) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    if output.is_null() {
+        return -1;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(handle.identity.id().as_ptr(), output, 32) };
+    0
+}
+
+/// Start a LAN host. Port 0 selects a free port. Null platform uses an empty in-memory backend.
+///
+/// # Safety
+/// Handle must be live and name must be a valid, NUL-terminated UTF-8 string. Platform context
+/// must remain valid until sra_destroy returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_start_host(
+    handle: *const SraHandle,
+    port: u16,
+    name: *const c_char,
+    platform: SraPlatformCallback,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(name) = (unsafe { string(name) }) else {
+        return -1;
+    };
+    if name.is_empty() || name.len() > 120 {
+        return -1;
+    }
+    let mut current = handle.host.lock().unwrap();
+    if current.is_some() {
+        return -1;
+    }
+    let endpoint = {
+        let _entered = handle.runtime.enter();
+        let Ok(endpoint) =
+            sra_transport::listen((Ipv4Addr::UNSPECIFIED, port).into(), &handle.identity)
+        else {
+            return -1;
+        };
+        endpoint
+    };
+    let Ok(address) = endpoint.local_addr() else {
+        return -1;
+    };
+    let backend: Arc<dyn HostPlatform> = if platform.is_some() {
+        Arc::new(platform::NativePlatform::new(platform, context as usize))
+    } else {
+        Arc::new(MockPlatform::default())
+    };
+    let host = Arc::new(Host::new(
+        handle.identity.clone(),
+        handle.trust.clone(),
+        backend,
+    ));
+    let Ok(discovery) = Discovery::new() else {
+        return -1;
+    };
+    if discovery
+        .advertise(handle.identity.id(), name, address.port(), &[])
+        .is_err()
+    {
+        return -1;
+    }
+    *current = Some(host.clone());
+    drop(current);
+    let approval = handle.approval("host");
+    let callbacks = handle.callbacks;
+    handle.runtime.spawn(async move {
+        let _discovery = discovery;
+        callbacks.event("host_started", json!({ "port": address.port() }));
+        while let Some(incoming) = endpoint.accept().await {
+            let host = host.clone();
+            let approval = approval.clone();
+            tokio::spawn(async move {
+                if let Ok(Ok(connection)) =
+                    tokio::time::timeout(Duration::from_secs(5), incoming).await
+                {
+                    let _ = host.serve(connection, approval).await;
+                }
+            });
+        }
+    });
+    0
+}
+
+/// Browse for up to timeout_ms milliseconds; events are "discovered" and "discovery_ended".
+///
+/// # Safety
+/// Handle must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_discover(handle: *const SraHandle, timeout_ms: u32) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let callbacks = handle.callbacks;
+    let identity = handle.identity.id();
+    handle.runtime.spawn(async move {
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let discovery = Discovery::new()?;
+            let browser = discovery.browse()?;
+            let mut found = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms.clamp(1, 10_000).into());
+            while let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
+                let Ok(peers) = browser.next(wait) else { break; };
+                for peer in peers {
+                    if peer.id != identity && !found.contains(&peer) { found.push(peer); }
+                }
+            }
+            Ok(found)
+        }).await;
+        match result {
+            Ok(Ok(peers)) => for peer in peers {
+                callbacks.event("discovered", json!({ "device": hex::encode(peer.id), "name": peer.name, "address": peer.address }));
+            },
+            Ok(Err(error)) => callbacks.error(error),
+            Err(error) => callbacks.error(error),
+        }
+        callbacks.event("discovery_ended", Value::Null);
+    });
+    0
+}
+
+/// Start a client connection to a discovered or pinned host; negotiate or prompt for pairing.
+///
+/// # Safety
+/// Handle must be live and strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_start_client(
+    handle: *const SraHandle,
+    address: *const c_char,
+    peer_hex: *const c_char,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(host) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
+        return -1;
+    };
+    let Some(address) = (unsafe { string(address) }).and_then(|v| v.parse::<SocketAddr>().ok())
+    else {
+        return -1;
+    };
+    let mut current = handle.client.lock().unwrap();
+    if current.as_ref().is_some_and(|sender| !sender.is_closed()) {
+        return -1;
+    }
+    let (tx, rx) = mpsc::channel(64);
+    *current = Some(tx);
+    let node = client::Node {
+        identity: handle.identity.clone(),
+        trust: handle.trust.clone(),
+        approval: handle.approval("client"),
+        callbacks: handle.callbacks,
+        address,
+        host,
+    };
+    handle.runtime.spawn(async move {
+        if let Err(error) = node.run(rx).await {
+            node.callbacks.error(error);
+        }
+    });
+    0
+}
+
+/// Approve only after the user matches both displayed six-digit codes.
+///
+/// # Safety
+/// Handle must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_pair_approve(
+    handle: *const SraHandle,
+    token: u64,
+    approved: bool,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let sender = handle.approval.pending.lock().unwrap().remove(&token);
+    if sender.is_some_and(|sender| sender.send(approved).is_ok()) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// # Safety
+/// Handle must be live and peer_hex a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_revoke_peer(handle: *const SraHandle, peer_hex: *const c_char) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
+        return -1;
+    };
+    if handle.trust.revoke(&peer).is_err() {
+        return -1;
+    }
+    if let Some(host) = handle.host.lock().unwrap().as_ref() {
+        host.set_policy(peer, PeerPolicy::default());
+    }
+    0
+}
+
+/// # Safety
+/// Handle must be live. All nonnull strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_set_peer_policy(
+    handle: *const SraHandle,
+    peer_hex: *const c_char,
+    policy_json: *const c_char,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
+        return -1;
+    };
+    let Some(policy) = (unsafe { string(policy_json) })
+        .and_then(|text| serde_json::from_str::<PeerPolicy>(text).ok())
+    else {
+        return -1;
+    };
+    let current = handle.host.lock().unwrap();
+    let Some(host) = current.as_ref() else {
+        return -1;
+    };
+    host.set_policy(peer, policy);
+    0
+}
+
+/// Emit "peer_policy" immediately on the calling thread.
+///
+/// # Safety
+/// Handle must be live and peer_hex a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_get_peer_policy(
+    handle: *const SraHandle,
+    peer_hex: *const c_char,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
+        return -1;
+    };
+    let Some(host) = handle.host.lock().unwrap().clone() else {
+        return -1;
+    };
+    handle.callbacks.event(
+        "peer_policy",
+        json!({ "device": hex::encode(peer), "policy": host.policy(&peer) }),
+    );
+    0
+}
+
+/// # Safety
+/// Handle must be live and command_json a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_client_send(
+    handle: *const SraHandle,
+    command_json: *const c_char,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(command) = (unsafe { string(command_json) })
+        .and_then(|text| serde_json::from_str::<client::Command>(text).ok())
+    else {
+        return -1;
+    };
+    if handle
+        .client
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|tx| tx.try_send(command).is_ok())
+    {
+        0
+    } else {
+        -1
+    }
+}

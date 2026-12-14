@@ -1,0 +1,127 @@
+use anyhow::{Context, Result, ensure};
+use sra_protocol::{Body, DeviceId, DevicePair};
+use sra_security::{Identity, Nonce, device_id, proof, random, sas, verify};
+
+use crate::{Approval, ApprovalRequest, Trust};
+
+pub(crate) async fn authenticate(
+    stream: &mut sra_transport::Stream,
+    identity: &Identity,
+    trust: &Trust,
+    expected_host: Option<sra_security::DeviceId>,
+    binding: &[u8; 32],
+    approve: Approval,
+    known_only: bool,
+) -> Result<sra_security::DeviceId> {
+    let is_host = expected_host.is_none();
+    let nonce: Nonce = random();
+    let key = identity.public_key();
+    let commitment = sra_security::commitment(binding, &key, &nonce, is_host);
+    stream
+        .tx
+        .send(Body::DevicePair(DevicePair {
+            commitment: commitment.to_vec(),
+            ..Default::default()
+        }))
+        .await?;
+    let Body::DevicePair(peer_commit) = stream.rx.receive().await? else {
+        anyhow::bail!("expected pairing commitment")
+    };
+    ensure!(
+        peer_commit.commitment.len() == 32,
+        "invalid pairing commitment"
+    );
+
+    stream
+        .tx
+        .send(Body::DevicePair(DevicePair {
+            device: Some(DeviceId {
+                value: identity.id().to_vec(),
+            }),
+            public_key: key.to_vec(),
+            nonce: nonce.to_vec(),
+            signature: identity.sign(&proof(binding, &nonce, is_host)).to_vec(),
+            ..Default::default()
+        }))
+        .await?;
+    let Body::DevicePair(peer) = stream.rx.receive().await? else {
+        anyhow::bail!("expected device identity")
+    };
+    let peer_key = peer
+        .public_key
+        .as_slice()
+        .try_into()
+        .context("invalid public key length")?;
+    let peer_nonce = peer
+        .nonce
+        .as_slice()
+        .try_into()
+        .context("invalid nonce length")?;
+    let peer_id = device_id(&peer_key);
+    ensure!(
+        peer.device.as_ref().is_some_and(|id| id.value == peer_id),
+        "identity mismatch"
+    );
+    ensure!(
+        expected_host.is_none_or(|expected| expected == peer_id),
+        "wrong host identity"
+    );
+    ensure!(
+        sra_security::commitment(binding, &peer_key, &peer_nonce, !is_host).as_slice()
+            == peer_commit.commitment,
+        "pairing commitment mismatch"
+    );
+    verify(
+        &peer_key,
+        &proof(binding, &peer_nonce, !is_host),
+        &peer.signature.as_slice().try_into()?,
+    )?;
+    ensure!(peer_id != identity.id(), "cannot connect to own identity");
+
+    let trusted = trust.contains(&peer_key);
+    stream
+        .tx
+        .send(Body::DevicePair(DevicePair {
+            known: Some(trusted),
+            known_only,
+            ..Default::default()
+        }))
+        .await?;
+    let Body::DevicePair(state) = stream.rx.receive().await? else {
+        anyhow::bail!("expected peer trust state")
+    };
+    let both_trusted = trusted && state.known.context("missing peer trust state")?;
+    ensure!(
+        both_trusted || !(known_only || state.known_only),
+        "reconnect requires paired trust"
+    );
+    let (client, host) = if is_host {
+        ((&peer_key, &peer_nonce), (&key, &nonce))
+    } else {
+        ((&key, &nonce), (&peer_key, &peer_nonce))
+    };
+    let approved = both_trusted
+        || approve(ApprovalRequest {
+            peer: peer_id,
+            code: sas(binding, client, host),
+        })
+        .await;
+    stream
+        .tx
+        .send(Body::DevicePair(DevicePair {
+            approved: Some(approved),
+            ..Default::default()
+        }))
+        .await?;
+    let Body::DevicePair(peer) = stream.rx.receive().await? else {
+        anyhow::bail!("expected pairing approval")
+    };
+    ensure!(
+        approved && peer.approved == Some(true),
+        "pairing was not approved"
+    );
+    if !trusted {
+        trust.approve(peer_key)?;
+    }
+    Ok(peer_id)
+}
