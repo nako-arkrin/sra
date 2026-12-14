@@ -101,6 +101,11 @@ final class CoreSession: ObservableObject {
 
     func start(role: DeviceRole?) {
         guard role != self.role || handle == nil else { return }
+        if let role, role.connects, self.role?.connects == true, let handle, let context {
+            self.role = role
+            if role.hosts { startHost(handle, context: context) } else { stopHost(handle) }
+            return
+        }
         pollTrust()
         stop()
         self.role = role
@@ -136,30 +141,7 @@ final class CoreSession: ObservableObject {
             self.context = context
             self.trust = trust
             publishPaired()
-            if role.hosts, let model {
-                hostBackend = MacHostBackend(model: model)
-                let result = sra_start_host(handle, 0, name, { context, op, opSize, body, bodySize, reply, replyContext in
-                    guard let context, let op, let body, opSize <= 128, bodySize <= 64 * 1024,
-                          !Thread.isMainThread else { return -1 }
-                    let eventContext = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
-                    let operation = String(decoding: UnsafeBufferPointer(start: op, count: Int(opSize)), as: UTF8.self)
-                    let request = Data(bytes: body, count: Int(bodySize))
-                    let response = PlatformResponse()
-                    Task { @MainActor in
-                        if let session = eventContext.session, session.generation == eventContext.generation {
-                            response.bytes = await session.hostBackend?.request(operation, body: request)
-                        }
-                        response.completed.signal()
-                    }
-                    response.completed.wait()
-                    guard let bytes = response.bytes else { return -1 }
-                    if bytes.isEmpty { return 0 }
-                    guard let reply else { return -1 }
-                    return bytes.withUnsafeBytes { reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count)) }
-                }, context)
-                guard result == 0 else { throw CoreError.failed }
-                updateHostPolicies()
-            }
+            if role.hosts { startHost(handle, context: context) }
             if role.connects { _ = sra_discover(handle, 1_500) }
             timer = Task { [weak self] in
                 while !Task.isCancelled {
@@ -173,6 +155,48 @@ final class CoreSession: ObservableObject {
             self.error = error.localizedDescription
             stop()
         }
+    }
+
+    private func startHost(_ handle: OpaquePointer, context: UnsafeMutableRawPointer) {
+        guard let model else { return }
+        hostBackend = MacHostBackend(model: model)
+        let result = sra_start_host(handle, 0, name, { context, op, opSize, body, bodySize, reply, replyContext in
+            guard let context, let op, let body, opSize <= 128, bodySize <= 64 * 1024,
+                  !Thread.isMainThread else { return -1 }
+            let eventContext = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
+            let operation = String(decoding: UnsafeBufferPointer(start: op, count: Int(opSize)), as: UTF8.self)
+            let request = Data(bytes: body, count: Int(bodySize))
+            let response = PlatformResponse()
+            Task { @MainActor in
+                if let session = eventContext.session, session.generation == eventContext.generation {
+                    response.bytes = await session.hostBackend?.request(operation, body: request)
+                }
+                response.completed.signal()
+            }
+            response.completed.wait()
+            guard let bytes = response.bytes else { return -1 }
+            if bytes.isEmpty { return 0 }
+            guard let reply else { return -1 }
+            return bytes.withUnsafeBytes { reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count)) }
+        }, context)
+        guard result == 0 else {
+            hostBackend = nil
+            error = CoreError.failed.localizedDescription
+            return
+        }
+        updateHostPolicies()
+    }
+
+    private func stopHost(_ handle: OpaquePointer) {
+        if let prompt, prompt.host { _ = sra_pair_approve(handle, prompt.id, false) }
+        for pending in promptQueue where pending.host { _ = sra_pair_approve(handle, pending.id, false) }
+        promptQueue.removeAll { $0.host }
+        if prompt?.host == true { prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst() }
+        _ = sra_stop_host(handle)
+        approvedHostPeers = [:]
+        hostBackend = nil
+        hosting = false
+        hostPeers = []
     }
 
     func pair(_ device: RemoteDevice) {
@@ -292,6 +316,8 @@ final class CoreSession: ObservableObject {
               let envelope = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
               let kind = envelope["event"] as? String else { return }
         let payload = envelope["data"] as? [String: Any] ?? [:]
+        if let hostGeneration = (payload["host_generation"] as? NSNumber)?.uint64Value,
+           hostGeneration != 0, hostGeneration != sra_host_generation(handle) { return }
         switch kind {
         case "host_started":
             hosting = true
