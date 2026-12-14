@@ -8,14 +8,16 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use sra_security::{DeviceId, Identity, device_id, verify};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
 const REGISTER: u8 = 1;
 const ROUTE: u8 = 2;
 const READY: u8 = 1;
 const HANDSHAKE: Duration = Duration::from_secs(3);
-const MAX_CONNECTIONS: usize = 128;
+const MAX_PENDING: usize = 16;
+const MAX_ACTIVE: usize = 128;
 const MAX_PACKET: usize = 65_507;
 
 #[derive(Clone, Copy)]
@@ -203,22 +205,42 @@ impl Drop for Registration {
 
 /// Serve opaque routes for operator-authorized device IDs, independent of SRA pairing.
 pub async fn serve(endpoint: Endpoint, allowed: HashSet<DeviceId>) {
+    serve_with_limits(endpoint, allowed, MAX_PENDING, MAX_ACTIVE).await;
+}
+
+async fn serve_with_limits(
+    endpoint: Endpoint,
+    allowed: HashSet<DeviceId>,
+    max_pending: usize,
+    max_active: usize,
+) {
     let allowed = Arc::new(allowed);
     let hosts = Hosts::default();
+    let pending = Arc::new(Semaphore::new(max_pending));
+    let active = Arc::new(Semaphore::new(max_active));
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break; };
-                if connections.len() >= MAX_CONNECTIONS {
+                let Ok(permit) = pending.clone().try_acquire_owned() else {
                     incoming.refuse();
                     continue;
-                }
+                };
                 let hosts = hosts.clone();
                 let allowed = allowed.clone();
+                let active = active.clone();
+                let deadline = Instant::now() + HANDSHAKE;
                 connections.spawn(async move {
-                    let connection = tokio::time::timeout(HANDSHAKE, incoming).await??;
-                    let result = serve_connection(&connection, hosts, &allowed).await;
+                    let connection = tokio::time::timeout_at(deadline, incoming).await??;
+                    let result = async {
+                        let (id, request, tx, rx) =
+                            tokio::time::timeout_at(deadline, authenticate(&connection, &allowed))
+                                .await??;
+                        let _active = active.try_acquire()?;
+                        drop(permit);
+                        serve_connection(&connection, hosts, id, request, tx, rx).await
+                    }.await;
                     connection.close(0u32.into(), b"relay request ended");
                     result
                 });
@@ -228,28 +250,34 @@ pub async fn serve(endpoint: Endpoint, allowed: HashSet<DeviceId>) {
     }
 }
 
+async fn authenticate(
+    connection: &Connection,
+    allowed: &HashSet<DeviceId>,
+) -> Result<(DeviceId, [u8; 33], SendStream, RecvStream)> {
+    let (tx, mut rx) = connection.accept_bi().await?;
+    let mut request = [0; 33];
+    let mut key = [0; 32];
+    let mut signature = [0; 64];
+    rx.read_exact(&mut request).await?;
+    rx.read_exact(&mut key).await?;
+    rx.read_exact(&mut signature).await?;
+    let id = device_id(&key);
+    ensure!(
+        allowed.contains(&id),
+        "device is not authorized by the relay operator"
+    );
+    verify(&key, &proof(connection, &request)?, &signature)?;
+    Ok((id, request, tx, rx))
+}
+
 async fn serve_connection(
     connection: &Connection,
     hosts: Hosts,
-    allowed: &HashSet<DeviceId>,
+    id: DeviceId,
+    request: [u8; 33],
+    mut tx: SendStream,
+    mut rx: RecvStream,
 ) -> Result<()> {
-    let (id, request, mut tx, mut rx) = tokio::time::timeout(HANDSHAKE, async {
-        let (tx, mut rx) = connection.accept_bi().await?;
-        let mut request = [0; 33];
-        let mut key = [0; 32];
-        let mut signature = [0; 64];
-        rx.read_exact(&mut request).await?;
-        rx.read_exact(&mut key).await?;
-        rx.read_exact(&mut signature).await?;
-        let id = device_id(&key);
-        ensure!(
-            allowed.contains(&id),
-            "device is not authorized by the relay operator"
-        );
-        verify(&key, &proof(connection, &request)?, &signature)?;
-        Ok::<_, anyhow::Error>((id, request, tx, rx))
-    })
-    .await??;
     let target: DeviceId = request[1..].try_into()?;
     match request[0] {
         REGISTER if target == [0; 32] => {
@@ -284,4 +312,47 @@ async fn serve_connection(
         _ => anyhow::bail!("invalid relay request"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_handshakes_do_not_use_authenticated_slots() -> Result<()> {
+        let local = (Ipv4Addr::LOCALHOST, 0).into();
+        let relay_key = Identity::generate();
+        let host = Identity::generate();
+        let other = Identity::generate();
+        let server = sra_transport::listen(local, &relay_key)?;
+        let relay = Relay {
+            address: server.local_addr()?,
+            id: relay_key.id(),
+        };
+        let server = tokio::spawn(serve_with_limits(
+            server,
+            [host.id(), other.id()].into(),
+            2,
+            1,
+        ));
+        let endpoint = sra_transport::client(local)?;
+        let connect = || sra_transport::connect(&endpoint, relay.address, relay.id);
+        let mut request = [0; 33];
+        request[0] = REGISTER;
+
+        let pending = connect().await?;
+        let (_registered_endpoint, registered, _tx, _rx) = relay.open(&host, request).await?;
+        assert!(relay.open(&other, request).await.is_err());
+
+        let second_pending = connect().await?;
+        assert!(tokio::time::timeout(HANDSHAKE, connect()).await?.is_err());
+        tokio::time::timeout(HANDSHAKE * 2, async {
+            pending.closed().await;
+            second_pending.closed().await;
+        })
+        .await?;
+        assert!(registered.close_reason().is_none());
+        server.abort();
+        Ok(())
+    }
 }
