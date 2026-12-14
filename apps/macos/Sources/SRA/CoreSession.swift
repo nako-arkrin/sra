@@ -83,8 +83,13 @@ final class CoreSession: ObservableObject {
     private var lastDisconnectedHost: String?
     private var role: DeviceRole?
     private var timer: Task<Void, Never>?
-    private var promptQueue: [PairingPrompt] = []
+    @Published private var promptQueue: [PairingPrompt] = []
     private var approvedHostPeers: [String: ContinuousClock.Instant] = [:]
+
+    var hasHostPairingRequest: Bool {
+        (prompt?.host == true && (prompt?.secondsRemaining() ?? 0) > 0)
+            || promptQueue.contains { $0.host && $0.secondsRemaining() > 0 }
+    }
 
     init(profile: String, name: String, defaults: UserDefaults) {
         self.profile = profile

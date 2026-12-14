@@ -76,11 +76,13 @@ struct SRAApp: App {
                 }
         }
 
-        MenuBarExtra("SRA Sharing", systemImage: "macwindow.on.rectangle", isInserted: .constant(keepRunning)) {
+        MenuBarExtra(isInserted: .constant(keepRunning)) {
             HostMenu(core: model.core, paused: sharingPaused) {
                 sharingPaused.toggle()
                 model.core.start(role: serviceRole)
             }
+        } label: {
+            HostMenuLabel(core: model.core)
         }
     }
 
@@ -100,6 +102,16 @@ final class SRAApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+private struct HostMenuLabel: View {
+    @ObservedObject var core: CoreSession
+
+    var body: some View {
+        let pending = core.hasHostPairingRequest
+        Image(systemName: pending ? "person.badge.plus" : "macwindow.on.rectangle")
+            .accessibilityLabel(pending ? Text("Pairing Request Pending") : Text("SRA Sharing"))
+    }
+}
+
 private struct HostMenu: View {
     @ObservedObject var core: CoreSession
     let paused: Bool
@@ -116,14 +128,19 @@ private struct HostMenu: View {
             }
         }
         Divider()
-        Button("Open SRA") {
-            openWindow(id: "launcher")
-            NSApp.activate()
+        if core.hasHostPairingRequest {
+            Button("Review Pairing Request", action: openLauncher)
         }
+        Button("Open SRA", action: openLauncher)
         Button(paused ? "Start Sharing" : "Stop Sharing", action: toggleSharing)
         Divider()
         Button("Quit SRA") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
+    }
+
+    private func openLauncher() {
+        openWindow(id: "launcher")
+        NSApp.activate()
     }
 }
 

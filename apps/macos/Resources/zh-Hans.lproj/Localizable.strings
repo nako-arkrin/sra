@@ -94,6 +94,8 @@
 "Waiting for permission or a network result" = "正在等待授权或网络检查结果";
 "Done" = "完成";
 "SRA Sharing" = "SRA 共享";
+"Pairing Request Pending" = "有待处理的配对请求";
+"Review Pairing Request" = "查看配对请求";
 "Sharing Stopped" = "已停止共享";
 "Sharing in Background" = "共享服务正在运行";
 "Sharing Offline" = "共享服务离线";
