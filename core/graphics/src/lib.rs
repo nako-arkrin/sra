@@ -6,10 +6,13 @@ use sra_protocol::{Compression, FrameUpdate, ScrollRect, Tile, VideoCodec, Video
 pub(crate) const TILE: u32 = 64;
 const MAX_PIXELS: usize = 4096 * 2160;
 const MAX_SCROLL_COPIES: usize = 8;
-const VIDEO_ENTER_RATIO: f32 = 0.30;
+const VIDEO_ENTER_RATIO: f32 = 0.25;
 const VIDEO_STAY_RATIO: f32 = 0.15;
+const VIDEO_MIN_TILES: usize = 4;
 const VIDEO_ENTER_STREAK: u32 = 3;
 const RECOVERY_QUIET_TICKS: u32 = 2;
+
+type VideoRect = (u32, u32, u32, u32);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Image {
@@ -140,65 +143,156 @@ fn encode_all_tiles(image: &Image, compression: Compression) -> Result<Vec<Tile>
     Ok(tiles)
 }
 
-/// Classify whether the changed tiles look like crisp text / flat UI (which must stay lossless)
+/// Classify whether a single tile looks like crisp text or flat UI (which must stay lossless)
 /// rather than continuous-tone video or rich animation.
-fn is_text_like(image: &Image, dirty_tiles: &[(u32, u32, u32, u32)]) -> bool {
-    if dirty_tiles.is_empty() {
-        return true;
-    }
-    let tile_step = (dirty_tiles.len() / 64).max(1);
-    let mut sampled_tiles = 0usize;
-    let mut high_diversity_tiles = 0usize;
+fn tile_is_text_like(image: &Image, tx: u32, ty: u32, tw: u32, th: u32) -> bool {
+    let stride = image.width as usize * 4;
+    let mut palette = [0u32; 25];
+    let mut unique = 0usize;
     let mut adjacent_pairs = 0u64;
     let mut flat_pairs = 0u64;
-    let stride = image.width as usize * 4;
-
-    for &(tx, ty, tw, th) in dirty_tiles.iter().step_by(tile_step) {
-        sampled_tiles += 1;
-        let mut palette = [0u32; 25];
-        let mut unique = 0usize;
-        let y_step = if th >= 16 { 2 } else { 1 };
-        let x_step = if tw >= 16 { 2 } else { 1 };
-        let mut y = ty;
-        while y < ty + th {
-            let row = y as usize * stride;
-            let mut prev_color = None;
-            let mut x = tx;
-            while x < tx + tw {
-                let idx = row + x as usize * 4;
-                // Quantize to 5 bits per RGB channel so subpixel noise doesn't look like video,
-                // while smooth video gradients still produce many distinct buckets.
-                let r = u32::from(image.rgba[idx] >> 3);
-                let g = u32::from(image.rgba[idx + 1] >> 3);
-                let b = u32::from(image.rgba[idx + 2] >> 3);
-                let color = (r << 10) | (g << 5) | b;
-                if let Some(prev) = prev_color {
-                    adjacent_pairs += 1;
-                    if prev == color {
-                        flat_pairs += 1;
-                    }
+    let y_step = if th >= 16 { 2 } else { 1 };
+    let x_step = if tw >= 16 { 2 } else { 1 };
+    let mut y = ty;
+    while y < ty + th {
+        let row = y as usize * stride;
+        let mut prev_color = None;
+        let mut x = tx;
+        while x < tx + tw {
+            let idx = row + x as usize * 4;
+            // Quantize to 5 bits per RGB channel so subpixel noise doesn't look like video,
+            // while smooth video gradients still produce many distinct buckets.
+            let r = u32::from(image.rgba[idx] >> 3);
+            let g = u32::from(image.rgba[idx + 1] >> 3);
+            let b = u32::from(image.rgba[idx + 2] >> 3);
+            let color = (r << 10) | (g << 5) | b;
+            if let Some(prev) = prev_color {
+                adjacent_pairs += 1;
+                if prev == color {
+                    flat_pairs += 1;
                 }
-                prev_color = Some(color);
-                if unique < palette.len() && !palette[..unique].contains(&color) {
-                    palette[unique] = color;
-                    unique += 1;
-                }
-                x += x_step;
             }
-            y += y_step;
+            prev_color = Some(color);
+            if unique < palette.len() && !palette[..unique].contains(&color) {
+                palette[unique] = color;
+                unique += 1;
+            }
+            x += x_step;
         }
-        if unique >= palette.len() {
-            high_diversity_tiles += 1;
-        }
+        y += y_step;
     }
 
-    let high_diversity_ratio = high_diversity_tiles as f32 / sampled_tiles.max(1) as f32;
     let flat_ratio = if adjacent_pairs == 0 {
         1.0
     } else {
         flat_pairs as f32 / adjacent_pairs as f32
     };
-    high_diversity_ratio < 0.35 && flat_ratio >= 0.55
+    unique < palette.len() || flat_ratio >= 0.55
+}
+
+fn rect_contains_tile(rect: VideoRect, x: u32, y: u32) -> bool {
+    x >= rect.0 && x < rect.0 + rect.2 && y >= rect.1 && y < rect.1 + rect.3
+}
+
+/// Detect a clean, tile-aligned rectangular video region inside `image`.
+/// Returns `None` (preferring lossless QOI) whenever the dynamic non-text tiles cannot be
+/// reliably partitioned without touching static or dynamic text/UI tiles.
+fn detect_video_region(
+    image: &Image,
+    dirty_coords: &[(u32, u32, u32, u32)],
+    total_tiles: usize,
+    min_ratio: f32,
+) -> Option<VideoRect> {
+    let mut video_count = 0usize;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+
+    for &(tx, ty, tw, th) in dirty_coords {
+        if !tile_is_text_like(image, tx, ty, tw, th) {
+            video_count += 1;
+            min_x = min_x.min(tx);
+            min_y = min_y.min(ty);
+            max_x = max_x.max(tx + tw);
+            max_y = max_y.max(ty + th);
+        }
+    }
+
+    if video_count < VIDEO_MIN_TILES || (video_count as f32 / total_tiles as f32) < min_ratio {
+        return None;
+    }
+
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    if width < TILE || height < TILE || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return None;
+    }
+
+    let bbox_cols = width.div_ceil(TILE) as usize;
+    let bbox_rows = height.div_ceil(TILE) as usize;
+    let bbox_tiles = bbox_cols * bbox_rows;
+    // Reject sparse or disconnected motion whose bounding box spans non-video space.
+    if video_count * 5 < bbox_tiles * 4 {
+        return None;
+    }
+
+    // Require every tile inside the candidate rectangle — including unchanged static tiles —
+    // to be non-text-like so static captions, controls, or overlaid text never enter lossy video.
+    for y in (min_y..max_y).step_by(TILE as usize) {
+        for x in (min_x..max_x).step_by(TILE as usize) {
+            let tw = TILE.min(max_x - x);
+            let th = TILE.min(max_y - y);
+            if tile_is_text_like(image, x, y, tw, th) {
+                return None;
+            }
+        }
+    }
+
+    Some((min_x, min_y, width, height))
+}
+
+fn crop_image(image: &Image, rect: VideoRect) -> Image {
+    let (x, y, width, height) = rect;
+    let rgba = tile_pixels(image, x, y, width, height);
+    Image {
+        width,
+        height,
+        rgba,
+    }
+}
+
+fn blit_image(target: &mut Image, source: &Image, x: u32, y: u32) {
+    let target_stride = target.width as usize * 4;
+    let source_stride = source.width as usize * 4;
+    for row in 0..source.height {
+        let dst = (y + row) as usize * target_stride + x as usize * 4;
+        let src = row as usize * source_stride;
+        target.rgba[dst..dst + source_stride]
+            .copy_from_slice(&source.rgba[src..src + source_stride]);
+    }
+}
+
+fn encode_rect_and_extra_tiles(
+    image: &Image,
+    rect: VideoRect,
+    extra_dirty: &[(u32, u32, u32, u32)],
+    compression: Compression,
+) -> Result<Vec<Tile>> {
+    let mut tiles = Vec::new();
+    for y in (rect.1..rect.1 + rect.3).step_by(TILE as usize) {
+        for x in (rect.0..rect.0 + rect.2).step_by(TILE as usize) {
+            let tw = TILE.min(rect.0 + rect.2 - x);
+            let th = TILE.min(rect.1 + rect.3 - y);
+            tiles.push(encode_tile(image, x, y, tw, th, compression)?);
+        }
+    }
+    for &(x, y, w, h) in extra_dirty {
+        if !rect_contains_tile(rect, x, y) {
+            tiles.push(encode_tile(image, x, y, w, h, compression)?);
+        }
+    }
+    Ok(tiles)
 }
 
 #[derive(Default)]
@@ -208,7 +302,8 @@ pub struct Encoder {
     mode: QualityMode,
     dynamic_streak: u32,
     quiet_streak: u32,
-    needs_lossless_recovery: bool,
+    lossy_region: Option<VideoRect>,
+    active_video_rect: Option<VideoRect>,
     force_video_keyframe: bool,
 }
 
@@ -218,7 +313,8 @@ impl Encoder {
         self.mode = QualityMode::Lossless;
         self.dynamic_streak = 0;
         self.quiet_streak = 0;
-        self.needs_lossless_recovery = false;
+        self.lossy_region = None;
+        self.active_video_rect = None;
         self.force_video_keyframe = true;
     }
 
@@ -227,7 +323,11 @@ impl Encoder {
     }
 
     pub fn needs_lossless_recovery(&self) -> bool {
-        self.needs_lossless_recovery
+        self.lossy_region.is_some()
+    }
+
+    pub fn active_video_rect(&self) -> Option<(u32, u32, u32, u32)> {
+        self.active_video_rect
     }
 
     pub fn update(
@@ -261,7 +361,8 @@ impl Encoder {
             self.mode = QualityMode::Lossless;
             self.dynamic_streak = 0;
             self.quiet_streak = 0;
-            self.needs_lossless_recovery = false;
+            self.lossy_region = None;
+            self.active_video_rect = None;
             self.force_video_keyframe = true;
             let tiles = encode_all_tiles(&image, compression)?;
             let frame = self.finish_frame(&image, true, tiles, Vec::new(), None)?;
@@ -286,15 +387,21 @@ impl Encoder {
 
         if dirty_coords.is_empty() {
             self.dynamic_streak = 0;
-            if self.needs_lossless_recovery {
+            if let Some(lossy_rect) = self.lossy_region {
                 self.quiet_streak += 1;
                 if self.quiet_streak >= RECOVERY_QUIET_TICKS {
-                    let tiles = encode_all_tiles(&image, compression)?;
+                    let full_window = lossy_rect == (0, 0, image.width, image.height);
+                    let tiles = if full_window {
+                        encode_all_tiles(&image, compression)?
+                    } else {
+                        encode_rect_and_extra_tiles(&image, lossy_rect, &[], compression)?
+                    };
                     self.mode = QualityMode::Lossless;
-                    self.needs_lossless_recovery = false;
+                    self.lossy_region = None;
+                    self.active_video_rect = None;
                     self.quiet_streak = 0;
                     self.force_video_keyframe = true;
-                    let frame = self.finish_frame(&image, true, tiles, Vec::new(), None)?;
+                    let frame = self.finish_frame(&image, full_window, tiles, Vec::new(), None)?;
                     return Ok(Some(frame));
                 }
             }
@@ -304,7 +411,7 @@ impl Encoder {
         self.quiet_streak = 0;
 
         // 1. Try scroll acceleration when we have a lossless baseline.
-        if !self.needs_lossless_recovery
+        if self.lossy_region.is_none()
             && let Some(copy) = scroll::detect_scroll(previous, &image, dirty_coords.len())
         {
             let mut tiles = Vec::new();
@@ -325,64 +432,113 @@ impl Encoder {
             return Ok(Some(frame));
         }
 
-        // 2. Check whether sustained non-text dynamic content should use hardware video encoding.
-        let changed_ratio = dirty_coords.len() as f32 / total_tiles as f32;
-        let text_like = is_text_like(&image, &dirty_coords);
-        let should_use_video = if video.is_some() && !text_like {
+        // 2. Partition sustained non-text dynamic tiles into a clean video rectangle.
+        // Whenever the window cannot be cleanly partitioned without touching text/UI tiles,
+        // `detect_video_region` returns `None` and we stay on lossless QOI.
+        let min_ratio = if self.mode == QualityMode::Video {
+            VIDEO_STAY_RATIO
+        } else {
+            VIDEO_ENTER_RATIO
+        };
+        let candidate_rect =
+            video.and_then(|_| detect_video_region(&image, &dirty_coords, total_tiles, min_ratio));
+        let video_rect = if let Some(rect) = candidate_rect {
             if self.mode == QualityMode::Video {
-                if changed_ratio >= VIDEO_STAY_RATIO {
-                    true
-                } else {
-                    self.dynamic_streak = 0;
-                    false
-                }
-            } else if changed_ratio >= VIDEO_ENTER_RATIO {
-                self.dynamic_streak = self.dynamic_streak.saturating_add(1);
-                self.dynamic_streak >= VIDEO_ENTER_STREAK
+                Some(rect)
             } else {
-                self.dynamic_streak = 0;
-                false
+                self.dynamic_streak = self.dynamic_streak.saturating_add(1);
+                if self.dynamic_streak >= VIDEO_ENTER_STREAK {
+                    Some(rect)
+                } else {
+                    None
+                }
             }
         } else {
             self.dynamic_streak = 0;
-            false
+            None
         };
 
-        if should_use_video
+        if let Some(rect @ (vx, vy, vw, vh)) = video_rect
             && let Some(video_encoder) = video
-            && let Ok(encoded) = video_encoder.encode(
-                window,
-                &image,
-                self.force_video_keyframe || self.mode != QualityMode::Video,
-            )
-            && !encoded.data.is_empty()
-            && encoded.codec != VideoCodec::Unspecified
         {
-            self.mode = QualityMode::Video;
-            self.needs_lossless_recovery = true;
-            self.force_video_keyframe = false;
-            let video_frame = VideoFrame {
-                codec: encoded.codec as i32,
-                keyframe: encoded.keyframe,
-                data: encoded.data,
+            let rect_changed = self.active_video_rect != Some(rect);
+            if rect_changed && self.active_video_rect.is_some() {
+                video_encoder.reset(window);
+            }
+            let force_keyframe =
+                self.force_video_keyframe || self.mode != QualityMode::Video || rect_changed;
+            let full_window = rect == (0, 0, image.width, image.height);
+            let encoded = if full_window {
+                video_encoder.encode(window, &image, force_keyframe)
+            } else {
+                let cropped = crop_image(&image, rect);
+                video_encoder.encode(window, &cropped, force_keyframe)
             };
-            let frame = self.finish_frame(
-                &image,
-                encoded.keyframe,
-                Vec::new(),
-                Vec::new(),
-                Some(video_frame),
-            )?;
-            self.previous = Some(image);
-            return Ok(Some(frame));
+            if let Ok(encoded) = encoded
+                && !encoded.data.is_empty()
+                && encoded.codec != VideoCodec::Unspecified
+            {
+                let mut tiles = Vec::new();
+                if let Some(old_rect) = self.lossy_region
+                    && old_rect != rect
+                {
+                    for y in (old_rect.1..old_rect.1 + old_rect.3).step_by(TILE as usize) {
+                        for x in (old_rect.0..old_rect.0 + old_rect.2).step_by(TILE as usize) {
+                            if !rect_contains_tile(rect, x, y) {
+                                let tw = TILE.min(old_rect.0 + old_rect.2 - x);
+                                let th = TILE.min(old_rect.1 + old_rect.3 - y);
+                                tiles.push(encode_tile(&image, x, y, tw, th, compression)?);
+                            }
+                        }
+                    }
+                }
+                for &(x, y, w, h) in &dirty_coords {
+                    let already_covered = self.lossy_region.is_some_and(|old_rect| {
+                        old_rect != rect && rect_contains_tile(old_rect, x, y)
+                    });
+                    if !rect_contains_tile(rect, x, y) && !already_covered {
+                        tiles.push(encode_tile(&image, x, y, w, h, compression)?);
+                    }
+                }
+
+                self.mode = QualityMode::Video;
+                self.lossy_region = Some(rect);
+                self.active_video_rect = Some(rect);
+                self.force_video_keyframe = false;
+                let video_frame = VideoFrame {
+                    codec: encoded.codec as i32,
+                    keyframe: encoded.keyframe,
+                    data: encoded.data,
+                    x: vx,
+                    y: vy,
+                    width: vw,
+                    height: vh,
+                };
+                let frame = self.finish_frame(
+                    &image,
+                    full_window && tiles.is_empty() && encoded.keyframe,
+                    tiles,
+                    Vec::new(),
+                    Some(video_frame),
+                )?;
+                self.previous = Some(image);
+                return Ok(Some(frame));
+            }
         }
 
-        // 3. Lossless path (either full recovery after video, or incremental dirty tiles).
-        let (full, tiles) = if self.needs_lossless_recovery {
-            self.needs_lossless_recovery = false;
+        // 3. Lossless path (either lossless recovery for the previously lossy region, or dirty tiles).
+        let (full, tiles) = if let Some(lossy_rect) = self.lossy_region.take() {
+            self.active_video_rect = None;
             self.force_video_keyframe = true;
             self.dynamic_streak = 0;
-            (true, encode_all_tiles(&image, compression)?)
+            if lossy_rect == (0, 0, image.width, image.height) {
+                (true, encode_all_tiles(&image, compression)?)
+            } else {
+                (
+                    false,
+                    encode_rect_and_extra_tiles(&image, lossy_rect, &dirty_coords, compression)?,
+                )
+            }
         } else {
             let mut tiles = Vec::with_capacity(dirty_coords.len());
             for (x, y, width, height) in dirty_coords {
@@ -432,7 +588,81 @@ pub enum FrameStatus {
 pub struct Decoder {
     image: Option<Image>,
     number: u64,
-    in_video: bool,
+    video_rect: Option<VideoRect>,
+}
+
+fn validate_video_rect(frame: &FrameUpdate, video: &VideoFrame) -> Result<VideoRect> {
+    let rect = if video.x == 0 && video.y == 0 && video.width == 0 && video.height == 0 {
+        (0, 0, frame.width, frame.height)
+    } else {
+        (video.x, video.y, video.width, video.height)
+    };
+    let (vx, vy, vw, vh) = rect;
+    ensure!(
+        vx < frame.width
+            && vy < frame.height
+            && vw > 0
+            && vh > 0
+            && vx % TILE == 0
+            && vy % TILE == 0
+            && vx.checked_add(vw).is_some_and(|end| end <= frame.width)
+            && vy.checked_add(vh).is_some_and(|end| end <= frame.height)
+            && (vw % TILE == 0 || vx + vw == frame.width)
+            && (vh % TILE == 0 || vy + vh == frame.height),
+        "invalid video region bounds"
+    );
+    Ok(rect)
+}
+
+fn apply_tiles(image: &mut Image, frame: &FrameUpdate) -> Result<()> {
+    let columns = frame.width.div_ceil(TILE);
+    let rows = frame.height.div_ceil(TILE);
+    let mut seen = vec![false; (columns * rows) as usize];
+    for tile in &frame.tiles {
+        ensure!(
+            tile.x < frame.width
+                && tile.y < frame.height
+                && tile.x % TILE == 0
+                && tile.y % TILE == 0
+                && tile.width == TILE.min(frame.width - tile.x)
+                && tile.height == TILE.min(frame.height - tile.y),
+            "invalid tile bounds"
+        );
+        let index = ((tile.y / TILE) * columns + tile.x / TILE) as usize;
+        ensure!(!std::mem::replace(&mut seen[index], true), "duplicate tile");
+        let qoi_size = tile.qoi_size as usize;
+        ensure!(
+            (22..=(tile.width * tile.height * 5 + 22) as usize).contains(&qoi_size),
+            "invalid QOI size"
+        );
+        let data = match Compression::try_from(tile.compression)? {
+            Compression::None => {
+                ensure!(tile.qoi.len() == qoi_size, "incorrect QOI size");
+                tile.qoi.clone()
+            }
+            Compression::Lz4Block => lz4_flex::block::decompress(&tile.qoi, qoi_size)?,
+            Compression::Zstandard => zstd::bulk::decompress(&tile.qoi, qoi_size)?,
+        };
+        ensure!(data.len() == qoi_size, "incorrect expanded QOI size");
+        let mut decoder = qoi::Decoder::new(&data)?.with_channels(qoi::Channels::Rgba);
+        let header = decoder.header();
+        ensure!(
+            header.width == tile.width && header.height == tile.height,
+            "QOI dimensions mismatch"
+        );
+        let pixels = decoder.decode_to_vec()?;
+        for row in 0..tile.height {
+            let target = (((tile.y + row) * frame.width + tile.x) * 4) as usize;
+            let source = (row * tile.width * 4) as usize;
+            let count = (tile.width * 4) as usize;
+            image.rgba[target..target + count].copy_from_slice(&pixels[source..source + count]);
+        }
+    }
+    ensure!(
+        !frame.full || seen.iter().all(|tile| *tile),
+        "incomplete full frame"
+    );
+    Ok(())
 }
 
 impl Decoder {
@@ -457,8 +687,8 @@ impl Decoder {
 
         if let Some(video) = &frame.video {
             ensure!(
-                frame.tiles.is_empty() && frame.copies.is_empty(),
-                "video frame must not include tiles or scroll copies"
+                frame.copies.is_empty(),
+                "video frame must not include scroll copies"
             );
             ensure!(
                 !video.data.is_empty()
@@ -466,28 +696,39 @@ impl Decoder {
                         .is_ok_and(|codec| codec != VideoCodec::Unspecified),
                 "invalid video frame"
             );
+            let rect @ (vx, vy, vw, vh) = validate_video_rect(frame, video)?;
             let decoder = video_decoder.context("received video frame without a video decoder")?;
-            if !video.keyframe {
-                let contiguous = self.in_video
-                    && self.number.checked_add(1) == Some(frame.number)
-                    && self
-                        .image
-                        .as_ref()
-                        .is_some_and(|img| img.width == frame.width && img.height == frame.height);
-                if !contiguous {
-                    return Ok(FrameStatus::Resync);
-                }
+            let full_window_video =
+                rect == (0, 0, frame.width, frame.height) && frame.tiles.is_empty();
+            let contiguous_frame = self.number.checked_add(1) == Some(frame.number)
+                && self
+                    .image
+                    .as_ref()
+                    .is_some_and(|img| img.width == frame.width && img.height == frame.height);
+            if !video.keyframe && !(contiguous_frame && self.video_rect == Some(rect)) {
+                return Ok(FrameStatus::Resync);
             }
-            let decoded = decoder.decode(window, frame.width, frame.height, video)?;
+            if !full_window_video && !contiguous_frame {
+                return Ok(FrameStatus::Resync);
+            }
+            let decoded = decoder.decode(window, vw, vh, video)?;
+            let video_size = image_len(vw, vh)?;
             ensure!(
-                decoded.width == frame.width
-                    && decoded.height == frame.height
-                    && decoded.rgba.len() == size,
+                decoded.width == vw && decoded.height == vh && decoded.rgba.len() == video_size,
                 "decoded video dimensions mismatch"
             );
-            self.image = Some(decoded);
+            if full_window_video {
+                self.image = Some(decoded);
+            } else {
+                let mut next = self.image.as_ref().unwrap().clone();
+                blit_image(&mut next, &decoded, vx, vy);
+                if !frame.tiles.is_empty() {
+                    apply_tiles(&mut next, frame)?;
+                }
+                self.image = Some(next);
+            }
             self.number = frame.number;
-            self.in_video = true;
+            self.video_rect = Some(rect);
             return Ok(FrameStatus::Applied);
         }
 
@@ -506,7 +747,7 @@ impl Decoder {
                 height: frame.height,
                 rgba: vec![0; size],
             }
-        } else if !self.in_video
+        } else if (self.video_rect.is_none() || frame.copies.is_empty())
             && let Some(previous) = self.image.as_ref().filter(|image| {
                 self.number.checked_add(1) == Some(frame.number)
                     && image.width == frame.width
@@ -522,56 +763,10 @@ impl Decoder {
             return Ok(FrameStatus::Resync);
         };
 
-        let columns = frame.width.div_ceil(TILE);
-        let rows = frame.height.div_ceil(TILE);
-        let mut seen = vec![false; (columns * rows) as usize];
-        for tile in &frame.tiles {
-            ensure!(
-                tile.x < frame.width
-                    && tile.y < frame.height
-                    && tile.x % TILE == 0
-                    && tile.y % TILE == 0
-                    && tile.width == TILE.min(frame.width - tile.x)
-                    && tile.height == TILE.min(frame.height - tile.y),
-                "invalid tile bounds"
-            );
-            let index = ((tile.y / TILE) * columns + tile.x / TILE) as usize;
-            ensure!(!std::mem::replace(&mut seen[index], true), "duplicate tile");
-            let qoi_size = tile.qoi_size as usize;
-            ensure!(
-                (22..=(tile.width * tile.height * 5 + 22) as usize).contains(&qoi_size),
-                "invalid QOI size"
-            );
-            let data = match Compression::try_from(tile.compression)? {
-                Compression::None => {
-                    ensure!(tile.qoi.len() == qoi_size, "incorrect QOI size");
-                    tile.qoi.clone()
-                }
-                Compression::Lz4Block => lz4_flex::block::decompress(&tile.qoi, qoi_size)?,
-                Compression::Zstandard => zstd::bulk::decompress(&tile.qoi, qoi_size)?,
-            };
-            ensure!(data.len() == qoi_size, "incorrect expanded QOI size");
-            let mut decoder = qoi::Decoder::new(&data)?.with_channels(qoi::Channels::Rgba);
-            let header = decoder.header();
-            ensure!(
-                header.width == tile.width && header.height == tile.height,
-                "QOI dimensions mismatch"
-            );
-            let pixels = decoder.decode_to_vec()?;
-            for row in 0..tile.height {
-                let target = (((tile.y + row) * frame.width + tile.x) * 4) as usize;
-                let source = (row * tile.width * 4) as usize;
-                let count = (tile.width * 4) as usize;
-                image.rgba[target..target + count].copy_from_slice(&pixels[source..source + count]);
-            }
-        }
-        ensure!(
-            !frame.full || seen.iter().all(|tile| *tile),
-            "incomplete full frame"
-        );
+        apply_tiles(&mut image, frame)?;
         self.image = Some(image);
         self.number = frame.number;
-        self.in_video = false;
+        self.video_rect = None;
         Ok(FrameStatus::Applied)
     }
 }
@@ -955,6 +1150,7 @@ mod tests {
                 codec: VideoCodec::H264 as i32,
                 keyframe: false,
                 data: vec![1, 2, 3],
+                ..VideoFrame::default()
             }),
             ..FrameUpdate::default()
         };
@@ -1011,6 +1207,159 @@ mod tests {
             FrameStatus::Applied
         );
         assert_eq!(decoder.image(), Some(&small_motion));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_window_keeps_static_and_live_text_pixel_exact_during_sustained_video() -> Result<()> {
+        let codec = TestVideoCodec::new();
+        let mut encoder = Encoder::default();
+        let mut decoder = Decoder::default();
+
+        let width = 512u32;
+        let height = 256u32;
+        let make_mixed = |video_phase: u32, sidebar_page: u32| -> Image {
+            let mut img = text_document(width, height, 0);
+            // Distinct crisp sidebar text on the right half (x: 256..512, y: 64..256).
+            let sidebar = text_document(256, 192, sidebar_page * 96);
+            blit_image(&mut img, &sidebar, 256, 64);
+            // Embedded continuous-tone video on the bottom-left (x: 0..256, y: 64..256).
+            let video = rich_video_frame(256, 192, video_phase);
+            blit_image(&mut img, &video, 0, 64);
+            img
+        };
+
+        let assert_text_regions_pixel_exact = |expected: &Image, actual: &Image, frame_idx: u32| {
+            // Top toolbar/text bar: y in 0..64, full width.
+            assert_eq!(
+                tile_pixels(actual, 0, 0, width, 64),
+                tile_pixels(expected, 0, 0, width, 64),
+                "top static text/toolbar lost pixels during video frame {frame_idx}"
+            );
+            // Right sidebar text/UI beside the playing video: x in 256..512, y in 64..256.
+            assert_eq!(
+                tile_pixels(actual, 256, 64, 256, 192),
+                tile_pixels(expected, 256, 64, 256, 192),
+                "sidebar text/UI beside video lost pixels during video frame {frame_idx}"
+            );
+        };
+
+        // Frame 0: full lossless baseline.
+        let base = make_mixed(0, 0);
+        let full = encoder
+            .update_adaptive(11, base.clone(), Compression::Lz4Block, Some(&codec))?
+            .unwrap();
+        assert_eq!(
+            decoder.apply_with_video(11, &full, Some(&codec))?,
+            FrameStatus::Applied
+        );
+        assert_eq!(decoder.image(), Some(&base));
+
+        // Frames 1..=2: burst protection stays lossless.
+        for phase in 1..=2 {
+            let img = make_mixed(phase, 0);
+            let frame = encoder
+                .update_adaptive(11, img.clone(), Compression::Lz4Block, Some(&codec))?
+                .unwrap();
+            assert!(frame.video.is_none());
+            assert_eq!(
+                decoder.apply_with_video(11, &frame, Some(&codec))?,
+                FrameStatus::Applied
+            );
+            assert_eq!(decoder.image(), Some(&img));
+        }
+
+        // Frames 3..=6: sustained video enters sub-rect hardware video while text stays pixel-exact!
+        let mut last = base;
+        for phase in 3..=6 {
+            // On frame 5, also update the sidebar text live while video continues playing.
+            let sidebar_page = if phase >= 5 { 1 } else { 0 };
+            let img = make_mixed(phase, sidebar_page);
+            let frame = encoder
+                .update_adaptive(11, img.clone(), Compression::Lz4Block, Some(&codec))?
+                .unwrap();
+            assert_eq!(encoder.mode(), QualityMode::Video);
+            assert_eq!(encoder.active_video_rect(), Some((0, 64, 256, 192)));
+            let v = frame.video.as_ref().expect("expected sub-rect video frame");
+            assert_eq!((v.x, v.y, v.width, v.height), (0, 64, 256, 192));
+            assert_eq!(v.keyframe, phase == 3);
+            if phase == 5 {
+                assert!(
+                    !frame.tiles.is_empty(),
+                    "live sidebar text change must accompany video frame as lossless tiles"
+                );
+            } else {
+                assert!(frame.tiles.is_empty());
+            }
+            assert_eq!(
+                decoder.apply_with_video(11, &frame, Some(&codec))?,
+                FrameStatus::Applied
+            );
+            let rendered = decoder.image().unwrap();
+            // Confirm video region actually went through the lossy video codec.
+            assert_ne!(
+                tile_pixels(rendered, 0, 64, 256, 192),
+                tile_pixels(&img, 0, 64, 256, 192)
+            );
+            // Confirm BOTH static top bar and static/live sidebar text are 100% pixel-exact!
+            assert_text_regions_pixel_exact(&img, rendered, phase);
+            last = img;
+        }
+
+        // After 2 quiet ticks, only the video sub-rect recovers losslessly (12 tiles, not full 32).
+        assert!(
+            encoder
+                .update_adaptive(11, last.clone(), Compression::Lz4Block, Some(&codec))?
+                .is_none()
+        );
+        let recovery = encoder
+            .update_adaptive(11, last.clone(), Compression::Lz4Block, Some(&codec))?
+            .unwrap();
+        assert!(!recovery.full);
+        assert!(recovery.video.is_none());
+        assert_eq!(recovery.tiles.len(), 12);
+        assert_eq!(
+            decoder.apply_with_video(11, &recovery, Some(&codec))?,
+            FrameStatus::Applied
+        );
+        assert_eq!(decoder.image(), Some(&last));
+        Ok(())
+    }
+
+    #[test]
+    fn unpartitionable_mixed_window_falls_back_to_lossless() -> Result<()> {
+        let codec = TestVideoCodec::new();
+        let mut encoder = Encoder::default();
+        let mut decoder = Decoder::default();
+
+        // 512x256 window with two video columns (left & right) separated by a static text column
+        // in the middle (x: 192..320) — single video bbox would cover the text column!
+        let make_interleaved = |phase: u32| -> Image {
+            let mut img = text_document(512, 256, 0);
+            let left = rich_video_frame(192, 256, phase);
+            let right = rich_video_frame(192, 256, phase + 10);
+            blit_image(&mut img, &left, 0, 0);
+            blit_image(&mut img, &right, 320, 0);
+            img
+        };
+
+        for phase in 0..=5 {
+            let img = make_interleaved(phase);
+            let frame = encoder
+                .update_adaptive(12, img.clone(), Compression::Lz4Block, Some(&codec))?
+                .unwrap();
+            assert!(
+                frame.video.is_none(),
+                "unpartitionable video+text window must stay lossless on frame {phase}"
+            );
+            assert_eq!(encoder.mode(), QualityMode::Lossless);
+            assert_eq!(
+                decoder.apply_with_video(12, &frame, Some(&codec))?,
+                FrameStatus::Applied
+            );
+            assert_eq!(decoder.image(), Some(&img));
+        }
+        assert_eq!(codec.encodes.load(Ordering::Relaxed), 0);
         Ok(())
     }
 }
