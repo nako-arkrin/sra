@@ -12,7 +12,7 @@ pub(crate) async fn authenticate(
     connection: &quinn::Connection,
     approve: Option<Approval>,
     epoch: u64,
-) -> Result<sra_security::DeviceId> {
+) -> Result<(sra_security::DeviceId, bool)> {
     let is_host = expected_host.is_none();
     let binding = &sra_transport::binding(connection)?;
     let known_only = approve.is_none();
@@ -145,7 +145,7 @@ pub(crate) async fn authenticate(
             };
             ensure!(peer.approved == Some(true), "pairing was not approved");
             attempt.finish()?;
-            Ok(peer_id)
+            Ok((peer_id, both_trusted))
         } => result,
     }
 }
