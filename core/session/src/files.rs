@@ -98,7 +98,7 @@ impl FileStaging {
             let drop_y = validate_coord(chunk.drop_y)?;
             let dir = self.root.join(transfer_id.to_string());
             create_private_dir(&self.root)?;
-            create_private_dir(&dir)?;
+            create_private_dir_exclusive(&dir).context("duplicate_transfer_id")?;
             let path = dir.join(&name);
             let file = OpenOptions::new()
                 .write(true)
@@ -187,8 +187,16 @@ impl FileStaging {
         }
     }
 
-    pub(crate) fn remove_completed(&self, transfer_id: u64) {
-        let _ = fs::remove_dir_all(self.root.join(transfer_id.to_string()));
+    pub(crate) fn remove_completed(&self, path: &str) {
+        let path = Path::new(path);
+        let _ = fs::remove_file(path);
+        if let Some(parent) = path.parent()
+            && parent.starts_with(&self.root)
+            && parent != self.root
+        {
+            let _ = fs::remove_dir(parent);
+        }
+        let _ = fs::remove_dir(&self.root);
     }
 }
 
@@ -197,7 +205,7 @@ impl Drop for FileStaging {
         for (_, pending) in std::mem::take(&mut self.in_progress) {
             pending.cleanup();
         }
-        let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir(&self.root);
     }
 }
 
@@ -211,6 +219,16 @@ fn validate_coord(value: Option<f64>) -> Result<Option<f64>> {
 
 fn create_private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn create_private_dir_exclusive(path: &Path) -> Result<()> {
+    fs::create_dir(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
