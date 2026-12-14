@@ -16,10 +16,7 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
     ensure!(!raw.is_empty(), "empty filename");
     ensure!(raw.len() <= MAX_FILENAME_BYTES, "filename too long");
     ensure!(raw != "." && raw != "..", "invalid filename");
-    ensure!(
-        !raw.chars().all(|c| c.is_whitespace()),
-        "blank filename"
-    );
+    ensure!(!raw.chars().all(|c| c.is_whitespace()), "blank filename");
     ensure!(
         !raw.contains('/')
             && !raw.contains('\\')
@@ -220,7 +217,10 @@ mod tests {
     #[test]
     fn sanitize_filename_rejects_traversal_and_control_chars() {
         assert_eq!(sanitize_filename("report.pdf").unwrap(), "report.pdf");
-        assert_eq!(sanitize_filename("My Notes 2026.md").unwrap(), "My Notes 2026.md");
+        assert_eq!(
+            sanitize_filename("My Notes 2026.md").unwrap(),
+            "My Notes 2026.md"
+        );
         assert!(sanitize_filename("").is_err());
         assert!(sanitize_filename("   ").is_err());
         assert!(sanitize_filename(".").is_err());
@@ -255,7 +255,11 @@ mod tests {
             drop_y: None,
             action: sra_protocol::FileTransferAction::OpenWithApp as i32,
         };
-        assert!(staging.accept_chunk(&first, app.clone(), FileAction::OpenWithApp)?.is_none());
+        assert!(
+            staging
+                .accept_chunk(&first, app.clone(), FileAction::OpenWithApp)?
+                .is_none()
+        );
         let second = FileTransfer {
             offset: 6,
             data: b"world".to_vec(),
@@ -282,14 +286,22 @@ mod tests {
             drop_y: None,
             action: sra_protocol::FileTransferAction::OpenWithApp as i32,
         };
-        assert!(staging.accept_chunk(&bad_first, app.clone(), FileAction::OpenWithApp)?.is_none());
+        assert!(
+            staging
+                .accept_chunk(&bad_first, app.clone(), FileAction::OpenWithApp)?
+                .is_none()
+        );
         let bad_second = FileTransfer {
             offset: 99,
             data: b"x".to_vec(),
             complete: true,
             ..bad_first
         };
-        assert!(staging.accept_chunk(&bad_second, app, FileAction::OpenWithApp).is_err());
+        assert!(
+            staging
+                .accept_chunk(&bad_second, app, FileAction::OpenWithApp)
+                .is_err()
+        );
         assert!(!staging.root.join("2").join("broken.txt").exists());
         let _ = fs::remove_dir_all(&staging.root);
         Ok(())

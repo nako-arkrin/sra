@@ -28,12 +28,24 @@ use crate::Callbacks;
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum Command {
     ListApps,
-    Launch { app: String },
-    Minimize { window: u64 },
-    Restore { window: u64 },
-    Focus { window: u64 },
-    Input { event: InputEvent },
-    Clipboard { text: String },
+    Launch {
+        app: String,
+    },
+    Minimize {
+        window: u64,
+    },
+    Restore {
+        window: u64,
+    },
+    Focus {
+        window: u64,
+    },
+    Input {
+        event: InputEvent,
+    },
+    Clipboard {
+        text: String,
+    },
     SendFile {
         transfer_id: u64,
         path: String,
@@ -361,8 +373,8 @@ impl Node {
             _ => anyhow::bail!("invalid_file_action"),
         };
         let path_ref = Path::new(path);
-        let metadata = std::fs::metadata(path_ref)
-            .map_err(|_| anyhow::anyhow!("file_not_readable"))?;
+        let metadata =
+            std::fs::metadata(path_ref).map_err(|_| anyhow::anyhow!("file_not_readable"))?;
         ensure!(metadata.is_file(), "not_a_regular_file");
         let total_size = metadata.len();
         ensure!(total_size <= MAX_FILE_SIZE, "file_too_large");
