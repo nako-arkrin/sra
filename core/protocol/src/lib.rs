@@ -4,6 +4,18 @@ use thiserror::Error;
 include!(concat!(env!("OUT_DIR"), "/sra.v1.rs"));
 
 pub use envelope::Body;
+impl InputEvent {
+    pub fn requires_window_context(&self) -> bool {
+        matches!(
+            self.event,
+            Some(
+                input_event::Event::Text(_)
+                    | input_event::Event::TextInsert(_)
+                    | input_event::Event::MenuAction(_)
+            )
+        )
+    }
+}
 pub const VERSION: u32 = 1;
 pub const MAX_MESSAGE: usize = 48 * 1024 * 1024;
 
@@ -89,6 +101,64 @@ pub fn negotiate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_and_ime_messages_round_trip() {
+        let window = Some(WindowId { value: 42 });
+        let action = input_event::Event::MenuAction("a".repeat(64));
+        let bodies = [
+            Body::WindowContextRequest(WindowRef { window }),
+            Body::WindowContextRefresh(WindowContextRefresh {
+                window,
+                request_id: "refresh".into(),
+            }),
+            Body::WindowContext(WindowContext {
+                window,
+                menus: vec![MenuItem {
+                    title: "Edit".into(),
+                    children: vec![MenuItem {
+                        id: "a".repeat(64),
+                        title: "Paste".into(),
+                        enabled: true,
+                        checked: true,
+                        shortcut: "v".into(),
+                        modifiers: 8,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                caret: Some(Caret {
+                    x: 0.1,
+                    y: 0.5,
+                    width: 0.01,
+                    height: 0.03,
+                }),
+                editable_text: true,
+                request_id: Some("refresh".into()),
+            }),
+            Body::InputEvent(InputEvent {
+                window,
+                modifiers: 0,
+                event: Some(action),
+            }),
+            Body::InputEvent(InputEvent {
+                window,
+                modifiers: 0,
+                event: Some(input_event::Event::TextInsert(TextInsert {
+                    text: "中文🦊".into(),
+                    mac_key_code: Some(36),
+                })),
+            }),
+        ];
+        for body in bodies {
+            let message = Envelope {
+                sequence: 1,
+                body: Some(body),
+            };
+            let frame = encode(&message).unwrap();
+            assert_eq!(decode(&frame[4..]).unwrap(), message);
+        }
+    }
 
     #[test]
     fn framing_and_negotiation() {

@@ -4,6 +4,176 @@ import XCTest
 @testable import SRA
 
 final class RemoteProxyTests: XCTestCase {
+    @MainActor
+    func testMenuActionCanRaiseButRequiresConfirmedWindowFocus() {
+        XCTAssertTrue(MacHostBackend.canRaiseForInput(.init(menuAction: "item"), previousButtons: 0))
+        XCTAssertFalse(MacHostBackend.canRaiseForInput(.init(key: .init(usage: 4, pressed: true)), previousButtons: 0))
+        var calls: [String] = []
+        func raise() -> Bool { calls.append("raise"); return true }
+        XCTAssertFalse(MacHostBackend.raiseAndConfirmFocus(raise: raise, focused: {
+            calls.append("verify")
+            return false
+        }))
+        XCTAssertEqual(calls, ["raise", "verify"])
+        XCTAssertTrue(MacHostBackend.raiseAndConfirmFocus(raise: raise, focused: { true }))
+    }
+
+    @MainActor
+    func testNativeMenuPreservesAppMenuAndRoutesOnlyCurrentEnabledItems() throws {
+        let edit = RemoteWindowContext.Item(id: "edit", title: "Edit", enabled: true, checked: false,
+                                            shortcut: "", modifiers: 0, children: [
+            .init(id: "paste", title: "Paste", enabled: true, checked: true, shortcut: "v", modifiers: 8, children: []),
+            .init(id: "undo", title: "Undo", enabled: false, checked: false, shortcut: "z", modifiers: 8, children: [])
+        ])
+        let app = NSMenuItem()
+        var events: [RemoteInput] = []
+        let bar = RemoteMenuBar(applicationItem: app) { events.append($0) }
+        bar.update(window: 4, items: [edit])
+        XCTAssertTrue(bar.menu.item(at: 0) === app)
+        let submenu = try XCTUnwrap(bar.menu.item(at: 1)?.submenu)
+        let paste = try XCTUnwrap(submenu.item(at: 0))
+        XCTAssertEqual(paste.state, .on)
+        XCTAssertEqual(paste.keyEquivalent, "v")
+        XCTAssertEqual(paste.keyEquivalentModifierMask, .command)
+        let shortcut = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                                    timestamp: 0, windowNumber: 0, context: nil, characters: "v",
+                                                    charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9))
+        XCTAssertFalse(bar.menu.performKeyEquivalent(with: shortcut))
+        XCTAssertTrue(events.isEmpty)
+        let undo = try XCTUnwrap(submenu.item(at: 1))
+        XCTAssertFalse(undo.isEnabled)
+        bar.selectItem(undo)
+        bar.selectItem(paste)
+        bar.update(window: 5, items: [edit])
+        bar.selectItem(paste)
+        XCTAssertEqual(events, [.init(window: .init(value: 4), modifiers: 0, event: .init(menuAction: "paste"))])
+    }
+
+    @MainActor
+    func testCompositionCommitsUnicodeWithoutForwardingMarkedTextOrReplacingShortcuts() throws {
+        var events: [RemoteInput] = []
+        let canvas = RemoteCanvas(id: 7, localIME: true) { events.append($0) }
+        let replacement = NSRange(location: NSNotFound, length: 0)
+        let letter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                  timestamp: 0, windowNumber: 0, context: nil, characters: "b",
+                                                  charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11))
+        canvas.keyDown(with: letter)
+        canvas.keyUp(with: letter)
+        XCTAssertEqual(events.compactMap(\.event.key), [.init(usage: 5, pressed: true), .init(usage: 5, pressed: false)])
+        canvas.insertText("中文", replacementRange: replacement)
+        XCTAssertEqual(events.count, 2)
+        events.removeAll()
+        canvas.editableText = true
+        canvas.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: replacement)
+        XCTAssertTrue(canvas.hasMarkedText())
+        XCTAssertEqual(canvas.markedRange(), NSRange(location: 0, length: 5))
+        XCTAssertTrue(events.isEmpty)
+        canvas.insertText("中文", replacementRange: replacement)
+        XCTAssertFalse(canvas.hasMarkedText())
+        XCTAssertEqual(events.first?.event.textInsert, .init(text: "中文", macKeyCode: nil))
+
+        let shortcut = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                                    timestamp: 0, windowNumber: 0, context: nil, characters: "s",
+                                                    charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1))
+        XCTAssertTrue(canvas.performKeyEquivalent(with: shortcut))
+        XCTAssertEqual(events.count, 3)
+        XCTAssertEqual(events.dropFirst().map(\.modifiers), [8, 8])
+        XCTAssertEqual(events.dropFirst().compactMap(\.event.key?.pressed), [true, false])
+        XCTAssertTrue(events.dropFirst().allSatisfy { $0.event.textInsert == nil })
+
+        canvas.setMarkedText("wen", selectedRange: NSRange(location: 3, length: 0), replacementRange: replacement)
+        canvas.inputPaused = true
+        XCTAssertFalse(canvas.hasMarkedText())
+        canvas.setMarkedText("wen", selectedRange: NSRange(location: 3, length: 0), replacementRange: replacement)
+        canvas.insertText("文", replacementRange: replacement)
+        canvas.inputPaused = false
+        XCTAssertFalse(canvas.hasMarkedText())
+        XCTAssertEqual(events.count, 3)
+    }
+
+    @MainActor
+    func testUnicodeEventUsesOriginatingKeyCode() throws {
+        let source = try XCTUnwrap(HostLocalInput.makeRemoteSource())
+        let events = MacHostBackend.unicodeEvents(Array("中文".utf16), keyCode: 36, source: source)
+        XCTAssertEqual(events.map(\.type), [.keyDown, .keyUp])
+        XCTAssertEqual(events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [36, 36])
+    }
+
+    @MainActor
+    func testClickHoldsKeyDownAndUpUntilMatchingContext() throws {
+        var messages: [String] = []
+        var events: [RemoteInput] = []
+        var requests: [String] = []
+        let canvas = RemoteCanvas(id: 9, localIME: true) { input in
+            messages.append("input")
+            events.append(input)
+        }
+        canvas.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+        canvas.requestTextContext = { request in messages.append("refresh"); requests.append(request) }
+        canvas.applyTextContext(editable: true, requestID: nil)
+        let mouseUp = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: CGPoint(x: 20, y: 20),
+                                                       modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                       context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+        canvas.refreshTextContext()
+        canvas.mouseUp(with: mouseUp)
+        XCTAssertEqual(messages, ["refresh", "input", "refresh"])
+        let letter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                  timestamp: 0, windowNumber: 0, context: nil, characters: "b",
+                                                  charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11))
+        canvas.keyDown(with: letter)
+        canvas.keyUp(with: letter)
+        canvas.applyTextContext(editable: false, requestID: requests[0])
+        canvas.applyTextContext(editable: false, requestID: nil)
+        XCTAssertEqual(events.count, 1)
+        canvas.applyTextContext(editable: false, requestID: requests[1])
+        XCTAssertEqual(events.dropFirst().compactMap(\.event.key),
+                       [.init(usage: 5, pressed: true), .init(usage: 5, pressed: false)])
+        canvas.refreshTextContext()
+        canvas.keyDown(with: letter)
+        canvas.keyUp(with: letter)
+        canvas.finishTextContext(requests[2])
+        XCTAssertEqual(events.dropFirst().compactMap(\.event.key?.pressed), [true, false, true, false])
+    }
+
+    @MainActor
+    func testNewMouseDownFlushesHeldKeysBeforeMovingTheRemoteCaret() throws {
+        var sent: [RemoteInput] = []
+        let canvas = RemoteCanvas(id: 1, localIME: true) { sent.append($0) }
+        canvas.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+        var requests: [String] = []
+        canvas.requestTextContext = { requests.append($0) }
+        canvas.refreshTextContext()
+        let letter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                   timestamp: 0, windowNumber: 0, context: nil, characters: "b",
+                                                   charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11))
+        canvas.keyDown(with: letter)
+        canvas.keyUp(with: letter)
+        XCTAssertTrue(sent.isEmpty)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x: 20, y: 20),
+                                                     modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                     context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+        canvas.mouseDown(with: click)
+        XCTAssertEqual(sent.prefix(2).compactMap(\.event.key?.pressed), [true, false])
+        XCTAssertEqual(sent.last?.event.pointer?.buttons, 1)
+        canvas.refreshTextContext()
+        canvas.applyTextContext(editable: true, requestID: requests.last)
+        XCTAssertEqual(sent.count, 3)
+    }
+
+    @MainActor
+    func testCaretMapsThroughLetterboxedImageAndWindowScreenOrigin() {
+        let caret = RemoteWindowContext.Caret(x: 0.25, y: 0.5, width: 0, height: 0.125)
+        XCTAssertEqual(caret.inImage(CGRect(x: 20, y: 40, width: 200, height: 80)),
+                       CGRect(x: 70, y: 70, width: 1, height: 10))
+        let canvas = RemoteCanvas(id: 1, localIME: true) { _ in }
+        let window = NSWindow(contentRect: CGRect(x: 100, y: 200, width: 200, height: 80),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = canvas
+        canvas.caret = caret
+        XCTAssertEqual(canvas.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil),
+                       CGRect(x: 150, y: 230, width: 1, height: 10))
+    }
+
     func testLocalInputUsesThreeSecondHIDIdleWindow() {
         var ages: [CGEventType: TimeInterval] = [.keyDown: 2.99]
         func active() -> Bool {

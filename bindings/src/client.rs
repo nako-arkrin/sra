@@ -22,12 +22,28 @@ use crate::{Callbacks, network};
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum Command {
     ListApps,
-    Launch { app: String },
-    Minimize { window: u64 },
-    Restore { window: u64 },
-    Focus { window: u64 },
-    Input { event: InputEvent },
-    Clipboard { text: String },
+    Launch {
+        app: String,
+    },
+    Minimize {
+        window: u64,
+    },
+    Restore {
+        window: u64,
+    },
+    Focus {
+        window: u64,
+    },
+    WindowContext {
+        window: u64,
+        request_id: Option<String>,
+    },
+    Input {
+        event: InputEvent,
+    },
+    Clipboard {
+        text: String,
+    },
     Disconnect,
 }
 
@@ -175,6 +191,10 @@ impl Node {
     }
 
     async fn interact(&self, client: &mut Client, commands: &mut CommandReceiver) -> Result<()> {
+        let window_context = client
+            .negotiated
+            .capabilities
+            .contains(&(sra_protocol::Capability::WindowContext as i32));
         let mut windows = BTreeMap::<u64, Decoder>::new();
         let mut pending = BTreeMap::<u64, FrameUpdate>::new();
         let mut clipboard_allowed = false;
@@ -240,6 +260,18 @@ impl Node {
                         Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
                         Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
                         Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,
+                        Command::WindowContext { window, request_id } => {
+                            if window_context {
+                                if let Some(request_id) = request_id {
+                                    channels.input.tx.send(Body::WindowContextRefresh(sra_protocol::WindowContextRefresh {
+                                        window: Some(WindowId { value: window }), request_id,
+                                    })).await?;
+                                } else {
+                                    control.send(Body::WindowContextRequest(window_ref(window))).await?;
+                                }
+                            }
+                        }
+                        Command::Input { event } if !window_context && event.requires_window_context() => {}
                         Command::Input { event } => match sra_input::validate(&event) {
                             Ok(()) => channels.input.tx.send(Body::InputEvent(event)).await?,
                             Err(error) => self.callbacks.error(error),

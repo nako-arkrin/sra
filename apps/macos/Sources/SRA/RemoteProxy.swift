@@ -3,13 +3,17 @@ import AppKit
 import CryptoKit
 
 struct ProxyMessage: Codable {
-    enum Kind: String, Codable { case open, close, frame, input, minimize, restore, resize }
+    enum Kind: String, Codable { case open, close, frame, input, minimize, restore, resize, context, requestContext, inputPaused }
     let kind: Kind
     let id: UInt64
     var surface: RemoteSurface?
     var input: RemoteInput?
     var width: Int?
     var height: Int?
+    var localIME: Bool?
+    var paused: Bool?
+    var context: RemoteWindowContext?
+    var requestID: String?
 }
 
 final class ProxyChannel: @unchecked Sendable {
@@ -119,6 +123,13 @@ final class RemoteProxy {
                 "CFBundlePackageType": "APPL",
                 "CFBundleVersion": "1"
             ]
+            let resources = contents.appendingPathComponent("Resources")
+            if let strings = Bundle.main.url(forResource: "Localizable", withExtension: "strings",
+                                             subdirectory: nil, localization: "zh-Hans") {
+                let localization = resources.appendingPathComponent("zh-Hans.lproj")
+                try FileManager.default.createDirectory(at: localization, withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: strings, to: localization.appendingPathComponent("Localizable.strings"))
+            }
             if let icon = app.icon, let image = NSImage(data: icon),
                let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 128, pixelsHigh: 128,
                                              bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -129,8 +140,7 @@ final class RemoteProxy {
                 image.draw(in: NSRect(x: 0, y: 0, width: 128, height: 128))
                 NSGraphicsContext.restoreGraphicsState()
                 if let png = bitmap.representation(using: .png, properties: [:]) {
-                    let resources = contents.appendingPathComponent("Resources")
-                    try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: false)
+                    try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
                     var icns = Data("icns".utf8)
                     icns.append(contentsOf: [UInt32(png.count + 16).bigEndian].withUnsafeBytes { Data($0) })
                     icns.append(contentsOf: "ic07".utf8)
@@ -179,28 +189,59 @@ enum RemoteProxyHelper {
     static func run() {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
-        let menu = NSMenu()
         let appItem = NSMenuItem()
+        appItem.title = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "SRA"
         let submenu = NSMenu()
-        submenu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = submenu.addItem(withTitle: String(localized: "Quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = app
         appItem.submenu = submenu
-        menu.addItem(appItem)
-        app.mainMenu = menu
         let channel = ProxyChannel(input: .standardInput, output: .standardOutput)
+        let menu = RemoteMenuBar(applicationItem: appItem) { input in
+            channel.send(.init(kind: .input, id: input.window.value, input: input))
+        }
+        app.mainMenu = menu.menu
         var windows: [UInt64: RemoteWindow] = [:]
+        var contexts: [UInt64: RemoteWindowContext] = [:]
+        var keyID: UInt64?
+        let refresh = Timer(timeInterval: 0.4, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard app.isActive, let id = keyID else { return }
+                channel.send(.init(kind: .requestContext, id: id))
+            }
+        }
+        RunLoop.main.add(refresh, forMode: .default)
         channel.start { message, data in
             switch message.kind {
             case .open:
                 guard let surface = message.surface, surface.id == message.id, windows[surface.id] == nil else { return }
-                let window = RemoteWindow(surface: surface) { input in
+                let window = RemoteWindow(surface: surface, localIME: message.localIME == true) { input in
                     channel.send(.init(kind: .input, id: surface.id, input: input))
                 }
+                window.setInputPaused(message.paused == true)
                 window.didClose = {
                     windows.removeValue(forKey: surface.id)
+                    contexts.removeValue(forKey: surface.id)
+                    if keyID == surface.id {
+                        keyID = nil
+                        menu.update(window: nil, items: [])
+                    }
                     channel.send(.init(kind: .close, id: surface.id))
                 }
                 window.didSetMinimized = { minimized in
+                    if minimized, keyID == surface.id {
+                        keyID = nil
+                        menu.update(window: nil, items: [])
+                    }
                     channel.send(.init(kind: minimized ? .minimize : .restore, id: surface.id))
+                }
+                if message.localIME == true {
+                    window.requestTextContext = { request in
+                        channel.send(.init(kind: .requestContext, id: surface.id, requestID: request))
+                    }
+                    window.didBecomeKey = {
+                        keyID = surface.id
+                        menu.update(window: surface.id, items: contexts[surface.id]?.menus ?? [])
+                    }
                 }
                 windows[surface.id] = window
                 window.showWindow(nil)
@@ -208,6 +249,11 @@ enum RemoteProxyHelper {
                 app.activate()
             case .close:
                 let window = windows.removeValue(forKey: message.id)
+                contexts.removeValue(forKey: message.id)
+                if keyID == message.id {
+                    keyID = nil
+                    menu.update(window: nil, items: [])
+                }
                 window?.didClose = nil
                 window?.close()
             case .frame:
@@ -216,6 +262,14 @@ enum RemoteProxyHelper {
             case .resize:
                 guard let w = message.width, let h = message.height else { return }
                 windows[message.id]?.resize(.init(width: w, height: h))
+            case .context:
+                guard let window = windows[message.id], let context = message.context,
+                      context.window.value == message.id else { return }
+                contexts[message.id] = context
+                window.updateContext(context)
+                if keyID == message.id { menu.update(window: message.id, items: context.menus) }
+            case .inputPaused:
+                windows[message.id]?.setInputPaused(message.paused == true)
             default: break
             }
         } ended: { app.terminate(nil) }

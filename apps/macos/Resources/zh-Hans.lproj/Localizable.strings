@@ -174,6 +174,7 @@
 "Code expires in %lld s" = "配对码将在 %lld 秒后过期";
 "The pairing code expired. Start pairing again." = "配对码已过期，请重新发起";
 "Cancel" = "取消";
+"Quit" = "退出";
 "Connection Issue" = "连接问题";
 "Mac · %@" = "Mac · %@";
 "The shared connection service could not complete this request." = "共享连接服务无法完成此请求。";
