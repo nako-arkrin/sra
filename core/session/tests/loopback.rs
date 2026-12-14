@@ -273,6 +273,21 @@ async fn scenario() -> Result<()> {
         window: Some(WindowId { value: existing }),
         ..event.clone()
     };
+    platform.set_input_target_unavailable(true);
+    client
+        .channels
+        .input
+        .tx
+        .send(Body::InputEvent(event.clone()))
+        .await?;
+    let Body::RequestRejected(rejected) =
+        until(&mut client, |body| matches!(body, Body::RequestRejected(_))).await?
+    else {
+        unreachable!()
+    };
+    assert_eq!(rejected.reason, "input_target_unavailable");
+    assert!(platform.inputs().is_empty());
+    platform.set_input_target_unavailable(false);
     platform.set_local_input(true);
     client
         .channels

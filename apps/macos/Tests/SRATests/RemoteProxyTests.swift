@@ -5,15 +5,15 @@ import XCTest
 
 final class RemoteProxyTests: XCTestCase {
     @MainActor
-    func testOverlappingAccessibilityWindowsPreferTitleThenFocus() {
+    func testOverlappingAccessibilityWindowsRequireUniqueTitle() {
         let frame = CGRect(x: 20, y: 30, width: 600, height: 400)
-        let windows = [("One", frame, true), ("Two", frame, false)]
+        let windows = [("One", frame), ("Two", frame)]
         XCTAssertEqual(MacHostBackend.fallbackAXWindowIndex(title: "Two", frame: frame, candidates: windows), 1)
-        XCTAssertEqual(MacHostBackend.fallbackAXWindowIndex(title: nil, frame: frame, candidates: windows), 0)
-        XCTAssertEqual(MacHostBackend.fallbackAXWindowIndex(title: "Same", frame: frame,
-            candidates: [("Same", frame, false), ("Same", frame, true)]), 1)
+        XCTAssertNil(MacHostBackend.fallbackAXWindowIndex(title: nil, frame: frame, candidates: windows))
+        XCTAssertNil(MacHostBackend.fallbackAXWindowIndex(title: "Same", frame: frame,
+            candidates: [("Same", frame), ("Same", frame)]))
         XCTAssertNil(MacHostBackend.fallbackAXWindowIndex(title: nil, frame: frame,
-            candidates: [(nil, frame, false), (nil, frame, false)]))
+            candidates: [(nil, frame), (nil, frame)]))
     }
 
     func testReattachUsesOnlyDetachedWindowsOfTheSameApp() {
@@ -98,6 +98,8 @@ final class RemoteProxyTests: XCTestCase {
     func testScreenRecordingRejectionHasExplicitMessage() {
         XCTAssertEqual(CoreSession.windowRejection("screen_recording_denied"), "Host has not authorized Screen Recording.")
         XCTAssertEqual(CoreSession.windowRejection("application is not shared"), "application is not shared")
+        XCTAssertEqual(CoreSession.windowRejection("input_target_unavailable"),
+                       "Input was not sent because the Host could not verify the target window.")
     }
 
     @MainActor

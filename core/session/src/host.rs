@@ -340,6 +340,7 @@ impl Runtime<'_> {
     ) -> Result<()> {
         let mut ticks = tokio::time::interval(Duration::from_millis(100));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_input_rejection = None;
         loop {
             tokio::select! {
                 request = control.rx.receive() => {
@@ -355,8 +356,18 @@ impl Runtime<'_> {
                     if self.input_cap && self.host.platform.remote_input_allowed()
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
-                        self.host.platform.inject(&event)?;
-                        self.record_input(&event);
+                        match self.host.platform.inject(&event) {
+                            Ok(()) => self.record_input(&event),
+                            Err(error) if error.is::<sra_platform_api::InputTargetUnavailable>() => {
+                                self.release_input();
+                                let now = Instant::now();
+                                if last_input_rejection.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2)) {
+                                    reject(&mut control.tx, "input_target_unavailable").await?;
+                                    last_input_rejection = Some(now);
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
                     } else {
                         self.release_input();
                     }
