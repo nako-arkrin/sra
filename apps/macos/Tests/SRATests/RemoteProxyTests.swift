@@ -136,6 +136,31 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testNewMouseDownFlushesHeldKeysBeforeMovingTheRemoteCaret() throws {
+        var sent: [RemoteInput] = []
+        let canvas = RemoteCanvas(id: 1, localIME: true) { sent.append($0) }
+        canvas.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+        var requests: [String] = []
+        canvas.requestTextContext = { requests.append($0) }
+        canvas.refreshTextContext()
+        let letter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                   timestamp: 0, windowNumber: 0, context: nil, characters: "b",
+                                                   charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11))
+        canvas.keyDown(with: letter)
+        canvas.keyUp(with: letter)
+        XCTAssertTrue(sent.isEmpty)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x: 20, y: 20),
+                                                     modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                     context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+        canvas.mouseDown(with: click)
+        XCTAssertEqual(sent.prefix(2).compactMap(\.event.key?.pressed), [true, false])
+        XCTAssertEqual(sent.last?.event.pointer?.buttons, 1)
+        canvas.refreshTextContext()
+        canvas.applyTextContext(editable: true, requestID: requests.last)
+        XCTAssertEqual(sent.count, 3)
+    }
+
+    @MainActor
     func testCaretMapsThroughLetterboxedImageAndWindowScreenOrigin() {
         let caret = RemoteWindowContext.Caret(x: 0.25, y: 0.5, width: 0, height: 0.125)
         XCTAssertEqual(caret.inImage(CGRect(x: 20, y: 40, width: 200, height: 80)),

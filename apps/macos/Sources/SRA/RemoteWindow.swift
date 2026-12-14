@@ -424,6 +424,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if let request = pendingTextContext { finishTextContext(request) }
         cancelComposition()
         buttons |= 1
         move(event, clickCount: UInt32(clamping: event.clickCount))
@@ -433,7 +434,12 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         move(event, clickCount: UInt32(clamping: event.clickCount))
         refreshTextContext()
     }
-    override func rightMouseDown(with event: NSEvent) { buttons |= 2; move(event, clickCount: UInt32(clamping: event.clickCount)) }
+    override func rightMouseDown(with event: NSEvent) {
+        if let request = pendingTextContext { finishTextContext(request) }
+        cancelComposition()
+        buttons |= 2
+        move(event, clickCount: UInt32(clamping: event.clickCount))
+    }
     override func rightMouseUp(with event: NSEvent) {
         buttons &= ~2
         move(event, clickCount: UInt32(clamping: event.clickCount))
