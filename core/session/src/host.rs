@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,10 +16,11 @@ use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_transport::{Channels, Sender};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::{Approval, HANDSHAKE_TIMEOUT, RECONNECT_GRACE, Trust, auth, exchange, valid_clipboard};
+use crate::{Approval, PRE_AUTH_TIMEOUT, RECONNECT_GRACE, Trust, auth, exchange, valid_clipboard};
 
 const MAX_SHARED_WINDOWS: usize = 8;
 const MAX_OPENED_INSTANCES: usize = 32;
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Host {
     identity: Identity,
@@ -74,11 +76,12 @@ impl Host {
     }
 
     async fn serve_inner(&self, connection: &quinn::Connection, approval: Approval) -> Result<()> {
-        // Bound the host to one pending pairing or active interactive client.
-        let _active = self.active.try_acquire().context("host already in use")?;
-        let (mut channels, peer, request, support) =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                let mut channels = Channels::establish(connection, true).await?;
+        let ((mut channels, peer), _active) = self
+            .admit(PAIRING_TIMEOUT, async {
+                let mut channels =
+                    tokio::time::timeout(PRE_AUTH_TIMEOUT, Channels::establish(connection, true))
+                        .await
+                        .context("channel setup timed out")??;
                 let peer = auth::authenticate(
                     &mut channels.control,
                     &self.identity,
@@ -89,28 +92,32 @@ impl Host {
                     false,
                 )
                 .await?;
-                let platform_caps = self.platform.capabilities();
-                let support = exchange(
-                    &mut channels,
-                    &platform_caps
-                        .into_iter()
-                        .filter(|cap| {
-                            matches!(
-                                cap,
-                                Capability::Qoi
-                                    | Capability::Lz4
-                                    | Capability::Zstd
-                                    | Capability::Input
-                                    | Capability::Clipboard
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .await?;
-                let request = channels.control.rx.receive().await?;
-                Ok::<_, anyhow::Error>((channels, peer, request, support.capabilities))
+                Ok((channels, peer))
             })
-            .await??;
+            .await?;
+        let (request, support) = tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
+            let platform_caps = self.platform.capabilities();
+            let support = exchange(
+                &mut channels,
+                &platform_caps
+                    .into_iter()
+                    .filter(|cap| {
+                        matches!(
+                            cap,
+                            Capability::Qoi
+                                | Capability::Lz4
+                                | Capability::Zstd
+                                | Capability::Input
+                                | Capability::Clipboard
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
+            let request = channels.control.rx.receive().await?;
+            Ok::<_, anyhow::Error>((request, support.capabilities))
+        })
+        .await??;
         let (id, launched) = self.open(peer, request)?;
         channels
             .control
@@ -178,6 +185,18 @@ impl Host {
             });
         }
         result
+    }
+
+    async fn admit<T>(
+        &self,
+        timeout: Duration,
+        authenticated: impl Future<Output = Result<T>>,
+    ) -> Result<(T, tokio::sync::SemaphorePermit<'_>)> {
+        let peer = tokio::time::timeout(timeout, authenticated)
+            .await
+            .context("client authentication timed out")??;
+        let active = self.active.try_acquire().context("host already in use")?;
+        Ok((peer, active))
     }
 
     fn open(&self, peer: DeviceId, request: Body) -> Result<(SessionId, BTreeMap<u64, Launched>)> {
@@ -589,4 +608,54 @@ async fn reject(tx: &mut Sender, reason: &str) -> Result<()> {
         reason: reason.into(),
     }))
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+
+    use sra_platform_api::MockPlatform;
+
+    use super::*;
+
+    fn host() -> Host {
+        Host::new(
+            Identity::generate(),
+            Trust::default(),
+            Arc::new(MockPlatform::default()),
+        )
+    }
+
+    #[tokio::test]
+    async fn pending_authentication_does_not_reserve_active_slot() -> Result<()> {
+        let host = host();
+        let unpaired = host.admit(PAIRING_TIMEOUT, pending::<Result<DeviceId>>());
+        tokio::pin!(unpaired);
+        let peer = [1; 32];
+        let (authenticated, active) = tokio::select! {
+            biased;
+            _ = &mut unpaired => panic!("unapproved client was admitted"),
+            result = host.admit(PAIRING_TIMEOUT, ready(Ok(peer))) => result?,
+        };
+        assert_eq!(authenticated, peer);
+        assert!(
+            host.admit(PAIRING_TIMEOUT, ready(Ok([2; 32])))
+                .await
+                .is_err()
+        );
+        drop(active);
+        assert!(host.admit(PAIRING_TIMEOUT, ready(Ok(peer))).await.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_authentication_times_out_without_consuming_the_slot() {
+        let host = host();
+        let error = host
+            .admit(Duration::ZERO, pending::<Result<DeviceId>>())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "client authentication timed out");
+        assert_eq!(host.active.available_permits(), 1);
+    }
 }
