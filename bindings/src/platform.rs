@@ -134,13 +134,7 @@ impl InputInjector for NativePlatform {
     }
 
     fn inject_for_peer(&self, event: &InputEvent, peer: &[u8; 32]) -> Result<()> {
-        if !matches!(
-            event.event,
-            Some(
-                sra_protocol::input_event::Event::Text(_)
-                    | sra_protocol::input_event::Event::MenuAction(_)
-            )
-        ) {
+        if !event.requires_window_context() {
             return self.inject(event);
         }
         translate_input_response(self.request(

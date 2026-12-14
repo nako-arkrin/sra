@@ -60,14 +60,18 @@ message Stream { WindowId window = 1; StreamId stream = 2; }
 message InputEvent {
   WindowId window = 1;
   uint32 modifiers = 2;
-  oneof event { Key key = 3; Pointer pointer = 4; Scroll scroll = 5; string text = 6; string menu_action = 7; }
+  oneof event {
+    Key key = 3; Pointer pointer = 4; Scroll scroll = 5; string text = 6; string menu_action = 7;
+    TextInsert text_insert = 8;
+  }
 }
+message TextInsert { string text = 1; optional uint32 mac_key_code = 2; }
 message MenuItem {
   string id = 1; string title = 2; bool enabled = 3; bool checked = 4;
   string shortcut = 5; uint32 modifiers = 6; repeated MenuItem children = 7;
 }
 message Caret { double x = 1; double y = 2; double width = 3; double height = 4; }
-message WindowContext { WindowId window = 1; repeated MenuItem menus = 2; Caret caret = 3; }
+message WindowContext { WindowId window = 1; repeated MenuItem menus = 2; Caret caret = 3; bool editable_text = 4; }
 message Key { uint32 usage = 1; bool pressed = 2; }
 message Pointer { double x = 1; double y = 2; uint32 buttons = 3; optional uint32 click_count = 4; }
 message Scroll { double dx = 1; double dy = 2; }

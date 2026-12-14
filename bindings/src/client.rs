@@ -267,7 +267,7 @@ impl Node {
                                 control.send(Body::WindowContextRequest(window_ref(window))).await?;
                             }
                         }
-                        Command::Input { event } if !window_context && matches!(event.event, Some(sra_protocol::input_event::Event::Text(_) | sra_protocol::input_event::Event::MenuAction(_))) => {}
+                        Command::Input { event } if !window_context && event.requires_window_context() => {}
                         Command::Input { event } => match sra_input::validate(&event) {
                             Ok(()) => channels.input.tx.send(Body::InputEvent(event)).await?,
                             Err(error) => self.callbacks.error(error),

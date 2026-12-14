@@ -54,13 +54,23 @@ final class RemoteProxyTests: XCTestCase {
         var events: [RemoteInput] = []
         let canvas = RemoteCanvas(id: 7, localIME: true) { events.append($0) }
         let replacement = NSRange(location: NSNotFound, length: 0)
+        let letter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                  timestamp: 0, windowNumber: 0, context: nil, characters: "b",
+                                                  charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11))
+        canvas.keyDown(with: letter)
+        canvas.keyUp(with: letter)
+        XCTAssertEqual(events.compactMap(\.event.key), [.init(usage: 5, pressed: true), .init(usage: 5, pressed: false)])
+        canvas.insertText("中文", replacementRange: replacement)
+        XCTAssertEqual(events.count, 2)
+        events.removeAll()
+        canvas.editableText = true
         canvas.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: replacement)
         XCTAssertTrue(canvas.hasMarkedText())
         XCTAssertEqual(canvas.markedRange(), NSRange(location: 0, length: 5))
         XCTAssertTrue(events.isEmpty)
         canvas.insertText("中文", replacementRange: replacement)
         XCTAssertFalse(canvas.hasMarkedText())
-        XCTAssertEqual(events.first?.event.text, "中文")
+        XCTAssertEqual(events.first?.event.textInsert, .init(text: "中文", macKeyCode: nil))
 
         let shortcut = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
                                                     timestamp: 0, windowNumber: 0, context: nil, characters: "s",
@@ -69,7 +79,7 @@ final class RemoteProxyTests: XCTestCase {
         XCTAssertEqual(events.count, 3)
         XCTAssertEqual(events.dropFirst().map(\.modifiers), [8, 8])
         XCTAssertEqual(events.dropFirst().compactMap(\.event.key?.pressed), [true, false])
-        XCTAssertTrue(events.dropFirst().allSatisfy { $0.event.text == nil })
+        XCTAssertTrue(events.dropFirst().allSatisfy { $0.event.textInsert == nil })
 
         canvas.setMarkedText("wen", selectedRange: NSRange(location: 3, length: 0), replacementRange: replacement)
         canvas.inputPaused = true
@@ -79,6 +89,14 @@ final class RemoteProxyTests: XCTestCase {
         canvas.inputPaused = false
         XCTAssertFalse(canvas.hasMarkedText())
         XCTAssertEqual(events.count, 3)
+    }
+
+    @MainActor
+    func testUnicodeEventUsesOriginatingKeyCode() throws {
+        let source = try XCTUnwrap(HostLocalInput.makeRemoteSource())
+        let events = MacHostBackend.unicodeEvents(Array("中文".utf16), keyCode: 36, source: source)
+        XCTAssertEqual(events.map(\.type), [.keyDown, .keyUp])
+        XCTAssertEqual(events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [36, 36])
     }
 
     @MainActor

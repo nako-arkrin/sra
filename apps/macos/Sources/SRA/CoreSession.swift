@@ -457,7 +457,7 @@ final class CoreSession: ObservableObject {
         switch message.kind {
         case .input:
             guard let input = message.input, input.window.value == message.id,
-                  (input.event.text == nil && input.event.menuAction == nil) || (remoteWindowContext && !remoteInputPaused),
+                  !input.event.requiresWindowContext || (remoteWindowContext && !remoteInputPaused),
                   let data = try? JSONEncoder().encode(input),
                   let event = try? JSONSerialization.jsonObject(with: data) else { return }
             sendRemoteCommand(["command": "input", "event": event])

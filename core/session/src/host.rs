@@ -363,7 +363,7 @@ impl Runtime<'_> {
                     let policy = self.policy()?;
                     let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
                     sra_input::validate(&event)?;
-                    if matches!(event.event, Some(input_event::Event::Text(_) | input_event::Event::MenuAction(_)))
+                    if event.requires_window_context()
                         && (!self.window_context_cap || !event.window.is_some_and(|id| self.active_input_windows.contains(&id.value)))
                     {
                         continue;

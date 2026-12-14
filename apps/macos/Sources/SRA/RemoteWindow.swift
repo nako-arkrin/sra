@@ -44,16 +44,28 @@ struct RemoteInput: Codable, Equatable {
         func beginsPress(previous: UInt32) -> Bool { buttons & ~previous != 0 }
     }
     struct Scroll: Codable, Equatable { let dx: Double; let dy: Double }
+    struct TextInsert: Codable, Equatable {
+        let text: String
+        let macKeyCode: UInt16?
+
+        enum CodingKeys: String, CodingKey {
+            case text
+            case macKeyCode = "mac_key_code"
+        }
+    }
     struct Event: Codable, Equatable {
         var key: Key?
         var pointer: Pointer?
         var scroll: Scroll?
         var text: String?
+        var textInsert: TextInsert?
         var menuAction: String?
 
         enum CodingKeys: String, CodingKey {
-            case key = "Key", pointer = "Pointer", scroll = "Scroll", text = "Text", menuAction = "MenuAction"
+            case key = "Key", pointer = "Pointer", scroll = "Scroll", text = "Text", textInsert = "TextInsert", menuAction = "MenuAction"
         }
+
+        var requiresWindowContext: Bool { text != nil || textInsert != nil || menuAction != nil }
     }
 
     let window: WireID<UInt64>
@@ -159,7 +171,10 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     func windowDidMove(_ notification: Notification) { canvas.updateCaretAnchor() }
     func windowDidResize(_ notification: Notification) { canvas.updateCaretAnchor() }
 
-    func updateCaret(_ caret: RemoteWindowContext.Caret?) { canvas.caret = caret }
+    func updateContext(_ context: RemoteWindowContext) {
+        canvas.editableText = context.editableText == true
+        canvas.caret = context.caret
+    }
     func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
 
     func display(_ data: Data, width: Int, height: Int) {
@@ -191,6 +206,9 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     private var forwardedKeys = Set<UInt16>()
     var inputPaused = false {
         didSet { if inputPaused { cancelComposition() } }
+    }
+    var editableText = false {
+        didSet { if !editableText { cancelComposition() } }
     }
     var caret: RemoteWindowContext.Caret? {
         didSet { if oldValue != caret { updateCaretAnchor() } }
@@ -245,7 +263,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags
         let nonText = [UInt16(36), 48, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126]
-        if !localIME || inputPaused || flags.contains(.command) || flags.contains(.control)
+        if !localIME || !editableText || inputPaused || flags.contains(.command) || flags.contains(.control)
             || forwardedKeys.contains(event.keyCode) || (!hasMarkedText() && nonText.contains(event.keyCode)) {
             forwardKeyDown(event)
         } else {
@@ -271,12 +289,13 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     func insertText(_ string: Any, replacementRange: NSRange) {
         let text = (string as? NSAttributedString)?.string ?? string as? String ?? ""
         unmarkText()
-        guard localIME, !inputPaused, !discardingComposition, !text.isEmpty, text.utf8.count <= 4096 else { return }
-        deliver(RemoteInput(window: WireID(value: id), modifiers: 0, event: .init(text: text)))
+        guard localIME, editableText, !inputPaused, !discardingComposition, !text.isEmpty, text.utf8.count <= 4096 else { return }
+        let code = (interpretedEvent?.keyCode).flatMap { $0 <= 0x7f ? $0 : nil }
+        deliver(RemoteInput(window: WireID(value: id), modifiers: 0, event: .init(textInsert: .init(text: text, macKeyCode: code))))
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        guard !inputPaused else { return }
+        guard localIME, editableText, !inputPaused else { return }
         marked = (string as? NSAttributedString) ?? NSAttributedString(string: string as? String ?? "")
         selection = selectedRange
         composition.attributedStringValue = marked

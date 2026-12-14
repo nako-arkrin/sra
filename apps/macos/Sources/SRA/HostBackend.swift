@@ -287,9 +287,12 @@ final class MacHostBackend {
         guard isFocused(target, in: app) else { return unresolved }
         guard !HostLocalInput.isActive() else { return localActivity }
         let flags = RemoteInput.flags(input.modifiers)
-        if let text = input.event.text {
-            guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved }
-            Self.postText(text, source: remoteEventSource, pid: pid)
+        if let text = input.event.textInsert?.text ?? input.event.text {
+            guard let peer, canLaunch(surface.app.id, for: peer),
+                  editableSelection(in: app, target: target) != nil,
+                  isFocused(target, in: app), canLaunch(surface.app.id, for: peer) else { return unresolved }
+            guard !HostLocalInput.isActive() else { return localActivity }
+            Self.postText(text, keyCode: input.event.textInsert?.macKeyCode, source: remoteEventSource, pid: pid)
         } else if let action = menuAction {
             guard let peer, canLaunch(surface.app.id, for: peer),
                   let item = menuTree(in: app).actions[action],
@@ -355,11 +358,13 @@ final class MacHostBackend {
         }
         let app = AXUIElementCreateApplication(surface.pid)
         let menus = menuTree(in: app).items
-        let caret = accessibilityWindow(surface, in: app).flatMap { target in
-            isFocused(target, in: app) ? self.caret(in: app, target: target, frame: surface.window.frame) : nil
+        let selection = accessibilityWindow(surface, in: app).flatMap { target in
+            isFocused(target, in: app) ? editableSelection(in: app, target: target) : nil
         }
+        let caret = selection.flatMap { self.caret(element: $0.element, selection: $0.range, frame: surface.window.frame) }
         guard canLaunch(surface.app.id, for: request.peer) else { return Data("null".utf8) }
-        return try? JSONEncoder().encode(RemoteWindowContext(window: WireID(value: request.window), menus: menus, caret: caret))
+        return try? JSONEncoder().encode(RemoteWindowContext(window: WireID(value: request.window), menus: menus,
+                                                            caret: caret, editableText: selection != nil))
     }
 
     private func axAttribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -421,14 +426,24 @@ final class MacHostBackend {
         return (items, actions)
     }
 
-    private func caret(in app: AXUIElement, target: AXUIElement, frame: CGRect) -> RemoteWindowContext.Caret? {
+    private func editableSelection(in app: AXUIElement, target: AXUIElement) -> (element: AXUIElement, range: CFRange)? {
         guard let element = axElement(axAttribute(app, kAXFocusedUIElementAttribute)),
               let window = axElement(axAttribute(element, kAXWindowAttribute)), CFEqual(window, target),
               let range = axAttribute(element, kAXSelectedTextRangeAttribute),
-              CFGetTypeID(range) == AXValueGetTypeID(), frame.width > 0, frame.height > 0 else { return nil }
+              CFGetTypeID(range) == AXValueGetTypeID() else { return nil }
         var selection = CFRange()
         guard AXValueGetValue(unsafeDowncast(range, to: AXValue.self), .cfRange, &selection),
-              selection.location >= 0 else { return nil }
+              selection.location >= 0,
+              [kAXSelectedTextAttribute, kAXValueAttribute].contains(where: { attribute in
+                  var writable = DarwinBoolean(false)
+                  return AXUIElementIsAttributeSettable(element, attribute as CFString, &writable) == .success && writable.boolValue
+              }) else { return nil }
+        return (element, selection)
+    }
+
+    private func caret(element: AXUIElement, selection: CFRange, frame: CGRect) -> RemoteWindowContext.Caret? {
+        guard frame.width > 0, frame.height > 0 else { return nil }
+        var selection = selection
         selection.length = 0
         guard let caretRange = AXValueCreate(.cfRange, &selection) else { return nil }
         var value: CFTypeRef?
@@ -444,15 +459,18 @@ final class MacHostBackend {
                      width: rect.width / frame.width, height: rect.height / frame.height)
     }
 
-    private static func postText(_ text: String, source: CGEventSource, pid: pid_t) {
+    static func unicodeEvents(_ units: [UInt16], keyCode: UInt16?, source: CGEventSource) -> [CGEvent] {
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode ?? 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode ?? 0, keyDown: false) else { return [] }
+        down.flags = []
+        up.flags = []
+        units.withUnsafeBufferPointer { down.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
+        return [down, up]
+    }
+
+    private static func postText(_ text: String, keyCode: UInt16?, source: CGEventSource, pid: pid_t) {
         func post(_ units: [UInt16]) {
-            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return }
-            down.flags = []
-            up.flags = []
-            units.withUnsafeBufferPointer { down.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
-            down.postToPid(pid)
-            up.postToPid(pid)
+            unicodeEvents(units, keyCode: keyCode, source: source).forEach { $0.postToPid(pid) }
         }
         var units: [UInt16] = []
         for scalar in text.unicodeScalars {
