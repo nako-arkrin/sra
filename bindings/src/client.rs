@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
@@ -13,7 +14,7 @@ use sra_protocol::{
 };
 use sra_security::{DeviceId, Identity};
 use sra_session::{Approval, Client, RECONNECT_GRACE, Trust};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::Callbacks;
@@ -31,6 +32,52 @@ pub(crate) enum Command {
     Disconnect,
 }
 
+pub(crate) struct Commands {
+    tx: mpsc::Sender<Command>,
+    disconnect: watch::Sender<bool>,
+    connected: Arc<AtomicBool>,
+}
+
+pub(crate) struct CommandReceiver {
+    rx: mpsc::Receiver<Command>,
+    disconnect: watch::Receiver<bool>,
+    connected: Arc<AtomicBool>,
+}
+
+impl Commands {
+    pub fn new() -> (Self, CommandReceiver) {
+        let (tx, rx) = mpsc::channel(64);
+        let (disconnect, stop) = watch::channel(false);
+        let connected = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                tx,
+                disconnect,
+                connected: connected.clone(),
+            },
+            CommandReceiver {
+                rx,
+                disconnect: stop,
+                connected,
+            },
+        )
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub fn submit(&self, command: Command) -> bool {
+        if matches!(command, Command::Disconnect) {
+            self.disconnect.send(true).is_ok()
+        } else {
+            self.connected.load(Ordering::Acquire)
+                && !*self.disconnect.borrow()
+                && self.tx.try_send(command).is_ok()
+        }
+    }
+}
+
 pub(crate) struct Node {
     pub identity: Identity,
     pub trust: Trust,
@@ -41,7 +88,7 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    pub async fn run(&self, mut commands: mpsc::Receiver<Command>) -> Result<()> {
+    pub async fn run(&self, mut commands: CommandReceiver) -> Result<()> {
         let bind = if self.address.is_ipv4() {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
@@ -50,15 +97,17 @@ impl Node {
         let endpoint = sra_transport::client(bind)?;
         let mut client = tokio::select! {
             result = Client::connect(&endpoint, self.address, self.host, &self.identity, &self.trust, self.approval.clone(), None) => result?,
-            _ = until_disconnect(&mut commands) => {
+            _ = commands.disconnect.changed() => {
                 self.callbacks.event("disconnected", Value::Null);
                 return Ok(());
             }
         };
         loop {
+            commands.connected.store(true, Ordering::Release);
             self.callbacks
                 .event("connected", json!({ "capabilities": client.negotiated }));
             let outcome = self.interact(&mut client, &mut commands).await;
+            commands.connected.store(false, Ordering::Release);
             client.close();
             let Err(error) = outcome else {
                 break;
@@ -93,18 +142,14 @@ impl Node {
                 result = tokio::time::timeout_at(deadline, recover) => {
                     match result { Ok(client) => client, Err(_) => break }
                 },
-                _ = until_disconnect(&mut commands) => break,
+                _ = commands.disconnect.changed() => break,
             };
         }
         self.callbacks.event("disconnected", Value::Null);
         Ok(())
     }
 
-    async fn interact(
-        &self,
-        client: &mut Client,
-        commands: &mut mpsc::Receiver<Command>,
-    ) -> Result<()> {
+    async fn interact(&self, client: &mut Client, commands: &mut CommandReceiver) -> Result<()> {
         let mut windows = BTreeMap::<u64, Decoder>::new();
         let mut pending = BTreeMap::<u64, FrameUpdate>::new();
         let mut clipboard_allowed = false;
@@ -112,6 +157,7 @@ impl Node {
         loop {
             tokio::select! {
                 biased;
+                _ = commands.disconnect.changed() => return Ok(()),
                 event = channels.control.rx.receive() => {
                     let event = event?;
                     self.callbacks.event("protocol", serde_json::to_value(&event)?);
@@ -152,7 +198,7 @@ impl Node {
                         self.callbacks.event("clipboard", json!(String::from_utf8(content.data)?));
                     }
                 }
-                command = commands.recv() => {
+                command = commands.rx.recv() => {
                     let Some(command) = command else { return Ok(()); };
                     let control = &mut channels.control.tx;
                     match command {
@@ -211,10 +257,21 @@ fn window_ref(window: u64) -> WindowRef {
     }
 }
 
-async fn until_disconnect(commands: &mut mpsc::Receiver<Command>) {
-    while let Some(command) = commands.recv().await {
-        if matches!(command, Command::Disconnect) {
-            break;
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_rejects_application_commands_but_accepts_disconnect() {
+        let (commands, mut worker) = Commands::new();
+        assert!(!commands.submit(Command::ListApps));
+        assert!(worker.rx.try_recv().is_err());
+        worker.connected.store(true, Ordering::Release);
+        assert!(commands.submit(Command::ListApps));
+        assert!(matches!(worker.rx.try_recv(), Ok(Command::ListApps)));
+        worker.connected.store(false, Ordering::Release);
+        assert!(!commands.submit(Command::ListApps));
+        assert!(commands.submit(Command::Disconnect));
+        assert!(*worker.disconnect.borrow());
     }
 }

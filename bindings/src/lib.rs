@@ -13,10 +13,7 @@ use sra_discovery::Discovery;
 use sra_platform_api::{HostPlatform, MockPlatform};
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_session::{Approval, Host, Trust};
-use tokio::{
-    runtime::Runtime,
-    sync::{mpsc, oneshot},
-};
+use tokio::{runtime::Runtime, sync::oneshot};
 
 pub type SraEventCallback =
     Option<extern "C" fn(context: *mut c_void, json: *const u8, length: usize)>;
@@ -49,7 +46,7 @@ pub struct SraHandle {
     trust: Trust,
     callbacks: Callbacks,
     host: Mutex<Option<Arc<Host>>>,
-    client: Mutex<Option<mpsc::Sender<client::Command>>>,
+    client: Mutex<Option<client::Commands>>,
     approval: Arc<Approvals>,
 }
 
@@ -362,7 +359,7 @@ pub unsafe extern "C" fn sra_start_client(
     if current.as_ref().is_some_and(|sender| !sender.is_closed()) {
         return -1;
     }
-    let (tx, rx) = mpsc::channel(64);
+    let (tx, rx) = client::Commands::new();
     *current = Some(tx);
     let node = client::Node {
         identity: handle.identity.clone(),
@@ -492,7 +489,7 @@ pub unsafe extern "C" fn sra_client_send(
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|tx| tx.try_send(command).is_ok())
+        .is_some_and(|tx| tx.submit(command))
     {
         0
     } else {

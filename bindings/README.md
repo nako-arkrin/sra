@@ -14,6 +14,8 @@ The event callback receives borrowed UTF-8 JSON bytes `{"event":"…","data":…
 
 ## Native host callback
 
+Client commands other than `disconnect` return `-1` during setup or reconnection. Wait for the `connected` event before sending them.
+
 Requests use operation names below and JSON arguments. Call the provided sink synchronously at most once with the response. Return zero for success; nonzero reports failure. IDs and window shapes match the schema. IDs must be stable and must not be reassigned to unrelated applications or windows during a session.
 
 | Operation | Input | Response |
