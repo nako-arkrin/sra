@@ -101,6 +101,20 @@ struct RemoteSurface: Codable, Identifiable {
     var id: UInt64 { window.value }
 }
 
+struct DetachedProxyWindows {
+    private var surfaces: [UInt64: RemoteSurface] = [:]
+
+    mutating func insert(_ surface: RemoteSurface) { surfaces[surface.id] = surface }
+    mutating func remove(_ id: UInt64) { surfaces.removeValue(forKey: id) }
+    mutating func resize(_ id: UInt64, bounds: RemoteSurface.Bounds) { surfaces[id]?.bounds = bounds }
+
+    mutating func take(appID: String) -> [RemoteSurface] {
+        let matches = surfaces.values.filter { $0.app?.value == appID }
+        for surface in matches { remove(surface.id) }
+        return matches
+    }
+}
+
 @MainActor
 final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private let canvas: RemoteCanvas
