@@ -72,7 +72,7 @@ struct SRAApp: App {
                 appDelegate.keepRunningAfterLastWindow = value
             }
             .onOpenURL { url in
-                if url.isFileURL {
+                if CoreSession.experimentalRemoteWindows && url.isFileURL {
                     model.core.pendingOpenFileURL = url
                 }
             }

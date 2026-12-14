@@ -260,7 +260,7 @@ final class MacHostBackend {
         }
 
         if let targetSurface {
-            guard canOpenFile(app.id, for: payload.peer) else { return nil }
+            guard process != nil, canOpenFile(app.id, for: payload.peer) else { return nil }
             return try? JSONSerialization.data(withJSONObject: [
                 "instance": targetSurface.instance,
                 "new_instance": false,
