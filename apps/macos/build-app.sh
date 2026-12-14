@@ -4,7 +4,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 configuration="${1:-release}"
 trial=false
-if [[ "$configuration" == experimental ]]; then
+integrated=false
+if [[ "$configuration" == integrated-preview ]]; then
+    integrated=true
+    trial=true
+    configuration=release
+elif [[ "$configuration" == experimental ]]; then
     trial=true
     configuration=release
 fi
@@ -33,9 +38,21 @@ bundle="dist/Seamless Remote Applications.app"
 zip="dist/SRA-macOS.zip"
 if "$trial"; then
     output="$PWD/dist/remote-window-trial"
+    app_name="SRA Remote Window Experiment"
+    bundle_id=io.github.nako-arkrin.sra.remote-window-trial
+    guide=README.remote-window-trial.zh-Hans.md
+    archive=SRA-Remote-Window-Experiment.zip
+    if "$integrated"; then
+        output="$PWD/dist/integration-preview"
+        app_name="SRA Integrated Preview"
+        bundle_id=io.github.nako-arkrin.sra.preview-integrated
+        guide=README.integration-preview.zh-Hans.md
+        archive=SRA-Integrated-Preview.zip
+        swift_build_options+=(-Xswiftc -DSRA_INTEGRATED_PREVIEW)
+    fi
     package="$output/package"
-    bundle="$package/SRA Remote Window Experiment.app"
-    zip="$output/SRA-Remote-Window-Experiment.zip"
+    bundle="$package/$app_name.app"
+    zip="$output/$archive"
     swift_build_options+=(--scratch-path "$output/.swift-build" -Xswiftc -DSRA_EXPERIMENTAL_TRIAL)
 fi
 swift build "${swift_build_options[@]}"
@@ -45,9 +62,9 @@ cp Info.plist "$bundle/Contents/Info.plist"
 cp "$binary_dir/SRA" "$bundle/Contents/MacOS/"
 ditto Resources "$bundle/Contents/Resources"
 if "$trial"; then
-    plutil -replace CFBundleIdentifier -string io.github.nako-arkrin.sra.remote-window-trial "$bundle/Contents/Info.plist"
-    plutil -replace CFBundleName -string "SRA Remote Window Experiment" "$bundle/Contents/Info.plist"
-    cp README.remote-window-trial.zh-Hans.md "$package/"
+    plutil -replace CFBundleIdentifier -string "$bundle_id" "$bundle/Contents/Info.plist"
+    plutil -replace CFBundleName -string "$app_name" "$bundle/Contents/Info.plist"
+    cp "$guide" "$package/"
 fi
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
