@@ -7,7 +7,6 @@ use sra_relay::{Relay, Route};
 use sra_security::{DeviceId, Identity};
 
 const PROBE: Duration = Duration::from_millis(750);
-const RELAY_PROBE: Duration = Duration::from_secs(3);
 pub(crate) const MAX_DIRECT_ADDRESSES: usize = 4;
 
 #[derive(Deserialize, Default)]
@@ -46,7 +45,10 @@ pub(crate) async fn connect(
         .copied()
         .filter(|address| Some(*address) != addresses.lan)
         .map(|address| ("direct", address));
-    for (kind, address) in lan.into_iter().chain(direct) {
+    let candidates: Vec<_> = lan.into_iter().chain(direct).collect();
+    let mut candidates = candidates.into_iter().peekable();
+    while let Some((kind, address)) = candidates.next() {
+        let has_fallback = relay.is_some() || candidates.peek().is_some();
         let result = async {
             let bind = if address.is_ipv4() {
                 (Ipv4Addr::UNSPECIFIED, 0).into()
@@ -54,10 +56,14 @@ pub(crate) async fn connect(
                 (Ipv6Addr::UNSPECIFIED, 0).into()
             };
             let endpoint = sra_transport::client(bind)?;
-            let connection =
-                tokio::time::timeout(PROBE, sra_transport::connect(&endpoint, address, host))
+            let connect = sra_transport::connect(&endpoint, address, host);
+            let connection = if has_fallback {
+                tokio::time::timeout(PROBE, connect)
                     .await
-                    .context("direct connection timed out")??;
+                    .context("direct connection timed out")??
+            } else {
+                connect.await?
+            };
             Ok((
                 connection,
                 Path {
@@ -76,12 +82,7 @@ pub(crate) async fn connect(
     if let Some(relay) = relay {
         let endpoint = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
         let route = relay.route(identity, host, endpoint.local_addr()?).await?;
-        let connection = tokio::time::timeout(
-            RELAY_PROBE,
-            sra_transport::connect(&endpoint, route.address, host),
-        )
-        .await
-        .context("end-to-end relay connection timed out")??;
+        let connection = sra_transport::connect(&endpoint, route.address, host).await?;
         return Ok((
             connection,
             Path {
@@ -92,4 +93,34 @@ pub(crate) async fn connect(
         ));
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no connection path configured")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_direct_candidate_can_handshake_after_probe_timeout() -> Result<()> {
+        let host = Identity::generate();
+        let client = Identity::generate();
+        let endpoint = sra_transport::listen((Ipv4Addr::LOCALHOST, 0).into(), &host)?;
+        let addresses = Addresses {
+            direct: vec![endpoint.local_addr()?],
+            ..Addresses::default()
+        };
+        let accept = async {
+            let incoming = endpoint
+                .accept()
+                .await
+                .context("missing incoming connection")?;
+            tokio::time::sleep(PROBE + Duration::from_millis(100)).await;
+            anyhow::Ok(incoming.await?)
+        };
+        let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(accept, connect(&addresses, None, &client, host.id()))
+        })
+        .await??;
+        assert_eq!(path.kind, "direct");
+        Ok(())
+    }
 }
