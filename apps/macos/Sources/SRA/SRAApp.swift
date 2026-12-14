@@ -178,10 +178,12 @@ struct Onboarding: View {
     }
 
     private var permissionsStep: some View {
-        VStack(spacing: 14) {
-            header("Review Permissions", subtitle: "Change these permissions any time in System Settings.",
-                   icon: "checkmark.shield")
-            PermissionSteps(permissions: permissions, host: role.hosts)
+        ScrollView {
+            VStack(spacing: 14) {
+                header("Review Permissions", subtitle: "Change these permissions any time in System Settings.",
+                       icon: "checkmark.shield")
+                PermissionSteps(permissions: permissions, host: role.hosts)
+            }
         }
     }
 
