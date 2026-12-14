@@ -48,9 +48,11 @@ struct RemoteInput: Codable, Equatable {
         var key: Key?
         var pointer: Pointer?
         var scroll: Scroll?
+        var text: String?
+        var menuAction: String?
 
         enum CodingKeys: String, CodingKey {
-            case key = "Key", pointer = "Pointer", scroll = "Scroll"
+            case key = "Key", pointer = "Pointer", scroll = "Scroll", text = "Text", menuAction = "MenuAction"
         }
     }
 
@@ -120,10 +122,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private let canvas: RemoteCanvas
     var didClose: (() -> Void)?
     var didSetMinimized: ((Bool) -> Void)?
+    var didBecomeKey: (() -> Void)?
 
-    init(surface: RemoteSurface, deliver: @escaping (RemoteInput) -> Void) {
+    init(surface: RemoteSurface, localIME: Bool = false, deliver: @escaping (RemoteInput) -> Void) {
         let size = Self.contentSize(surface.bounds)
-        canvas = RemoteCanvas(id: surface.id, deliver: deliver)
+        canvas = RemoteCanvas(id: surface.id, localIME: localIME, deliver: deliver)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -151,6 +154,13 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     func windowDidMiniaturize(_ notification: Notification) { didSetMinimized?(true) }
     func windowDidDeminiaturize(_ notification: Notification) { didSetMinimized?(false) }
+    func windowDidBecomeKey(_ notification: Notification) { didBecomeKey?() }
+    func windowDidResignKey(_ notification: Notification) { canvas.cancelComposition() }
+    func windowDidMove(_ notification: Notification) { canvas.updateCaretAnchor() }
+    func windowDidResize(_ notification: Notification) { canvas.updateCaretAnchor() }
+
+    func updateCaret(_ caret: RemoteWindowContext.Caret?) { canvas.caret = caret }
+    func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
 
     func display(_ data: Data, width: Int, height: Int) {
         guard width > 0, height > 0, width <= 4096, height <= 2160,
@@ -162,17 +172,32 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { return }
+        let previous = canvas.imageRect
         canvas.layer?.contents = image
+        if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
 }
 
 @MainActor
-private final class RemoteCanvas: NSView {
+final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let id: UInt64
     let deliver: (RemoteInput) -> Void
+    private let localIME: Bool
+    private let composition = NSTextField(labelWithString: "")
+    private var marked = NSAttributedString()
+    private var selection = NSRange(location: 0, length: 0)
+    private var interpretedEvent: NSEvent?
+    private var discardingComposition = false
+    private var forwardedKeys = Set<UInt16>()
+    var inputPaused = false {
+        didSet { if inputPaused { cancelComposition() } }
+    }
+    var caret: RemoteWindowContext.Caret? {
+        didSet { if oldValue != caret { updateCaretAnchor() } }
+    }
     private var buttons: UInt32 = 0
     private var lastClick: TimeInterval = 0
-    private var imageRect: CGRect {
+    var imageRect: CGRect {
         guard let image = layer?.contents,
               CFGetTypeID(image as CFTypeRef) == CGImage.typeID else { return bounds }
         let cgImage = unsafeDowncast(image as AnyObject, to: CGImage.self)
@@ -181,13 +206,18 @@ private final class RemoteCanvas: NSView {
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
-    init(id: UInt64, deliver: @escaping (RemoteInput) -> Void) {
+    init(id: UInt64, localIME: Bool, deliver: @escaping (RemoteInput) -> Void) {
         self.id = id
         self.deliver = deliver
+        self.localIME = localIME
         super.init(frame: .zero)
         wantsLayer = true
         layer?.contentsGravity = .resizeAspect
         layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        composition.drawsBackground = true
+        composition.backgroundColor = .textBackgroundColor
+        composition.isHidden = true
+        addSubview(composition)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -212,8 +242,91 @@ private final class RemoteCanvas: NSView {
         return true
     }
 
-    override func keyDown(with event: NSEvent) { key(event, pressed: true) }
-    override func keyUp(with event: NSEvent) { key(event, pressed: false) }
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags
+        let nonText = [UInt16(36), 48, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126]
+        if !localIME || inputPaused || flags.contains(.command) || flags.contains(.control)
+            || forwardedKeys.contains(event.keyCode) || (!hasMarkedText() && nonText.contains(event.keyCode)) {
+            forwardKeyDown(event)
+        } else {
+            interpretedEvent = event
+            defer { interpretedEvent = nil }
+            interpretKeyEvents([event])
+        }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if forwardedKeys.remove(event.keyCode) != nil { key(event, pressed: false) }
+    }
+
+    private func forwardKeyDown(_ event: NSEvent) {
+        forwardedKeys.insert(event.keyCode)
+        key(event, pressed: true)
+    }
+
+    override func doCommand(by selector: Selector) {
+        if let event = interpretedEvent { forwardKeyDown(event) }
+    }
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let text = (string as? NSAttributedString)?.string ?? string as? String ?? ""
+        unmarkText()
+        guard localIME, !inputPaused, !discardingComposition, !text.isEmpty, text.utf8.count <= 4096 else { return }
+        deliver(RemoteInput(window: WireID(value: id), modifiers: 0, event: .init(text: text)))
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        guard !inputPaused else { return }
+        marked = (string as? NSAttributedString) ?? NSAttributedString(string: string as? String ?? "")
+        selection = selectedRange
+        composition.attributedStringValue = marked
+        composition.isHidden = !hasMarkedText()
+        updateCaretAnchor()
+    }
+
+    func unmarkText() {
+        marked = NSAttributedString()
+        selection = NSRange(location: 0, length: 0)
+        composition.isHidden = true
+    }
+
+    func cancelComposition() {
+        guard hasMarkedText() else { return }
+        discardingComposition = true
+        inputContext?.discardMarkedText()
+        unmarkText()
+        discardingComposition = false
+    }
+
+    func hasMarkedText() -> Bool { marked.length != 0 }
+    func markedRange() -> NSRange { NSRange(location: hasMarkedText() ? 0 : NSNotFound, length: marked.length) }
+    func selectedRange() -> NSRange { selection }
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [.underlineStyle, .foregroundColor, .backgroundColor] }
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        guard range.location < marked.length else { return nil }
+        let available = NSRange(location: range.location, length: min(range.length, marked.length - range.location))
+        actualRange?.pointee = available
+        return marked.attributedSubstring(from: available)
+    }
+    func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+
+    private var caretAnchor: CGRect {
+        let rect = imageRect
+        return caret?.inImage(rect) ?? CGRect(x: rect.minX + 8, y: rect.minY + 8, width: 1, height: 16)
+    }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        actualRange?.pointee = hasMarkedText() ? markedRange() : NSRange(location: 0, length: 0)
+        return window?.convertToScreen(convert(caretAnchor, to: nil)) ?? .zero
+    }
+
+    func updateCaretAnchor() {
+        if hasMarkedText() {
+            composition.sizeToFit()
+            composition.setFrameOrigin(caretAnchor.origin)
+            inputContext?.invalidateCharacterCoordinates()
+        }
+    }
 
     private func move(_ event: NSEvent, clickCount: UInt32? = nil) {
         let point = convert(event.locationInWindow, from: nil)
@@ -224,7 +337,11 @@ private final class RemoteCanvas: NSView {
                                   clickCount: clickCount)), source: event)
     }
 
-    override func mouseDown(with event: NSEvent) { buttons |= 1; move(event, clickCount: UInt32(clamping: event.clickCount)) }
+    override func mouseDown(with event: NSEvent) {
+        cancelComposition()
+        buttons |= 1
+        move(event, clickCount: UInt32(clamping: event.clickCount))
+    }
     override func mouseUp(with event: NSEvent) { buttons &= ~1; move(event, clickCount: UInt32(clamping: event.clickCount)) }
     override func rightMouseDown(with event: NSEvent) { buttons |= 2; move(event, clickCount: UInt32(clamping: event.clickCount)) }
     override func rightMouseUp(with event: NSEvent) { buttons &= ~2; move(event, clickCount: UInt32(clamping: event.clickCount)) }

@@ -91,6 +91,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_and_ime_messages_round_trip() {
+        let window = Some(WindowId { value: 42 });
+        let action = input_event::Event::MenuAction("a".repeat(64));
+        let bodies = [
+            Body::WindowContextRequest(WindowRef { window }),
+            Body::WindowContext(WindowContext {
+                window,
+                menus: vec![MenuItem {
+                    title: "Edit".into(),
+                    children: vec![MenuItem {
+                        id: "a".repeat(64),
+                        title: "Paste".into(),
+                        enabled: true,
+                        checked: true,
+                        shortcut: "v".into(),
+                        modifiers: 8,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                caret: Some(Caret {
+                    x: 0.1,
+                    y: 0.5,
+                    width: 0.01,
+                    height: 0.03,
+                }),
+            }),
+            Body::InputEvent(InputEvent {
+                window,
+                modifiers: 0,
+                event: Some(action),
+            }),
+            Body::InputEvent(InputEvent {
+                window,
+                modifiers: 0,
+                event: Some(input_event::Event::Text("中文🦊".into())),
+            }),
+        ];
+        for body in bodies {
+            let message = Envelope {
+                sequence: 1,
+                body: Some(body),
+            };
+            let frame = encode(&message).unwrap();
+            assert_eq!(decode(&frame[4..]).unwrap(), message);
+        }
+    }
+
+    #[test]
     fn framing_and_negotiation() {
         let local = capabilities(&[Capability::Qoi, Capability::Input]);
         let peer = capabilities(&[Capability::Qoi, Capability::Clipboard]);
