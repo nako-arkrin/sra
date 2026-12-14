@@ -170,11 +170,7 @@ private struct WindowCloseObserver: NSViewRepresentable {
                     guard let window = self?.window,
                           event.window === window, event.clickCount == 2, !window.styleMask.contains(.fullScreen),
                           TitleBarDoubleClick.isInTitleBar(event.locationInWindow, of: window) else { return event }
-                    switch TitleBarDoubleClick.preferredAction {
-                    case .zoom: window.performZoom(nil)
-                    case .minimize: window.performMiniaturize(nil)
-                    case .none: break
-                    }
+                    TitleBarDoubleClick.preferredAction.perform(on: window)
                     return nil
                 }
             }

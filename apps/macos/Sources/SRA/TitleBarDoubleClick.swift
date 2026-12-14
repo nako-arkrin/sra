@@ -1,15 +1,40 @@
 import AppKit
 
 enum TitleBarDoubleClick: Equatable {
-    case zoom, minimize, none
+    case zoom, fill, minimize, none
 
     static func action(preference: String?, legacyMinimize: Bool) -> Self {
         switch preference?.lowercased() {
-        case "maximize", "fill": return .zoom
+        case "maximize": return .zoom
+        case "fill": return .fill
         case "minimize": return .minimize
         case "none": return .none
         default: return legacyMinimize ? .minimize : .zoom
         }
+    }
+
+    @MainActor func perform(on window: NSWindow) {
+        switch self {
+        case .zoom: window.performZoom(nil)
+        case .fill:
+            if #available(macOS 15, *),
+               let item = NSApp.windowsMenu.flatMap(Self.fillItem(in:)), let action = item.action,
+               NSApp.target(forAction: action, to: item.target, from: item) != nil,
+               NSApp.sendAction(action, to: item.target, from: item) {
+                return
+            }
+            if let screen = window.screen { window.setFrame(screen.visibleFrame, display: true, animate: true) }
+        case .minimize: window.performMiniaturize(nil)
+        case .none: break
+        }
+    }
+
+    @MainActor private static func fillItem(in menu: NSMenu) -> NSMenuItem? {
+        for item in menu.items {
+            if let action = item.action, NSStringFromSelector(action) == "_zoomFill:" { return item }
+            if let submenu = item.submenu, let result = fillItem(in: submenu) { return result }
+        }
+        return nil
     }
 
     static var preferredAction: Self {
