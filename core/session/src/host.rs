@@ -190,6 +190,7 @@ impl Host {
             paused: BTreeSet::new(),
             input: InputState::default(),
             pointer_buttons: BTreeMap::new(),
+            interrupted_buttons: 0,
             last_clipboard: None,
             clipboard_enabled: false,
             frames,
@@ -305,6 +306,7 @@ struct Runtime<'a> {
     paused: BTreeSet<u64>,
     input: InputState,
     pointer_buttons: BTreeMap<u64, u32>,
+    interrupted_buttons: u32,
     last_clipboard: Option<ClipboardSync>,
     clipboard_enabled: bool,
     frames: mpsc::Sender<PendingFrame>,
@@ -350,6 +352,9 @@ impl Runtime<'_> {
                     let policy = self.policy()?;
                     let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
                     sra_input::validate(&event)?;
+                    if self.ignore_interrupted_drag(&event) {
+                        continue;
+                    }
                     if self.handle_blocked_pointer(&event) {
                         continue;
                     }
@@ -360,6 +365,9 @@ impl Runtime<'_> {
                             Ok(()) => self.record_input(&event),
                             Err(error) if error.is::<sra_platform_api::InputTargetUnavailable>() => {
                                 self.release_input();
+                                if let Some(input_event::Event::Pointer(pointer)) = &event.event {
+                                    self.interrupted_buttons = pointer.buttons;
+                                }
                                 let now = Instant::now();
                                 if last_input_rejection.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2)) {
                                     reject(&mut control.tx, "input_target_unavailable").await?;
@@ -414,8 +422,21 @@ impl Runtime<'_> {
     fn release_input(&mut self) {
         self.pointer_buttons.clear();
         if self.input != InputState::default() {
+            self.interrupted_buttons |= self.input.buttons;
             self.host.platform.reset(self.input.reset());
         }
+    }
+
+    fn ignore_interrupted_drag(&mut self, event: &sra_protocol::InputEvent) -> bool {
+        if self.interrupted_buttons == 0 {
+            return false;
+        }
+        let Some(input_event::Event::Pointer(pointer)) = &event.event else {
+            return false;
+        };
+        self.reset_pointer_buttons(self.input.buttons & !pointer.buttons);
+        self.interrupted_buttons = pointer.buttons;
+        true
     }
 
     fn release_pointer_buttons(&mut self, window: u64) {
@@ -426,6 +447,7 @@ impl Runtime<'_> {
 
     fn reset_pointer_buttons(&mut self, buttons: u32) {
         if buttons != 0 {
+            self.interrupted_buttons |= buttons;
             self.input.buttons &= !buttons;
             self.pointer_buttons.retain(|_, held| {
                 *held &= !buttons;
@@ -890,6 +912,7 @@ mod tests {
             paused: BTreeSet::new(),
             input: InputState::default(),
             pointer_buttons: BTreeMap::new(),
+            interrupted_buttons: 0,
             last_clipboard: None,
             clipboard_enabled: false,
             frames,
@@ -898,6 +921,30 @@ mod tests {
             clipboard_cap: false,
             compression: Compression::None,
         }
+    }
+
+    #[test]
+    fn interrupted_pointer_waits_for_release_before_accepting_another_press() {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, _) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1]);
+        let pointer = |buttons| sra_protocol::InputEvent {
+            window: Some(WindowId { value: 1 }),
+            event: Some(input_event::Event::Pointer(sra_protocol::Pointer {
+                buttons,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        runtime.record_input(&pointer(1));
+        runtime.release_input();
+        assert_eq!(platform.take_resets()[0].buttons, 1);
+        assert!(runtime.ignore_interrupted_drag(&pointer(1)));
+        assert!(runtime.ignore_interrupted_drag(&pointer(3)));
+        assert!(runtime.ignore_interrupted_drag(&pointer(2)));
+        assert!(runtime.ignore_interrupted_drag(&pointer(0)));
+        assert!(!runtime.ignore_interrupted_drag(&pointer(1)));
     }
 
     #[test]
