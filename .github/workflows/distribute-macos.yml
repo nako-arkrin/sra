@@ -1,0 +1,18 @@
+name: Package macOS universal bindings
+
+on: workflow_dispatch
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/macos-universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sra-macos-universal
+          path: artifact/
+          if-no-files-found: error

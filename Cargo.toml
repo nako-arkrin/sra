@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["core/*", "bindings"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+hex = "0.4"
+prost = "0.14"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+sra-protocol = { path = "core/protocol" }
+sra-security = { path = "core/security" }
+sra-transport = { path = "core/transport" }
+sra-discovery = { path = "core/discovery" }
+sra-graphics = { path = "core/graphics" }
+sra-input = { path = "core/input" }
+sra-platform-api = { path = "core/platform-api" }
+sra-session = { path = "core/session" }
