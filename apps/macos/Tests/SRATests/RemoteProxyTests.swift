@@ -4,6 +4,20 @@ import XCTest
 @testable import SRA
 
 final class RemoteProxyTests: XCTestCase {
+    func testReattachUsesOnlyDetachedWindowsOfTheSameApp() {
+        var detached = DetachedProxyWindows()
+        detached.insert(.init(window: .init(value: 1), app: .init(value: "a"), title: "", bounds: nil))
+        detached.insert(.init(window: .init(value: 2), app: .init(value: "b"), title: "", bounds: nil))
+        detached.insert(.init(window: .init(value: 3), app: .init(value: "a"), title: "", bounds: nil))
+        detached.remove(3)
+        detached.resize(1, bounds: .init(width: 620, height: 400))
+        let restored = detached.take(appID: "a")
+        XCTAssertEqual(restored.map(\.id), [1])
+        XCTAssertEqual(restored.first?.bounds?.width, 620)
+        XCTAssertTrue(detached.take(appID: "a").isEmpty)
+        XCTAssertEqual(detached.take(appID: "b").map(\.id), [2])
+    }
+
     func testOnlyNewMouseDownCanRequestFocus() {
         let move = RemoteInput.Pointer(x: 0.5, y: 0.5, buttons: 0)
         let press = RemoteInput.Pointer(x: 0.5, y: 0.5, buttons: 1)

@@ -75,6 +75,8 @@ final class CoreSession: ObservableObject {
     private var hostBackend: MacHostBackend?
     #if DEBUG
     private var pendingWindows: [UInt64: (surface: RemoteSurface, frame: RemoteFrameInbox.Frame?)] = [:]
+    private var windowSurfaces: [UInt64: RemoteSurface] = [:]
+    private var detachedWindows = DetachedProxyWindows()
     private var remoteWindows: [UInt64: String] = [:]
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
     #endif
@@ -314,6 +316,16 @@ final class CoreSession: ObservableObject {
 
     func launch(_ app: RemoteApp) {
         guard Self.experimentalRemoteWindows, connected == app.device.id, applications.contains(app) else { return }
+        #if DEBUG
+        let detached = detachedWindows.take(appID: app.id)
+        if !detached.isEmpty {
+            for surface in detached {
+                pendingWindows[surface.id] = (surface, nil)
+                sendRemoteCommand(["command": "restore", "window": surface.id])
+            }
+            return
+        }
+        #endif
         sendRemoteCommand(["command": "launch", "app": app.id])
     }
 
@@ -328,14 +340,19 @@ final class CoreSession: ObservableObject {
         if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
            let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data),
            remoteWindows[surface.id] == nil, pendingWindows.count < 8 {
+            windowSurfaces[surface.id] = surface
             pendingWindows[surface.id] = (surface, nil)
         } else if let destroy = payload["WindowDestroy"] as? [String: Any],
                   let id = (destroy["window"] as? [String: NSNumber])?["value"]?.uint64Value {
+            windowSurfaces.removeValue(forKey: id)
+            detachedWindows.remove(id)
             removeRemoteWindow(id)
         } else if let resize = payload["WindowResize"] as? [String: Any],
                   let id = (resize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
                   let bounds = resize["bounds"] as? [String: Int], let w = bounds["width"], let h = bounds["height"] {
             pendingWindows[id]?.surface.bounds = .init(width: w, height: h)
+            windowSurfaces[id]?.bounds = .init(width: w, height: h)
+            detachedWindows.resize(id, bounds: .init(width: w, height: h))
             if let app = remoteWindows[id] {
                 proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, width: w, height: h))
             }
@@ -377,6 +394,7 @@ final class CoreSession: ObservableObject {
                     self.proxies.removeValue(forKey: app.id)
                     for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
                         self.remoteWindows.removeValue(forKey: id)
+                        if let surface = self.windowSurfaces[id] { self.detachedWindows.insert(surface) }
                         self.sendRemoteCommand(["command": "minimize", "window": id])
                     }
                 }
@@ -411,7 +429,10 @@ final class CoreSession: ObservableObject {
                   let event = try? JSONSerialization.jsonObject(with: data) else { return }
             sendRemoteCommand(["command": "input", "event": event])
         case .close, .minimize:
-            if message.kind == .close { removeRemoteWindow(message.id) }
+            if message.kind == .close {
+                if let surface = windowSurfaces[message.id] { detachedWindows.insert(surface) }
+                removeRemoteWindow(message.id)
+            }
             sendRemoteCommand(["command": "minimize", "window": message.id])
         case .restore:
             sendRemoteCommand(["command": "restore", "window": message.id])
@@ -423,6 +444,8 @@ final class CoreSession: ObservableObject {
     private func closeRemoteWindows() {
         #if DEBUG
         pendingWindows.removeAll()
+        windowSurfaces.removeAll()
+        detachedWindows = DetachedProxyWindows()
         remoteWindows.removeAll()
         let active = proxies
         proxies.removeAll()
