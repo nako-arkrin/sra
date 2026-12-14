@@ -6,8 +6,9 @@ use serde::de::DeserializeOwned;
 use sra_graphics::Image;
 use sra_input::InputState;
 use sra_platform_api::{
-    AppDiscovery, AppLauncher, ClipboardProvider, InputInjector, LaunchResult, ManagedWindow,
-    PermissionManager, WindowCapture, WindowManager,
+    AppDiscovery, AppLauncher, ClipboardProvider, InputInjector, InputTargetUnavailable,
+    LaunchResult, LocalInputActive, ManagedWindow, PermissionManager, ScreenRecordingDenied,
+    WindowCapture, WindowManager,
 };
 use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent};
 
@@ -93,7 +94,22 @@ impl AppLauncher for NativePlatform {
     }
 
     fn launch(&self, app: &AppId) -> Result<LaunchResult> {
-        self.json("launch", app)
+        let _ = app;
+        anyhow::bail!("native launch requires an authenticated peer")
+    }
+
+    fn launch_for_peer(&self, app: &AppId, peer: &[u8; 32]) -> Result<LaunchResult> {
+        let bytes = self.request(
+            "launch",
+            &serde_json::json!({
+                "value": app.value,
+                "peer": hex::encode(peer),
+            }),
+        )?;
+        if bytes == br#""screen_recording_denied""# {
+            return Err(ScreenRecordingDenied.into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     fn activate(&self, instance: u64) -> Result<()> {
@@ -107,7 +123,14 @@ impl AppLauncher for NativePlatform {
 
 impl InputInjector for NativePlatform {
     fn inject(&self, event: &InputEvent) -> Result<()> {
-        self.request("input", event).map(|_| ())
+        let response = self.request("input", event)?;
+        if response == br#""input_target_unavailable""# {
+            return Err(InputTargetUnavailable.into());
+        }
+        if response == br#""local_input_active""# {
+            return Err(LocalInputActive.into());
+        }
+        Ok(())
     }
 
     fn reset(&self, pressed: InputState) {
@@ -132,5 +155,9 @@ impl PermissionManager for NativePlatform {
 
     fn remote_input_allowed(&self) -> bool {
         self.json("remote_input_allowed", &()).unwrap_or(false)
+    }
+
+    fn local_input_active(&self) -> bool {
+        self.json("local_input_active", &()).unwrap_or(false)
     }
 }

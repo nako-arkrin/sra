@@ -1,0 +1,294 @@
+import AppKit
+import SwiftUI
+
+extension FocusedValues {
+    @Entry var findApplications: (() -> Void)?
+}
+
+struct Launcher: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var core: CoreSession
+    @ObservedObject var permissions: Permissions
+    let role: DeviceRole
+    let sharingPaused: Bool
+    @Binding var showReadiness: Bool
+    @State private var selection: String? = ""
+    @State private var query = ""
+    @State private var searchVisible = false
+
+    private var apps: [RemoteApp] {
+        core.applications.filter { app in
+            (selection?.isEmpty != false || app.device.id == selection) &&
+            (query.isEmpty || app.name.localizedCaseInsensitiveContains(query))
+        }
+    }
+
+    var body: some View {
+        Group {
+            if role.connects { clientLauncher } else { hostStatus }
+        }
+        .sheet(item: Binding(get: { core.prompt }, set: { value in
+            if value == nil { core.answer(false) }
+        })) { prompt in
+            pairingSheet(prompt)
+        }
+        .alert("Connection Issue", isPresented: Binding(get: { core.error != nil }, set: { presented in
+            if !presented { core.error = nil }
+        })) {
+            Button("OK") { core.error = nil }
+        } message: {
+            Text(core.error ?? "")
+        }
+        .sheet(isPresented: $showReadiness) {
+            VStack(alignment: .trailing) {
+                readinessSummary
+                Button("Done") { showReadiness = false }
+                    .keyboardShortcut(.defaultAction)
+                    .padding([.bottom, .trailing])
+            }
+            .frame(width: 510, height: 480)
+        }
+    }
+
+    private var hostStatus: some View {
+        readinessSummary
+    }
+
+    private var readinessSummary: some View {
+        Form {
+            Section {
+                LabeledContent("Screen Recording") {
+                    Text(role.hosts ? (permissions.screen ? "Allowed" : "Not granted") : "Not needed for this role")
+                }
+                LabeledContent("Accessibility") {
+                    Text(role.hosts ? (permissions.accessibility ? "Allowed" : "Not granted") : "Not needed for this role")
+                }
+                LabeledContent("Local Network") { Text(permissions.networkLabel) }
+            } header: {
+                Text("Setup Summary").font(.title2).accessibilityAddTraits(.isHeader)
+            }
+            if role.hosts {
+                Section("Sharing Status") {
+                    LabeledContent("Status") { Text(sharingPaused ? "Sharing Stopped" : core.hosting ? "Sharing service running" : "Offline") }
+                    LabeledContent("Share") { Text(model.sharing.title) }
+                    LabeledContent("Shared Apps") {
+                        Text(model.installed.filter { model.policy.shares($0.id) }.count, format: .number)
+                    }
+                }
+            }
+            Section("Paired Devices") {
+                if core.paired.isEmpty { Text("No paired devices").foregroundStyle(.secondary) }
+                ForEach(core.paired) { device in
+                    Label(device.name, systemImage: "desktopcomputer")
+                }
+            }
+            HStack {
+                Button("Check Local Network", action: permissions.checkNetwork)
+                SettingsLink { Label("Settings", systemImage: "gearshape") }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { permissions.refresh() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in permissions.refresh() }
+    }
+
+    private var clientLauncher: some View {
+        NavigationSplitView {
+            List(selection: $selection) {
+                Section("Library") {
+                    Label("All Applications", systemImage: "square.grid.2x2").tag("")
+                }
+                Section("Nearby Macs") {
+                    ForEach(core.devices) { device in
+                        Label(device.name, systemImage: core.connected == device.id ? "desktopcomputer.and.arrow.down" : "desktopcomputer")
+                            .tag(device.id)
+                    }
+                    if core.devices.isEmpty {
+                        Text("No Macs found").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 260)
+            .safeAreaInset(edge: .bottom) {
+                HStack {
+                    Image(systemName: role.icon).foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                    Text(role.title).font(.callout)
+                    Spacer()
+                    SettingsLink {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(12)
+            }
+        } detail: {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Applications").font(.largeTitle.bold())
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Browse apps shared by another Mac.").foregroundStyle(.secondary)
+                }
+                .padding(24)
+                .toolbar {
+                    ToolbarItem {
+                        Button { showReadiness = true } label: {
+                            Label("Setup Summary", systemImage: "checklist")
+                        }
+                    }
+                }
+
+                if let active = core.connected ?? core.connecting {
+                    HStack {
+                        if let device = (core.devices + core.paired).first(where: { $0.id == active }) {
+                            Text(core.connected == nil ? "Connecting to \(device.name)…" : "Connected to \(device.name)")
+                        }
+                        Spacer()
+                        Button("Disconnect") { core.disconnect() }
+                            .disabled(core.disconnecting)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 12)
+                }
+
+                if core.remoteInputPaused {
+                    Label("The Host is in use locally. Remote input is paused.", systemImage: "pause.circle")
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 12)
+                }
+
+                if permissions.network == .blocked {
+                    discoveryState("Local Network Access Is Blocked", icon: "network.slash",
+                                   detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
+                } else if let device = core.devices.first(where: { $0.id == selection }),
+                          core.connected != device.id {
+                    let trusted = core.paired.contains(device)
+                    ContentUnavailableView {
+                        Text(device.name).accessibilityAddTraits(.isHeader)
+                    } description: {
+                        if !trusted { Text("Compare the six-digit code on both Macs to pair them.") }
+                    } actions: {
+                        Button(trusted ? "Connect" : "Pair") { core.pair(device) }
+                            .buttonStyle(.borderedProminent)
+                    }
+                } else if apps.isEmpty {
+                    if core.connected != nil && !core.applications.isEmpty {
+                        empty("No matching applications", icon: "magnifyingglass",
+                              detail: "Try another search.")
+                    } else if core.devices.isEmpty && core.connected == nil {
+                        discoveryState("No Macs found", icon: "desktopcomputer",
+                                       detail: "Make sure the other Mac is online, is set up as a Host, and is on the same local network.")
+                    } else if core.connected == nil {
+                        empty("Choose a Mac", icon: "desktopcomputer",
+                              detail: "Select a nearby Mac to connect and browse its shared apps.")
+                    } else {
+                        empty("No Shared Applications", icon: "macwindow.on.rectangle",
+                              detail: "No apps are available from the connected Mac.")
+                    }
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14)], spacing: 14) {
+                            ForEach(apps) { app in
+                                if CoreSession.experimentalRemoteWindows {
+                                    Button { core.launch(app) } label: { applicationCard(app) }
+                                        .buttonStyle(.plain)
+                                } else {
+                                    applicationCard(app)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 24)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .searchable(text: $query, isPresented: $searchVisible, placement: .toolbar, prompt: "Search Applications")
+        }
+        .focusedSceneValue(\.findApplications, { searchVisible = true })
+    }
+
+    private func applicationCard(_ app: RemoteApp) -> some View {
+        VStack(spacing: 8) {
+            if let data = app.icon, let image = NSImage(data: data) {
+                Image(nsImage: image).resizable().scaledToFit()
+                    .frame(width: 48, height: 48)
+            } else {
+                Image(systemName: "app").font(.system(size: 40))
+                    .frame(width: 48, height: 48)
+            }
+            Text(app.name).font(.headline)
+            Text(app.device.name).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(14)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func pairingSheet(_ prompt: PairingPrompt) -> some View {
+        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+            pairingContent(prompt, seconds: prompt.secondsRemaining())
+        }
+    }
+
+    private func pairingContent(_ prompt: PairingPrompt, seconds: Int) -> some View {
+        VStack(spacing: 15) {
+            Image(systemName: "lock.shield")
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            Text("Pair with \(prompt.device)").font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+            Text("Verify that the same code appears on both Macs before continuing.")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Text(prompt.code)
+                .font(.system(size: 40, weight: .medium, design: .monospaced))
+                .tracking(5)
+                .privacySensitive()
+            Text("Code expires in \(seconds) s")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("Cancel", role: .cancel) { core.answer(false) }
+                    .keyboardShortcut(.cancelAction)
+                Button(prompt.host ? "Approve Pairing" : "Codes Match") { core.answer(true) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(seconds == 0)
+            }
+        }
+        .frame(width: 390)
+        .padding(30)
+        .interactiveDismissDisabled()
+    }
+
+    private func discoveryState(_ title: LocalizedStringKey, icon: String, detail: LocalizedStringKey) -> some View {
+        ContentUnavailableView {
+            Label(title, systemImage: icon).accessibilityAddTraits(.isHeader)
+        } description: {
+            Text(detail)
+        } actions: {
+            Button("Check Local Network", action: permissions.checkNetwork)
+            if #available(macOS 15, *), permissions.network == .blocked {
+                Button("Open System Settings") { permissions.open("LocalNetwork") }
+            }
+        }
+        .frame(maxWidth: 430)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func empty(_ title: LocalizedStringKey, icon: String, detail: LocalizedStringKey) -> some View {
+        ContentUnavailableView {
+            Label {
+                Text(title).accessibilityAddTraits(.isHeader)
+            } icon: {
+                Image(systemName: icon).accessibilityHidden(true)
+            }
+        } description: {
+            Text(detail)
+        }
+        .frame(maxWidth: 430)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

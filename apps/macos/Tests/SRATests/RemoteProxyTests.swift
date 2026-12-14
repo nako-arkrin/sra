@@ -1,0 +1,159 @@
+#if DEBUG
+import AppKit
+import XCTest
+@testable import SRA
+
+final class RemoteProxyTests: XCTestCase {
+    func testLocalInputUsesThreeSecondHIDIdleWindow() {
+        var ages: [CGEventType: TimeInterval] = [.keyDown: 2.99]
+        func active() -> Bool {
+            HostLocalInput.isActive { state, type in
+                XCTAssertEqual(state, .hidSystemState)
+                return ages[type] ?? 100
+            }
+        }
+        XCTAssertTrue(active())
+        ages[.keyDown] = 3
+        XCTAssertFalse(active())
+        ages[.scrollWheel] = 0
+        XCTAssertTrue(active())
+        ages[.scrollWheel] = 3
+        XCTAssertFalse(active())
+    }
+
+    func testSyntheticEventsUsePrivateStateNotCheckedByLocalDetector() throws {
+        let source = try XCTUnwrap(HostLocalInput.makeRemoteSource())
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true))
+        XCTAssertEqual(event.getIntegerValueField(.eventSourceStateID), Int64(source.sourceStateID.rawValue))
+        XCTAssertNotEqual(source.sourceStateID, .hidSystemState)
+        XCTAssertFalse(HostLocalInput.isActive { state, _ in state == source.sourceStateID ? 0 : 3 })
+    }
+
+    @MainActor
+    func testLocalTakeoverDragsHeldButtonOffControlBeforeReleasing() throws {
+        let source = try XCTUnwrap(HostLocalInput.makeRemoteSource())
+        let bounds = CGRect(x: 40, y: 70, width: 600, height: 400)
+        let control = CGRect(x: 50, y: 80, width: 90, height: 30)
+        let events = MacHostBackend.mouseCancellationEvents(source: source, buttons: 1,
+                                                            bounds: bounds, windowID: 29)
+        XCTAssertEqual(events.map(\.type), [.leftMouseDragged, .leftMouseUp])
+        XCTAssertTrue(events.allSatisfy { !bounds.contains($0.location) && !control.contains($0.location) })
+        XCTAssertEqual(events.last?.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent), 29)
+    }
+
+    @MainActor
+    func testOverlappingAccessibilityWindowsRequireUniqueTitle() {
+        let frame = CGRect(x: 20, y: 30, width: 600, height: 400)
+        let windows = [("One", frame), ("Two", frame)]
+        XCTAssertEqual(MacHostBackend.fallbackAXWindowIndex(title: "Two", frame: frame, candidates: windows), 1)
+        XCTAssertNil(MacHostBackend.fallbackAXWindowIndex(title: nil, frame: frame, candidates: windows))
+        XCTAssertNil(MacHostBackend.fallbackAXWindowIndex(title: "Same", frame: frame,
+            candidates: [("Same", frame), ("Same", frame)]))
+        XCTAssertNil(MacHostBackend.fallbackAXWindowIndex(title: nil, frame: frame,
+            candidates: [(nil, frame), (nil, frame)]))
+    }
+
+    func testReattachUsesOnlyDetachedWindowsOfTheSameApp() {
+        var detached = DetachedProxyWindows()
+        detached.insert(.init(window: .init(value: 1), app: .init(value: "a"), title: "", bounds: nil))
+        detached.insert(.init(window: .init(value: 2), app: .init(value: "b"), title: "", bounds: nil))
+        detached.insert(.init(window: .init(value: 3), app: .init(value: "a"), title: "", bounds: nil))
+        detached.remove(3)
+        detached.resize(1, bounds: .init(width: 620, height: 400))
+        let restored = detached.take(appID: "a")
+        XCTAssertEqual(restored.map(\.id), [1])
+        XCTAssertEqual(restored.first?.bounds?.width, 620)
+        XCTAssertTrue(detached.take(appID: "a").isEmpty)
+        XCTAssertEqual(detached.take(appID: "b").map(\.id), [2])
+    }
+
+    func testOnlyNewMouseDownCanRequestFocus() {
+        let move = RemoteInput.Pointer(x: 0.5, y: 0.5, buttons: 0)
+        let press = RemoteInput.Pointer(x: 0.5, y: 0.5, buttons: 1)
+        XCTAssertTrue(press.beginsPress(previous: 0))
+        XCTAssertFalse(press.beginsPress(previous: 1))
+        XCTAssertFalse(move.beginsPress(previous: 1))
+    }
+
+    @MainActor
+    func testSimulatedLifecycleAndResize() throws {
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 8), app: .init(value: "mock"),
+                                    title: "SIMULATED", bounds: .init(width: 500, height: 300))
+        let controller = RemoteWindow(surface: surface) { _ in }
+        let window = try XCTUnwrap(controller.window)
+        var minimized: [Bool] = []
+        var closed = false
+        controller.didSetMinimized = { minimized.append($0) }
+        controller.didClose = { closed = true }
+        controller.resize(.init(width: 700, height: 400))
+        XCTAssertEqual(window.contentView?.bounds.size, NSSize(width: 700, height: 400))
+        controller.display(Data([255, 0, 0, 255]), width: 1, height: 1)
+        XCTAssertNotNil(window.contentView?.layer?.contents)
+        controller.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification))
+        controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification))
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertEqual(minimized, [true, false])
+        XCTAssertTrue(closed)
+    }
+
+    @MainActor
+    func testSimulatedChannelRoundTripsFramesAndInput() async throws {
+        let (a, b) = try ProxyChannel.pair()
+        let parent = ProxyChannel(input: a, output: a)
+        let child = ProxyChannel(input: b, output: b)
+        defer { parent.disconnect(); child.disconnect() }
+        let gotFrame = expectation(description: "SIMULATED frame received by helper")
+        let gotInput = expectation(description: "SIMULATED input received by parent")
+        let expected = [
+            RemoteInput(window: .init(value: 7), modifiers: 8, event: .init(key: .init(usage: 0x16, pressed: true))),
+            RemoteInput(window: .init(value: 7), modifiers: 0, event: .init(pointer: .init(x: 0.4, y: 0.5, buttons: 1, clickCount: 2))),
+            RemoteInput(window: .init(value: 7), modifiers: 1, event: .init(scroll: .init(dx: 0, dy: -5)))
+        ]
+        gotInput.expectedFulfillmentCount = expected.count
+        var received: [RemoteInput] = []
+        parent.start { message, _ in
+            XCTAssertEqual(message.kind, .input)
+            XCTAssertEqual(message.id, 7)
+            if let input = message.input { received.append(input) }
+            gotInput.fulfill()
+        } ended: {}
+        child.start { message, data in
+            XCTAssertEqual(message.kind, .frame)
+            XCTAssertEqual(message.width, 1)
+            XCTAssertEqual(message.height, 1)
+            XCTAssertEqual(data, Data([1, 2, 3, 255]))
+            expected.forEach { child.send(.init(kind: .input, id: 7, input: $0)) }
+            gotFrame.fulfill()
+        } ended: {}
+        parent.display(.init(bytes: Data([1, 2, 3, 255]), width: 1, height: 1), id: 7)
+        await fulfillment(of: [gotFrame, gotInput], timeout: 3)
+        XCTAssertEqual(received, expected)
+    }
+
+    @MainActor
+    func testScreenRecordingRejectionHasExplicitMessage() {
+        XCTAssertEqual(CoreSession.windowRejection("screen_recording_denied"), "Host has not authorized Screen Recording.")
+        XCTAssertEqual(CoreSession.windowRejection("application is not shared"), "application is not shared")
+        XCTAssertEqual(CoreSession.windowRejection("input_target_unavailable"),
+                       "Input was not sent because the Host could not verify the target window.")
+    }
+
+    @MainActor
+    func testHostRejectsLaunchWhenScreenRecordingIsUnavailable() async {
+        let suite = "SRA.Test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(defaults: defaults)
+        model.sharing = .all
+        var trusted = true
+        let backend = MacHostBackend(model: model, screenRecordingAllowed: { false }, peerIsTrusted: { _ in trusted })
+        let request = Data(#"{"value":"app","peer":"test"}"#.utf8)
+        let reply = await backend.launch(request)
+        XCTAssertEqual(reply, Data(#""screen_recording_denied""#.utf8))
+        trusted = false
+        let revoked = await backend.launch(request)
+        XCTAssertNil(revoked)
+    }
+}
+#endif

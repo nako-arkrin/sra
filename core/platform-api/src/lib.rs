@@ -20,6 +20,39 @@ pub struct LaunchResult {
     pub created_windows: BTreeSet<u64>,
 }
 
+#[derive(Debug)]
+pub struct ScreenRecordingDenied;
+
+impl std::fmt::Display for ScreenRecordingDenied {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("screen recording not authorized")
+    }
+}
+
+impl std::error::Error for ScreenRecordingDenied {}
+
+#[derive(Debug)]
+pub struct InputTargetUnavailable;
+
+impl std::fmt::Display for InputTargetUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("remote input target could not be verified")
+    }
+}
+
+impl std::error::Error for InputTargetUnavailable {}
+
+#[derive(Debug)]
+pub struct LocalInputActive;
+
+impl std::fmt::Display for LocalInputActive {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the Host is being used locally")
+    }
+}
+
+impl std::error::Error for LocalInputActive {}
+
 pub trait WindowCapture: Send + Sync {
     fn capture(&self, window: u64) -> Result<Option<Image>>;
 }
@@ -41,6 +74,9 @@ pub trait AppDiscovery: Send + Sync {
 pub trait AppLauncher: Send + Sync {
     // Must not bring an already-open, unauthorized window to the foreground.
     fn launch(&self, app: &AppId) -> Result<LaunchResult>;
+    fn launch_for_peer(&self, app: &AppId, _peer: &[u8; 32]) -> Result<LaunchResult> {
+        self.launch(app)
+    }
     fn activate(&self, instance: u64) -> Result<()>;
     fn terminate(&self, instance: u64) -> Result<()>;
     fn is_running(&self, _instance: u64) -> bool {
@@ -83,6 +119,9 @@ pub trait AudioCapture: Send + Sync {
 pub trait PermissionManager: Send + Sync {
     fn capabilities(&self) -> Vec<Capability>;
     fn remote_input_allowed(&self) -> bool;
+    fn local_input_active(&self) -> bool {
+        false
+    }
 }
 
 pub trait HostPlatform:
@@ -118,6 +157,8 @@ struct Memory {
     input: Vec<InputEvent>,
     resets: Vec<InputState>,
     local_input: bool,
+    screen_recording_denied: bool,
+    input_target_unavailable: bool,
     next: u64,
 }
 
@@ -141,8 +182,30 @@ impl MockPlatform {
         self.0.lock().unwrap().local_input = active;
     }
 
+    pub fn set_input_target_unavailable(&self, unavailable: bool) {
+        self.0.lock().unwrap().input_target_unavailable = unavailable;
+    }
+
     pub fn set_image(&self, window: u64, image: Image) {
         self.0.lock().unwrap().images.insert(window, image);
+    }
+
+    pub fn set_screen_recording_denied(&self, denied: bool) {
+        self.0.lock().unwrap().screen_recording_denied = denied;
+    }
+
+    pub fn resize_window(&self, window: u64, width: u32, height: u32) {
+        if let Some(bounds) = self
+            .0
+            .lock()
+            .unwrap()
+            .windows
+            .get_mut(&window)
+            .and_then(|entry| entry.window.bounds.as_mut())
+        {
+            bounds.width = width;
+            bounds.height = height;
+        }
     }
 }
 
@@ -157,6 +220,7 @@ impl AppDiscovery for MockPlatform {
             .map(|(id, name)| App {
                 app: Some(AppId { value: id.clone() }),
                 name: name.clone(),
+                icon_png: Vec::new(),
             })
             .collect())
     }
@@ -170,6 +234,9 @@ impl AppLauncher for MockPlatform {
     fn launch(&self, app: &AppId) -> Result<LaunchResult> {
         use sra_protocol::{AppInstanceId, WindowId};
         let mut state = self.0.lock().unwrap();
+        if state.screen_recording_denied {
+            return Err(ScreenRecordingDenied.into());
+        }
         let title = state.apps.get(&app.value).context("unknown app")?.clone();
         state.next += 1;
         let id = state.next;
@@ -183,6 +250,7 @@ impl AppLauncher for MockPlatform {
                     instance: Some(AppInstanceId { value: id }),
                     parent: None,
                     title,
+                    app: None,
                     bounds: Some(Rect {
                         x: 0,
                         y: 0,
@@ -250,9 +318,13 @@ impl WindowCapture for MockPlatform {
 impl InputInjector for MockPlatform {
     fn inject(&self, event: &InputEvent) -> Result<()> {
         let mut state = self.0.lock().unwrap();
-        if !state.local_input {
-            state.input.push(event.clone());
+        if state.input_target_unavailable {
+            return Err(InputTargetUnavailable.into());
         }
+        if state.local_input {
+            return Err(LocalInputActive.into());
+        }
+        state.input.push(event.clone());
         Ok(())
     }
 
@@ -284,6 +356,10 @@ impl PermissionManager for MockPlatform {
     }
 
     fn remote_input_allowed(&self) -> bool {
-        !self.0.lock().unwrap().local_input
+        true
+    }
+
+    fn local_input_active(&self) -> bool {
+        self.0.lock().unwrap().local_input
     }
 }

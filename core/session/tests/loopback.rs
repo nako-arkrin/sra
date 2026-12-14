@@ -163,6 +163,16 @@ async fn scenario() -> Result<()> {
     );
     until(&mut client, |b| matches!(b, Body::SessionReady(_))).await?;
     assert!(apps(&mut client).await?.is_empty());
+    platform.set_local_input(true);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            client.channels.control.rx.receive()
+        )
+        .await
+        .is_err()
+    );
+    platform.set_local_input(false);
 
     let mut policy = PeerPolicy {
         apps: AppAccessPolicy::Selected(["editor".into()].into()),
@@ -173,6 +183,24 @@ async fn scenario() -> Result<()> {
     client.channels.control.tx.send(launch("notes")).await?;
     until(&mut client, |b| matches!(b, Body::RequestRejected(_))).await?;
     assert_eq!(platform.windows()?.len(), 2);
+    platform.set_screen_recording_denied(true);
+    client.channels.control.tx.send(launch("editor")).await?;
+    let Body::RequestRejected(rejection) =
+        tokio::time::timeout(WAIT, client.channels.control.rx.receive()).await??
+    else {
+        panic!("expected rejection before any proxy or application event");
+    };
+    assert_eq!(rejection.reason, "screen_recording_denied");
+    assert_eq!(platform.windows()?.len(), 2);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            client.channels.graphics.rx.receive()
+        )
+        .await
+        .is_err()
+    );
+    platform.set_screen_recording_denied(false);
     client.channels.control.tx.send(launch("editor")).await?;
     let Body::WindowCreate(window) =
         until(&mut client, |b| matches!(b, Body::WindowCreate(_))).await?
@@ -216,6 +244,16 @@ async fn scenario() -> Result<()> {
             .iter()
             .any(|entry| entry.window.window == Some(window))
     );
+    platform.set_local_input(true);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            client.channels.control.rx.receive()
+        )
+        .await
+        .is_err()
+    );
+    platform.set_local_input(false);
     client
         .channels
         .control
@@ -231,6 +269,18 @@ async fn scenario() -> Result<()> {
     assert_eq!(decoder.apply(&frame)?, FrameStatus::Applied);
     assert_eq!(decoder.image().unwrap().rgba, vec![10; 64 * 64 * 4]);
 
+    platform.resize_window(window.value, 100, 80);
+    let Body::WindowResize(geometry) =
+        until(&mut client, |b| matches!(b, Body::WindowResize(_))).await?
+    else {
+        unreachable!()
+    };
+    assert_eq!(geometry.window, Some(window));
+    assert_eq!(
+        geometry.bounds.map(|bounds| (bounds.width, bounds.height)),
+        Some((100, 80))
+    );
+
     let event = InputEvent {
         window: Some(window),
         event: Some(input_event::Event::Key(Key {
@@ -243,16 +293,87 @@ async fn scenario() -> Result<()> {
         window: Some(WindowId { value: existing }),
         ..event.clone()
     };
-    platform.set_local_input(true);
+    platform.set_input_target_unavailable(true);
     client
         .channels
         .input
         .tx
         .send(Body::InputEvent(event.clone()))
         .await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let Body::RequestRejected(rejected) =
+        until(&mut client, |body| matches!(body, Body::RequestRejected(_))).await?
+    else {
+        unreachable!()
+    };
+    assert_eq!(rejected.reason, "input_target_unavailable");
     assert!(platform.inputs().is_empty());
+    platform.set_input_target_unavailable(false);
+    let held = InputEvent {
+        event: Some(input_event::Event::Key(Key {
+            usage: 5,
+            pressed: true,
+        })),
+        ..event.clone()
+    };
+    client
+        .channels
+        .input
+        .tx
+        .send(Body::InputEvent(held.clone()))
+        .await?;
+    tokio::time::timeout(WAIT, async {
+        while platform.inputs().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    platform.take_resets();
+    platform.set_local_input(true);
+    let Body::RequestRejected(paused) =
+        until(&mut client, |body| matches!(body, Body::RequestRejected(_))).await?
+    else {
+        unreachable!()
+    };
+    assert_eq!(paused.reason, "local_input_active");
+    assert!(
+        platform
+            .take_resets()
+            .iter()
+            .any(|reset| reset.keys.contains(&5))
+    );
+    client
+        .channels
+        .input
+        .tx
+        .send(Body::InputEvent(held.clone()))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(platform.inputs(), std::slice::from_ref(&held));
     platform.set_local_input(false);
+    let Body::RequestRejected(resumed) =
+        until(&mut client, |body| matches!(body, Body::RequestRejected(_))).await?
+    else {
+        unreachable!()
+    };
+    assert_eq!(resumed.reason, "local_input_resumed");
+    client
+        .channels
+        .input
+        .tx
+        .send(Body::InputEvent(held.clone()))
+        .await?;
+    client
+        .channels
+        .input
+        .tx
+        .send(Body::InputEvent(InputEvent {
+            event: Some(input_event::Event::Key(Key {
+                usage: 5,
+                pressed: false,
+            })),
+            ..held.clone()
+        }))
+        .await?;
     client
         .channels
         .input
@@ -266,12 +387,12 @@ async fn scenario() -> Result<()> {
         .send(Body::InputEvent(event.clone()))
         .await?;
     tokio::time::timeout(WAIT, async {
-        while platform.inputs().is_empty() {
+        while platform.inputs().len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await?;
-    assert_eq!(platform.inputs(), [event]);
+    assert_eq!(platform.inputs(), [held, event]);
 
     let clip = ClipboardSync {
         mime: "text/plain".into(),

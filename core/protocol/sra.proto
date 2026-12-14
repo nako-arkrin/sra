@@ -31,7 +31,7 @@ enum Capability {
   QOI = 1; LZ4 = 2; ZSTD = 3; INPUT = 4; CLIPBOARD = 5;
   AUDIO = 6; FILES = 7; VIRTUAL_DISPLAY = 8; HARDWARE_VIDEO = 9;
 }
-message App { AppId app = 1; string name = 2; }
+message App { AppId app = 1; string name = 2; bytes icon_png = 3; }
 message AppList { bool response = 1; repeated App apps = 2; }
 message AppLaunch { AppId app = 1; }
 message AppInstance { AppInstanceId instance = 1; }
@@ -39,7 +39,7 @@ message AppStateChanged { AppId app = 1; AppInstanceId instance = 2; bool runnin
 message Rect { sint32 x = 1; sint32 y = 2; uint32 width = 3; uint32 height = 4; }
 message Window {
   WindowId window = 1; AppInstanceId instance = 2; WindowId parent = 3;
-  string title = 4; Rect bounds = 5;
+  string title = 4; Rect bounds = 5; AppId app = 6;
 }
 message WindowRef { WindowId window = 1; }
 message WindowGeometry { WindowId window = 1; Rect bounds = 2; }
@@ -62,7 +62,7 @@ message InputEvent {
   oneof event { Key key = 3; Pointer pointer = 4; Scroll scroll = 5; string text = 6; }
 }
 message Key { uint32 usage = 1; bool pressed = 2; }
-message Pointer { double x = 1; double y = 2; uint32 buttons = 3; }
+message Pointer { double x = 1; double y = 2; uint32 buttons = 3; optional uint32 click_count = 4; }
 message Scroll { double dx = 1; double dy = 2; }
 message CursorUpdate { WindowId window = 1; string shape = 2; }
 message ClipboardSync { string mime = 1; bytes data = 2; }

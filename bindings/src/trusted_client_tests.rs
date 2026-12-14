@@ -54,7 +54,7 @@ fn revoke_invalidates_native_pairing_tokens_until_explicit_repair() -> anyhow::R
                     host_node.trust.clone(),
                     Arc::new(MockPlatform::default()),
                 );
-                let approval = host_node.approval("host");
+                let approval = host_node.approval("host", 0);
                 tokio::spawn(async move {
                     while let Some(incoming) = endpoint.accept().await {
                         if let Ok(connection) = incoming.await {
@@ -176,6 +176,35 @@ fn check_trusted_client(
     assert_eq!(start(), 0);
     let next = || events.recv_timeout(Duration::from_secs(5));
     assert_eq!(next()?["event"], "connected");
+    let next_matching = |matches: fn(&Value) -> bool| -> anyhow::Result<Value> {
+        for _ in 0..10 {
+            let value = next()?;
+            assert_ne!(value["event"], "disconnected");
+            if matches(&value) {
+                return Ok(value);
+            }
+        }
+        anyhow::bail!("missing expected event")
+    };
+    let name = c"Local sharing test";
+    for _ in 0..2 {
+        assert_eq!(
+            unsafe { sra_start_host(handle, 0, name.as_ptr(), None, std::ptr::null_mut()) },
+            0
+        );
+        let started = next_matching(|value| value["event"] == "host_started")?;
+        assert_eq!(
+            started["data"]["host_generation"].as_u64(),
+            Some(unsafe { sra_host_generation(handle) })
+        );
+        assert_eq!(unsafe { sra_stop_host(handle) }, 0);
+        assert_eq!(unsafe { sra_host_generation(handle) }, 0);
+    }
+    assert_eq!(
+        unsafe { sra_client_send(handle, c"{\"command\":\"list_apps\"}".as_ptr()) },
+        0
+    );
+    next_matching(|value| value["event"] == "protocol" && value["data"]["AppList"].is_object())?;
     host_trust.revoke(&client.identity.id())?;
     let mut disconnected = false;
     for _ in 0..10 {
@@ -185,6 +214,11 @@ fn check_trusted_client(
                 assert_eq!(value["data"]["code"], SRA_ERR_NOT_PAIRED);
                 assert!(disconnected);
                 assert_eq!(prompts.load(Ordering::Relaxed), 1);
+                assert!(client.trust.knows(&host_id));
+                assert_eq!(unsafe { sra_host_generation(handle) }, 0);
+                assert_eq!(unsafe { sra_revoke_peer(handle, peer.as_ptr()) }, 0);
+                assert!(!client.trust.knows(&host_id));
+                assert_eq!(start(), SRA_ERR_NOT_PAIRED);
                 return Ok(());
             }
             Some("pairing" | "connected") => panic!("unexpected event: {value}"),
