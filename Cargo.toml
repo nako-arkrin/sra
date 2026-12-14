@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core/*", "bindings"]
+members = ["core/*", "bindings", "relay"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,3 +24,4 @@ sra-graphics = { path = "core/graphics" }
 sra-input = { path = "core/input" }
 sra-platform-api = { path = "core/platform-api" }
 sra-session = { path = "core/session" }
+sra-relay = { path = "relay" }

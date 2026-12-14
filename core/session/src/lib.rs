@@ -55,11 +55,6 @@ pub struct Client {
     pub negotiated: CapabilitiesExchange,
 }
 
-enum ConnectionMode {
-    Pair(Approval),
-    Trusted(Option<SessionId>),
-}
-
 impl Client {
     pub async fn connect(
         endpoint: &quinn::Endpoint,
@@ -70,19 +65,8 @@ impl Client {
         approval: Approval,
         resume: Option<SessionId>,
     ) -> Result<Self> {
-        if resume.is_some() {
-            Self::connect_trusted(endpoint, address, host, identity, trust, resume).await
-        } else {
-            Self::connect_inner(
-                endpoint,
-                address,
-                host,
-                identity,
-                trust,
-                ConnectionMode::Pair(approval),
-            )
-            .await
-        }
+        let approval = resume.is_none().then_some(approval);
+        Self::connect_at(endpoint, address, host, identity, trust, approval, resume).await
     }
 
     /// Open or resume a session without prompting for pairing on either side.
@@ -94,36 +78,44 @@ impl Client {
         trust: &Trust,
         resume: Option<SessionId>,
     ) -> Result<Self> {
-        if !trust.knows(&host) {
-            return Err(NotPaired.into());
-        }
-        Self::connect_inner(
-            endpoint,
-            address,
-            host,
-            identity,
-            trust,
-            ConnectionMode::Trusted(resume),
-        )
-        .await
+        Self::connect_at(endpoint, address, host, identity, trust, None, resume).await
     }
 
-    async fn connect_inner(
+    async fn connect_at(
         endpoint: &quinn::Endpoint,
         address: SocketAddr,
         host: DeviceId,
         identity: &Identity,
         trust: &Trust,
-        mode: ConnectionMode,
+        approval: Option<Approval>,
+        resume: Option<SessionId>,
     ) -> Result<Self> {
+        let open = async { Ok((sra_transport::connect(endpoint, address, host).await?, ())) };
+        Ok(
+            Self::connect_via(host, identity, trust, approval, resume, open)
+                .await?
+                .0,
+        )
+    }
+
+    /// Choose a pinned QUIC route before starting a single SRA authentication exchange.
+    pub async fn connect_via<T>(
+        host: DeviceId,
+        identity: &Identity,
+        trust: &Trust,
+        approval: Option<Approval>,
+        resume: Option<SessionId>,
+        route: impl Future<Output = Result<(quinn::Connection, T)>>,
+    ) -> Result<(Self, T)> {
         let epoch = trust.epoch();
+        let approval = if resume.is_some() { None } else { approval };
+        let known_only = approval.is_none();
+        if known_only && !trust.knows(&host) {
+            return Err(NotPaired.into());
+        }
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let connection = sra_transport::connect(endpoint, address, host).await?;
+            let (connection, route) = route.await?;
             let mut channels = Channels::establish(&connection, false).await?;
-            let (approval, known_only, resume) = match mode {
-                ConnectionMode::Pair(approval) => (Some(approval), false, None),
-                ConnectionMode::Trusted(resume) => (None, true, resume),
-            };
             let auth = auth::authenticate(
                 &mut channels.control,
                 identity,
@@ -171,12 +163,15 @@ impl Client {
                 .session
                 .filter(|id| id.value.len() == 32)
                 .ok_or_else(|| anyhow::anyhow!("missing session ID"))?;
-            Ok(Self {
-                connection,
-                channels,
-                session,
-                negotiated,
-            })
+            Ok((
+                Self {
+                    connection,
+                    channels,
+                    session,
+                    negotiated,
+                },
+                route,
+            ))
         })
         .await?
     }

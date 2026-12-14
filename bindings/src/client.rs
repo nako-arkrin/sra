@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,15 +7,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sra_graphics::{Decoder, FrameStatus};
 use sra_protocol::{
-    AppId, AppLaunch, AppList, Body, ClipboardSync, FrameUpdate, InputEvent, Stream, WindowId,
-    WindowRef,
+    AppId, AppLaunch, AppList, Body, ClipboardSync, FrameUpdate, InputEvent, SessionId, Stream,
+    WindowId, WindowRef,
 };
+use sra_relay::Relay;
 use sra_security::{DeviceId, Identity};
 use sra_session::{Approval, Client, NotPaired, RECONNECT_GRACE, Trust};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::Callbacks;
+use crate::{Callbacks, network};
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -91,47 +91,27 @@ pub(crate) struct Node {
     pub trust: Trust,
     pub approval: Option<Approval>,
     pub callbacks: Callbacks,
-    pub address: SocketAddr,
+    pub addresses: network::Addresses,
+    pub relay: Option<Relay>,
     pub host: DeviceId,
 }
 
 impl Node {
+    async fn connect(&self, resume: Option<SessionId>) -> Result<(Client, network::Path)> {
+        Client::connect_via(
+            self.host,
+            &self.identity,
+            &self.trust,
+            self.approval.clone(),
+            resume,
+            network::connect(&self.addresses, self.relay, &self.identity, self.host),
+        )
+        .await
+    }
+
     pub async fn run(&self, mut commands: CommandReceiver) -> Result<()> {
-        let bind = if self.address.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        };
-        let endpoint = sra_transport::client(bind)?;
-        let connect = async {
-            match &self.approval {
-                Some(approval) => {
-                    Client::connect(
-                        &endpoint,
-                        self.address,
-                        self.host,
-                        &self.identity,
-                        &self.trust,
-                        approval.clone(),
-                        None,
-                    )
-                    .await
-                }
-                None => {
-                    Client::connect_trusted(
-                        &endpoint,
-                        self.address,
-                        self.host,
-                        &self.identity,
-                        &self.trust,
-                        None,
-                    )
-                    .await
-                }
-            }
-        };
-        let mut client = tokio::select! {
-            result = connect => result?,
+        let (mut client, mut path) = tokio::select! {
+            result = self.connect(None) => result?,
             _ = commands.disconnect.changed() => {
                 self.callbacks.event("disconnected", Value::Null);
                 return Ok(());
@@ -139,9 +119,14 @@ impl Node {
         };
         loop {
             commands.set_connected(true);
-            self.callbacks
-                .event("connected", json!({ "capabilities": client.negotiated }));
-            let outcome = self.interact(&mut client, &mut commands).await;
+            self.callbacks.event(
+                "connected",
+                json!({ "capabilities": client.negotiated, "path": path.kind }),
+            );
+            let outcome = tokio::select! {
+                result = self.interact(&mut client, &mut commands) => result,
+                _ = path.closed() => Err(anyhow::anyhow!("relay route closed")),
+            };
             commands.set_connected(false);
             client.close();
             let Err(error) = outcome else {
@@ -156,24 +141,16 @@ impl Node {
             let recover = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
-                    let wait = Duration::from_secs(2)
+                    let wait = Duration::from_secs(12)
                         .min(deadline.saturating_duration_since(Instant::now()));
-                    let attempt = Client::connect_trusted(
-                        &endpoint,
-                        self.address,
-                        self.host,
-                        &self.identity,
-                        &self.trust,
-                        Some(session.clone()),
-                    );
-                    match tokio::time::timeout(wait, attempt).await {
+                    match tokio::time::timeout(wait, self.connect(Some(session.clone()))).await {
                         Ok(Ok(client)) => return Ok(client),
                         Ok(Err(error)) if error.is::<NotPaired>() => return Err(error),
                         _ => {}
                     }
                 }
             };
-            client = tokio::select! {
+            (client, path) = tokio::select! {
                 result = tokio::time::timeout_at(deadline, recover) => {
                     match result {
                         Ok(Ok(client)) => client,
