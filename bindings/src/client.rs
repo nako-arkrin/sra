@@ -211,7 +211,7 @@ impl Node {
     }
 
     async fn interact(&self, client: &mut Client, commands: &mut CommandReceiver) -> Result<()> {
-        let mut windows = BTreeMap::<u64, Decoder>::new();
+        let mut windows = WindowDecoders::new(self.video_decoder.as_deref());
         let mut pending = BTreeMap::<u64, FrameUpdate>::new();
         let mut clipboard_allowed = false;
         let channels = &mut client.channels;
@@ -225,8 +225,8 @@ impl Node {
                     match event {
                         Body::WindowCreate(window) => {
                             if let Some(id) = window.window {
-                                ensure!(windows.contains_key(&id.value) || windows.len() < 8, "too many incoming windows");
-                                let decoder = windows.entry(id.value).or_default();
+                                ensure!(windows.windows.contains_key(&id.value) || windows.windows.len() < 8, "too many incoming windows");
+                                let decoder = windows.windows.entry(id.value).or_default();
                                 if let Some(frame) = pending.remove(&id.value) {
                                     self.frame(frame, decoder, &mut channels.control.tx).await?;
                                 }
@@ -234,11 +234,8 @@ impl Node {
                         }
                         Body::WindowDestroy(window) => {
                             if let Some(id) = window.window {
-                                windows.remove(&id.value);
+                                windows.remove(id.value);
                                 pending.remove(&id.value);
-                                if let Some(video) = &self.video_decoder {
-                                    video.reset(id.value);
-                                }
                             }
                         }
                         Body::ClipboardPermission(permission) => clipboard_allowed = permission.allowed,
@@ -261,7 +258,7 @@ impl Node {
                         _ => anyhow::bail!("unexpected graphics message"),
                     };
                     let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
-                    if let Some(decoder) = windows.get_mut(&id) {
+                    if let Some(decoder) = windows.windows.get_mut(&id) {
                         self.frame(frame, decoder, &mut channels.control.tx).await?;
                     } else if pending.len() < 2 {
                         pending.entry(id).or_insert(frame);
@@ -328,6 +325,37 @@ impl Node {
     }
 }
 
+struct WindowDecoders<'a> {
+    windows: BTreeMap<u64, Decoder>,
+    video: Option<&'a dyn VideoDecoder>,
+}
+
+impl<'a> WindowDecoders<'a> {
+    fn new(video: Option<&'a dyn VideoDecoder>) -> Self {
+        Self {
+            windows: BTreeMap::new(),
+            video,
+        }
+    }
+
+    fn remove(&mut self, window: u64) {
+        self.windows.remove(&window);
+        if let Some(video) = self.video {
+            video.reset(window);
+        }
+    }
+}
+
+impl Drop for WindowDecoders<'_> {
+    fn drop(&mut self) {
+        if let Some(video) = self.video {
+            for &window in self.windows.keys() {
+                video.reset(window);
+            }
+        }
+    }
+}
+
 fn window_ref(window: u64) -> WindowRef {
     WindowRef {
         window: Some(WindowId { value: window }),
@@ -352,5 +380,35 @@ mod tests {
         assert!(!commands.submit(Command::ListApps));
         assert!(commands.submit(Command::Disconnect));
         assert!(*worker.disconnect.borrow());
+    }
+
+    struct RecordingDecoder(std::sync::Mutex<Vec<u64>>);
+
+    impl VideoDecoder for RecordingDecoder {
+        fn decode(
+            &self,
+            _window: u64,
+            _width: u32,
+            _height: u32,
+            _video: &sra_protocol::VideoFrame,
+        ) -> Result<sra_graphics::Image> {
+            anyhow::bail!("unused in test")
+        }
+
+        fn reset(&self, window: u64) {
+            self.0.lock().unwrap().push(window);
+        }
+    }
+
+    #[test]
+    fn dropping_window_decoders_resets_open_video_sessions() {
+        let video = RecordingDecoder(std::sync::Mutex::new(Vec::new()));
+        {
+            let mut decoders = WindowDecoders::new(Some(&video));
+            decoders.windows.insert(10, Decoder::default());
+            decoders.windows.insert(20, Decoder::default());
+            decoders.remove(10);
+        }
+        assert_eq!(*video.0.lock().unwrap(), vec![10, 20]);
     }
 }
