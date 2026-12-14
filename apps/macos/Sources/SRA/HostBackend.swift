@@ -253,6 +253,7 @@ final class MacHostBackend {
                 let event = CGEvent(mouseEventSource: nil, mouseType: (point.buttons & bit != 0) ? down : up,
                                     mouseCursorPosition: pointer, mouseButton: button)
                 event?.flags = flags
+                event?.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, point.clickCount ?? 1)))
                 event?.postToPid(pid)
             }
             if buttons == point.buttons {

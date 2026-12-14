@@ -1042,6 +1042,7 @@ mod tests {
                 x: 100.0,
                 y: 100.0,
                 buttons,
+                click_count: None,
             })),
         };
         runtime.record_input(&pointer(1, 3));

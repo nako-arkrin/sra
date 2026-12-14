@@ -34,6 +34,12 @@ struct RemoteInput: Codable, Equatable {
     struct Key: Codable, Equatable { let usage: UInt32; let pressed: Bool }
     struct Pointer: Codable, Equatable {
         let x: Double; let y: Double; let buttons: UInt32
+        var clickCount: UInt32? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case x, y, buttons
+            case clickCount = "click_count"
+        }
 
         func beginsPress(previous: UInt32) -> Bool { buttons & ~previous != 0 }
     }
@@ -195,18 +201,19 @@ private final class RemoteCanvas: NSView {
     override func keyDown(with event: NSEvent) { key(event, pressed: true) }
     override func keyUp(with event: NSEvent) { key(event, pressed: false) }
 
-    private func move(_ event: NSEvent) {
+    private func move(_ event: NSEvent, clickCount: UInt32? = nil) {
         let point = convert(event.locationInWindow, from: nil)
         let rect = imageRect
         guard rect.width > 0, rect.height > 0 else { return }
         send(.init(pointer: .init(x: Double((point.x - rect.minX) / rect.width),
-                                  y: Double((rect.maxY - point.y) / rect.height), buttons: buttons)), source: event)
+                                  y: Double((rect.maxY - point.y) / rect.height), buttons: buttons,
+                                  clickCount: clickCount)), source: event)
     }
 
-    override func mouseDown(with event: NSEvent) { buttons |= 1; move(event) }
-    override func mouseUp(with event: NSEvent) { buttons &= ~1; move(event) }
-    override func rightMouseDown(with event: NSEvent) { buttons |= 2; move(event) }
-    override func rightMouseUp(with event: NSEvent) { buttons &= ~2; move(event) }
+    override func mouseDown(with event: NSEvent) { buttons |= 1; move(event, clickCount: UInt32(clamping: event.clickCount)) }
+    override func mouseUp(with event: NSEvent) { buttons &= ~1; move(event, clickCount: UInt32(clamping: event.clickCount)) }
+    override func rightMouseDown(with event: NSEvent) { buttons |= 2; move(event, clickCount: UInt32(clamping: event.clickCount)) }
+    override func rightMouseUp(with event: NSEvent) { buttons &= ~2; move(event, clickCount: UInt32(clamping: event.clickCount)) }
     override func mouseDragged(with event: NSEvent) { move(event) }
     override func rightMouseDragged(with event: NSEvent) { move(event) }
     override func mouseMoved(with event: NSEvent) { if event.timestamp - lastClick > 0.04 { lastClick = event.timestamp; move(event) } }

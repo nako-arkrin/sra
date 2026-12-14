@@ -62,7 +62,7 @@ message InputEvent {
   oneof event { Key key = 3; Pointer pointer = 4; Scroll scroll = 5; string text = 6; }
 }
 message Key { uint32 usage = 1; bool pressed = 2; }
-message Pointer { double x = 1; double y = 2; uint32 buttons = 3; }
+message Pointer { double x = 1; double y = 2; uint32 buttons = 3; optional uint32 click_count = 4; }
 message Scroll { double dx = 1; double dy = 2; }
 message CursorUpdate { WindowId window = 1; string shape = 2; }
 message ClipboardSync { string mime = 1; bytes data = 2; }

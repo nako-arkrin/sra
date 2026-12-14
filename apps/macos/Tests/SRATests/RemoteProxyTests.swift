@@ -44,7 +44,7 @@ final class RemoteProxyTests: XCTestCase {
         let gotInput = expectation(description: "SIMULATED input received by parent")
         let expected = [
             RemoteInput(window: .init(value: 7), modifiers: 8, event: .init(key: .init(usage: 0x16, pressed: true))),
-            RemoteInput(window: .init(value: 7), modifiers: 0, event: .init(pointer: .init(x: 0.4, y: 0.5, buttons: 1))),
+            RemoteInput(window: .init(value: 7), modifiers: 0, event: .init(pointer: .init(x: 0.4, y: 0.5, buttons: 1, clickCount: 2))),
             RemoteInput(window: .init(value: 7), modifiers: 1, event: .init(scroll: .init(dx: 0, dy: -5)))
         ]
         gotInput.expectedFulfillmentCount = expected.count
