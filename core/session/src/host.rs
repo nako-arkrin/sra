@@ -1033,14 +1033,8 @@ impl Runtime<'_> {
                 return file_result(tx, transfer_id, false, "screen_recording_denied", None).await;
             }
             Err(_) => {
-                return file_result(
-                    tx,
-                    transfer_id,
-                    false,
-                    "platform could not open file",
-                    None,
-                )
-                .await;
+                return file_result(tx, transfer_id, false, "platform could not open file", None)
+                    .await;
             }
         };
         let id = launch.instance;
@@ -1063,14 +1057,7 @@ impl Runtime<'_> {
             .await?;
         }
         self.sync_windows(&policy, tx).await?;
-        file_result(
-            tx,
-            transfer_id,
-            true,
-            "",
-            Some(AppInstanceId { value: id }),
-        )
-        .await
+        file_result(tx, transfer_id, true, "", Some(AppInstanceId { value: id })).await
     }
 
     async fn sync_clipboard(&mut self, tx: &mut Sender) -> Result<()> {

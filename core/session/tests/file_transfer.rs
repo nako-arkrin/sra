@@ -4,9 +4,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use sra_platform_api::{FileAction, MockPlatform};
-use sra_protocol::{
-    AppId, AppLaunch, AppList, Body, FileTransfer, FileTransferAction, WindowId,
-};
+use sra_protocol::{AppId, AppLaunch, AppList, Body, FileTransfer, FileTransferAction, WindowId};
 use sra_security::{AppAccessPolicy, Identity, PeerPolicy};
 use sra_session::{Approval, Client, Host, MAX_FILE_SIZE, Trust};
 
@@ -23,12 +21,7 @@ async fn file_associations_open_with_app_drop_on_window_and_policy() -> Result<(
         &["txt", "md"],
         &["public.plain-text"],
     );
-    platform.add_app_with_types(
-        "secret",
-        "Private App",
-        &["txt"],
-        &["public.plain-text"],
-    );
+    platform.add_app_with_types("secret", "Private App", &["txt"], &["public.plain-text"]);
 
     let host_id = Identity::generate();
     let client_id = Identity::generate();
@@ -48,18 +41,15 @@ async fn file_associations_open_with_app_drop_on_window_and_policy() -> Result<(
         },
     );
 
-    let server = sra_transport::listen(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        &host_id,
-    )?;
+    let server = sra_transport::listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &host_id)?;
     let addr = server.local_addr()?;
     let host_task = tokio::spawn({
         let host = host.clone();
         async move {
-            if let Some(incoming) = server.accept().await {
-                if let Ok(conn) = incoming.await {
-                    let _ = host.serve(conn, approve()).await;
-                }
+            if let Some(incoming) = server.accept().await
+                && let Ok(conn) = incoming.await
+            {
+                let _ = host.serve(conn, approve()).await;
             }
         }
     });
@@ -79,8 +69,9 @@ async fn file_associations_open_with_app_drop_on_window_and_policy() -> Result<(
     // Drain initial permission messages and verify FilePermission(false).
     let mut initial_file_perm = None;
     for _ in 0..4 {
-        let msg = tokio::time::timeout(Duration::from_secs(2), client.channels.control.rx.receive())
-            .await??;
+        let msg =
+            tokio::time::timeout(Duration::from_secs(2), client.channels.control.rx.receive())
+                .await??;
         if let Body::FilePermission(perm) = msg {
             initial_file_perm = Some(perm.allowed);
             break;
@@ -251,10 +242,10 @@ async fn file_associations_open_with_app_drop_on_window_and_policy() -> Result<(
         }))
         .await?;
     let drop_result = loop {
-        if let Body::FileTransferResult(res) = client.channels.control.rx.receive().await? {
-            if res.transfer_id == 3 {
-                break res;
-            }
+        if let Body::FileTransferResult(res) = client.channels.control.rx.receive().await?
+            && res.transfer_id == 3
+        {
+            break res;
         }
     };
     assert!(drop_result.ok, "unexpected error: {}", drop_result.error);
@@ -356,10 +347,10 @@ async fn file_associations_open_with_app_drop_on_window_and_policy() -> Result<(
             .send(Body::FileTransfer(transfer))
             .await?;
         let res = loop {
-            if let Body::FileTransferResult(res) = client.channels.control.rx.receive().await? {
-                if res.transfer_id == id {
-                    break res;
-                }
+            if let Body::FileTransferResult(res) = client.channels.control.rx.receive().await?
+                && res.transfer_id == id
+            {
+                break res;
             }
         };
         assert!(!res.ok);
