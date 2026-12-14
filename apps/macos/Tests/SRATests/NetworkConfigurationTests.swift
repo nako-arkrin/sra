@@ -41,6 +41,18 @@ final class NetworkConfigurationTests: XCTestCase {
         XCTAssertNil(RelayConfiguration(address: "192.0.2.10:4242", id: String(repeating: "g", count: 64)))
     }
 
+    func testAutomaticAttemptDoesNotUseSavedDirectAddressOrRelay() throws {
+        let relay = try XCTUnwrap(RelayConfiguration(address: "192.0.2.10:4242", id: String(repeating: "a", count: 64)))
+        let saved = ["192.0.2.20:4242"]
+        let nearby = NetworkAddresses(lan: "192.168.1.20:4242", direct: saved, allowsFallback: false)
+        XCTAssertTrue(nearby.hasPath(relay: relay))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(nearby.json).utf8)) as? [String: Any])
+        XCTAssertEqual(object["lan"] as? String, "192.168.1.20:4242")
+        XCTAssertEqual(object["direct"] as? [String], [])
+        XCTAssertNil(object["allowsFallback"])
+        XCTAssertFalse(NetworkAddresses(lan: nil, direct: saved, allowsFallback: false).hasPath(relay: relay))
+    }
+
     @MainActor
     func testRelayIsOptInAndPersistedOnlyInItsProfile() throws {
         let suite = "SRANetworkConfigurationTests.\(UUID())"

@@ -537,7 +537,9 @@ final class CoreSession: ObservableObject {
     }
 
     private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil) {
-        let routes = NetworkAddresses(lan: addresses[device.id], direct: [directAddress ?? directAddresses[device.id]].compactMap { $0 })
+        let direct = directAddress ?? directAddresses[device.id]
+        let routes = NetworkAddresses(lan: addresses[device.id], direct: direct.map { [$0] } ?? [],
+                                      allowsFallback: manual)
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
               connecting == nil, connected == nil, !disconnecting else {
@@ -545,7 +547,15 @@ final class CoreSession: ObservableObject {
             return
         }
         let trustedOnly = !manual || paired.contains { $0.id == device.id }
-        let result = sra_start_client_network(handle, device.id, json, trustedOnly)
+        let result: Int32
+        if !routes.allowsFallback, let relay {
+            guard configureRelay(nil, on: handle) else { return }
+            // The core snapshots relay settings when starting a connection.
+            defer { _ = configureRelay(relay, on: handle) }
+            result = sra_start_client_network(handle, device.id, json, trustedOnly)
+        } else {
+            result = sra_start_client_network(handle, device.id, json, trustedOnly)
+        }
         if result == 0 {
             connecting = device.id
             lastDisconnectedHost = nil
