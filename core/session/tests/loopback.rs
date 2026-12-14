@@ -73,7 +73,7 @@ async fn scenario() -> Result<()> {
     let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let endpoint = sra_transport::listen(local, &host_key)?;
     let addresses = [Ipv4Addr::LOCALHOST.into()];
-    let advertise = Discovery::new()?;
+    let advertise = Discovery::ipv4()?;
     let browse = Discovery::new()?;
     let host_id = host_key.id();
     advertise.advertise(
