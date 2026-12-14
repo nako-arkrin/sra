@@ -19,9 +19,9 @@ enum DeviceRole: String, CaseIterable, Identifiable {
     }
     var detail: LocalizedStringKey {
         switch self {
-        case .both: "Share apps and open apps from other Macs."
+        case .both: "Share apps and browse apps from other Macs."
         case .host: "Share apps from this Mac with paired devices."
-        case .client: "Open apps shared by another Mac."
+        case .client: "Browse apps shared by another Mac."
         }
     }
 }
