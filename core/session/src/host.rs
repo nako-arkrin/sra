@@ -307,7 +307,7 @@ impl Runtime<'_> {
                         self.release_input();
                     }
                     self.sync_windows(&policy, &mut control.tx).await?;
-                    self.capture()?;
+                    self.capture();
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
                     self.sync_clipboard(&mut clipboard.tx).await?;
                 }
@@ -552,7 +552,7 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    fn capture(&mut self) -> Result<()> {
+    fn capture(&mut self) {
         let mut order: Vec<_> = self.encoders.keys().copied().collect();
         if let Some(last) = self.capture_cursor {
             let next = order.partition_point(|window| *window <= last);
@@ -566,17 +566,16 @@ impl Runtime<'_> {
                 break;
             };
             self.capture_cursor = Some(window);
-            let Some(image) = self.host.platform.capture(window)? else {
+            let Ok(Some(image)) = self.host.platform.capture(window) else {
                 continue;
             };
             let encoder = self.encoders.get_mut(&window).unwrap();
-            if let Some(mut frame) = encoder.update(image, self.compression)? {
+            if let Ok(Some(mut frame)) = encoder.update(image, self.compression) {
                 frame.window = Some(WindowId { value: window });
                 frame.stream = Some(StreamId { value: window });
                 slot.send(Body::FrameUpdate(frame));
             }
         }
-        Ok(())
     }
 
     async fn update_clipboard_permission(
@@ -690,13 +689,37 @@ mod tests {
             for id in 1..=3 {
                 platform.set_image(id, sra_graphics::Image::new(1, 1, vec![shade; 4])?);
             }
-            runtime.capture()?;
+            runtime.capture();
             let mut sent = Vec::new();
             while let Ok(Body::FrameUpdate(frame)) = rx.try_recv() {
                 sent.push(frame.window.unwrap().value);
             }
             assert_eq!(sent, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_capture_does_not_interrupt_other_windows() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2]);
+        platform.set_image(
+            1,
+            sra_graphics::Image {
+                width: 5120,
+                height: 2880,
+                rgba: Vec::new(),
+            },
+        );
+        platform.set_image(2, sra_graphics::Image::new(1, 1, vec![2; 4])?);
+        runtime.capture();
+        let Body::FrameUpdate(frame) = rx.try_recv()? else {
+            panic!("expected frame");
+        };
+        assert_eq!(frame.window.unwrap().value, 2);
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 
