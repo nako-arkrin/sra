@@ -32,7 +32,7 @@ jobs:
       - run: |
           mkdir artifact
           lipo -create target/{aarch64,x86_64}-apple-darwin/release/libsra_bindings.a -output artifact/libsra_bindings.a
-          lipo -verify_arch arm64 x86_64 artifact/libsra_bindings.a
+          lipo artifact/libsra_bindings.a -verify_arch arm64 x86_64
           cp target/aarch64-apple-darwin/release/build/sra-bindings-*/out/sra.h artifact/
           clang -std=c11 -fsyntax-only -x c artifact/sra.h
       - uses: actions/upload-artifact@v4
