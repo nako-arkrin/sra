@@ -1,50 +1,67 @@
 import AppKit
+import ApplicationServices
 import ScreenCaptureKit
 
-struct AuthenticatedPeer {
-    let id: String
-}
-
-struct SharedApplication: Codable, Equatable {
-    let id: String
-    let name: String
-    let icon: Data?
-}
-
-struct SharedWindow: Codable, Equatable {
-    let id: UInt32
-    let title: String?
-}
-
-enum HostError: Error {
-    case notAllowed
-    case windowUnavailable
-}
-
 @MainActor
-protocol HostBackend {
-    func applications(for peer: AuthenticatedPeer) throws -> [SharedApplication]
-    func launch(appID: String, for peer: AuthenticatedPeer) async throws
-    func openWindows(appID: String, for peer: AuthenticatedPeer) async throws -> [SharedWindow]
-    func captureOpenWindow(id: UInt32, appID: String, for peer: AuthenticatedPeer) async throws -> Data
-}
-
-@MainActor
-final class MacHostBackend: HostBackend {
+final class MacHostBackend {
     private unowned let model: AppModel
     private let scan: () -> [InstalledApp]
+    private let screenRecordingAllowed: () -> Bool
     private var cachedIcons: [String: Data] = [:]
+    private var nextID: UInt64 = 0
+    private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
+    private var launched: Set<UInt64> = []
+    private var windows: [UInt64: Surface] = [:]
+    private var inputTarget: pid_t?
+    private var buttons: UInt32 = 0
+    private var keys: Set<CGKeyCode> = []
+    private var pointer = CGPoint.zero
 
-    init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() }) {
+    private struct Surface {
+        let id: UInt64
+        let instance: UInt64
+        let app: InstalledApp
+        let pid: pid_t
+        let window: SCWindow
+    }
+
+    init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
+         screenRecordingAllowed: @escaping () -> Bool = CGPreflightScreenCaptureAccess) {
         self.model = model
         self.scan = scan
+        self.screenRecordingAllowed = screenRecordingAllowed
     }
 
     func request(_ operation: String, body: Data) async -> Data? {
+        if !CoreSession.experimentalRemoteWindows {
+            switch operation {
+            case "capabilities", "windows": return Data("[]".utf8)
+            case "remote_input_allowed": return Data("false".utf8)
+            case "reset_input": return Data()
+            case "apps": break
+            default: return nil
+            }
+        }
         switch operation {
-        case "capabilities", "windows": return Data("[]".utf8)
-        case "remote_input_allowed": return Data("false".utf8)
-        case "reset_input": return Data()
+        case "capabilities": return Data(#"["Qoi","Lz4","Input"]"#.utf8)
+        case "remote_input_allowed": return Data((AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
+        case "windows": return await listWindows()
+        case "launch": return await launch(body)
+        case "capture": return await capture(body)
+        case "input":
+            inject(body)
+            return Data()
+        case "reset_input":
+            releaseInput()
+            return Data()
+        case "focus": return Data()
+        case "is_running":
+            guard let id = try? JSONDecoder().decode(UInt64.self, from: body) else { return nil }
+            let running = processes.contains { pid, instance in
+                instance.id == id && NSRunningApplication(processIdentifier: pid)?.launchDate == instance.launchDate
+            }
+            return Data((running ? "true" : "false").utf8)
+        case "activate", "terminate": return nil
         case "apps":
             let scan = self.scan
             let existingIcons = cachedIcons
@@ -55,6 +72,11 @@ final class MacHostBackend: HostBackend {
             return catalog
         default: return nil
         }
+    }
+
+    func stop() {
+        releaseInput()
+        windows.removeAll()
     }
 
     private nonisolated static func catalog(from snapshot: [InstalledApp], existingIcons: [String: Data]) -> (Data?, [String: Data]) {
@@ -75,66 +97,189 @@ final class MacHostBackend: HostBackend {
         return (try? JSONSerialization.data(withJSONObject: catalog), icons)
     }
 
-    func applications(for peer: AuthenticatedPeer) throws -> [SharedApplication] {
-        guard model.trusts(peer) else { throw HostError.notAllowed }
-        return model.installed.filter { model.policy.shares($0.id) && $0.launchURL != nil }.map { app in
-            SharedApplication(id: app.id, name: app.name, icon: Self.iconData(app.icon))
-        }
-    }
-
-    func launch(appID: String, for peer: AuthenticatedPeer) async throws {
-        guard model.trusts(peer), model.policy.shares(appID),
-              let url = model.installed.first(where: { $0.id == appID })?.launchURL else {
-            throw HostError.notAllowed
-        }
+    func launch(_ body: Data) async -> Data? {
+        guard screenRecordingAllowed() else { return Data(#""screen_recording_denied""#.utf8) }
+        guard let payload = try? JSONDecoder().decode(WireID<String>.self, from: body),
+              model.policy.shares(payload.value),
+              let app = model.installed.first(where: { $0.id == payload.value }),
+              let url = app.launchURL else { return nil }
+        let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.createsNewApplicationInstance = true
-        _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+        configuration.promptsUserIfNeeded = false
+        guard let process = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration),
+              !existing.contains(process.processIdentifier), process.bundleIdentifier == app.bundleID,
+              process.bundleURL?.resolvingSymlinksInPath() == url,
+              let instance = instanceID(for: process) else { return nil }
+        guard model.policy.shares(app.id) else {
+            process.terminate()
+            return nil
+        }
+        launched.insert(instance)
+        return try? JSONSerialization.data(withJSONObject: ["instance": instance, "new_instance": true, "created_windows": []])
     }
 
-    func openWindows(appID: String, for peer: AuthenticatedPeer) async throws -> [SharedWindow] {
-        try await permittedWindows(appID: appID, peer: peer).map {
-            SharedWindow(id: $0.windowID, title: $0.title)
-        }
+    private func instanceID(for process: NSRunningApplication) -> UInt64? {
+        guard let date = process.launchDate else { return nil }
+        let pid = process.processIdentifier
+        if let existing = processes[pid], existing.launchDate == date { return existing.id }
+        nextID += 1
+        processes[pid] = (nextID, date)
+        return nextID
     }
 
-    func captureOpenWindow(id: UInt32, appID: String, for peer: AuthenticatedPeer) async throws -> Data {
-        let windows = try await permittedWindows(appID: appID, peer: peer)
-        guard let window = windows.first(where: { $0.windowID == id }) else {
-            throw HostError.windowUnavailable
+    private func listWindows() async -> Data? {
+        guard screenRecordingAllowed(),
+              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        else {
+            windows.removeAll()
+            return Data("[]".utf8)
         }
-        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let catalog = Dictionary(grouping: model.installed.filter { model.policy.shares($0.id) }, by: \.bundleID)
+        let previous = Dictionary(uniqueKeysWithValues: windows.values.map { ($0.window.windowID, $0) })
+        var next: [UInt64: Surface] = [:]
+        var catalogEntries: [[String: Any]] = []
+        for window in content.windows where window.windowLayer == 0 && window.frame.width >= 100 && window.frame.height >= 60 {
+            guard let owner = window.owningApplication, let candidates = catalog[owner.bundleIdentifier],
+                  let process = NSRunningApplication(processIdentifier: owner.processID),
+                  let url = process.bundleURL?.resolvingSymlinksInPath(),
+                  let app = candidates.first(where: { $0.url == url }), app.launchURL != nil,
+                  let instance = instanceID(for: process) else { continue }
+            let id: UInt64
+            if let entry = previous[window.windowID], entry.instance == instance { id = entry.id }
+            else { nextID += 1; id = nextID }
+            next[id] = Surface(id: id, instance: instance, app: app, pid: owner.processID, window: window)
+            let rect = window.frame
+            catalogEntries.append(["app": ["value": app.id], "window": [
+                "window": ["value": id], "instance": ["value": instance], "parent": NSNull(),
+                "title": window.title ?? app.name, "bounds": [
+                    "x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)
+                ]
+            ]])
+        }
+        windows = next
+        processes = processes.filter { pid, value in
+            NSRunningApplication(processIdentifier: pid)?.launchDate == value.launchDate
+        }
+        launched.formIntersection(processes.values.map(\.id))
+        return try? JSONSerialization.data(withJSONObject: catalogEntries)
+    }
+
+    private func capture(_ body: Data) async -> Data? {
+        guard screenRecordingAllowed(), let id = try? JSONDecoder().decode(UInt64.self, from: body),
+              let surface = windows[id], model.policy.shares(surface.app.id) else { return Data() }
+        let filter = SCContentFilter(desktopIndependentWindow: surface.window)
         let configuration = SCStreamConfiguration()
-        let scale = CGFloat(filter.pointPixelScale)
-        configuration.width = max(1, min(2560, Int(filter.contentRect.width * scale)))
-        configuration.height = max(1, min(1600, Int(filter.contentRect.height * scale)))
+        let size = filter.contentRect.size
+        let scale = min(CGFloat(filter.pointPixelScale), 1920 / max(1, size.width), 1200 / max(1, size.height))
+        configuration.width = max(1, Int(size.width * scale))
+        configuration.height = max(1, Int(size.height * scale))
         configuration.showsCursor = false
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-        try requireWindowAccess(appID: appID, peer: peer)
-        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
-            throw HostError.windowUnavailable
-        }
-        return data
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.ignoreGlobalClipSingleWindow = true
+        if #available(macOS 14.2, *) { configuration.includeChildWindows = true }
+        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration),
+              model.policy.shares(surface.app.id), windows[id]?.instance == surface.instance else { return Data() }
+        return await Task.detached { Self.encode(image) }.value
     }
 
-    private func permittedWindows(appID: String, peer: AuthenticatedPeer) async throws -> [SCWindow] {
-        try requireWindowAccess(appID: appID, peer: peer)
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-        try requireWindowAccess(appID: appID, peer: peer)
-        guard let app = model.installed.first(where: { $0.id == appID }) else { return [] }
-        return content.windows.filter { window in
-            guard let owner = window.owningApplication, owner.bundleIdentifier == app.bundleID else { return false }
-            return NSRunningApplication(processIdentifier: owner.processID)?.bundleURL?.resolvingSymlinksInPath() == app.url
+    private nonisolated static func encode(_ image: CGImage) -> Data? {
+        let width = image.width, height = image.height
+        guard width > 0, height > 0, width <= 1920, height <= 1200,
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let pixels = context.data else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var header = [UInt32(width).bigEndian, UInt32(height).bigEndian].withUnsafeBytes { Data($0) }
+        header.append(pixels.assumingMemoryBound(to: UInt8.self), count: width * height * 4)
+        return header
+    }
+
+    private func inject(_ body: Data) {
+        guard AXIsProcessTrusted(), screenRecordingAllowed(),
+              let input = try? JSONDecoder().decode(RemoteInput.self, from: body),
+              let surface = windows[input.window.value], model.policy.shares(surface.app.id),
+              surface.app.launchURL != nil,
+              let process = NSRunningApplication(processIdentifier: surface.pid),
+              process.launchDate == processes[surface.pid]?.launchDate else { return }
+        let pid = surface.pid
+        if !launched.contains(surface.instance) && !isFocused(surface) { return }
+        if inputTarget != pid {
+            releaseInput()
+            inputTarget = pid
+        }
+        let flags = RemoteInput.flags(input.modifiers)
+        if let key = input.event.key, let code = RemoteInput.keyCode(for: key.usage),
+           !(flags.contains(.maskCommand) && [UInt32(0x2b), 0x14, 0x0b].contains(key.usage)) {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: key.pressed)
+            event?.flags = flags
+            event?.postToPid(pid)
+            if key.pressed { keys.insert(code) } else { keys.remove(code) }
+        } else if let point = input.event.pointer {
+            let frame = surface.window.frame
+            pointer = CGPoint(x: frame.minX + max(0, min(0.999, point.x)) * frame.width,
+                              y: frame.minY + max(0, min(0.999, point.y)) * frame.height)
+            for (bit, button, down, up) in [
+                (UInt32(1), CGMouseButton.left, CGEventType.leftMouseDown, CGEventType.leftMouseUp),
+                (UInt32(2), .right, .rightMouseDown, .rightMouseUp)
+            ] where (buttons ^ point.buttons) & bit != 0 {
+                let event = CGEvent(mouseEventSource: nil, mouseType: (point.buttons & bit != 0) ? down : up,
+                                    mouseCursorPosition: pointer, mouseButton: button)
+                event?.flags = flags
+                event?.postToPid(pid)
+            }
+            if buttons == point.buttons {
+                let type: CGEventType = buttons & 1 != 0 ? .leftMouseDragged : buttons & 2 != 0 ? .rightMouseDragged : .mouseMoved
+                let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pointer,
+                                    mouseButton: buttons & 2 != 0 ? .right : .left)
+                event?.flags = flags
+                event?.postToPid(pid)
+            }
+            buttons = point.buttons
+        } else if let scroll = input.event.scroll {
+            let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                wheel1: Int32(max(-120, min(120, scroll.dy))),
+                                wheel2: Int32(max(-120, min(120, scroll.dx))), wheel3: 0)
+            event?.location = pointer
+            event?.flags = flags
+            event?.postToPid(pid)
         }
     }
 
-    private func requireWindowAccess(appID: String, peer: AuthenticatedPeer) throws {
-        guard model.trusts(peer),
-              model.installed.first(where: { $0.id == appID })?.launchURL != nil,
-              model.policy.allowsOpenWindow(appID: appID, authenticatedPeerID: peer.id) else {
-            throw HostError.notAllowed
+    private func releaseInput() {
+        defer { keys.removeAll(); buttons = 0; inputTarget = nil }
+        guard let pid = inputTarget, AXIsProcessTrusted(),
+              NSRunningApplication(processIdentifier: pid)?.launchDate == processes[pid]?.launchDate else { return }
+        for key in keys { CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)?.postToPid(pid) }
+        if buttons & 1 != 0 {
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pointer, mouseButton: .left)?.postToPid(pid)
         }
+        if buttons & 2 != 0 {
+            CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: pointer, mouseButton: .right)?.postToPid(pid)
+        }
+    }
+
+    private func isFocused(_ surface: Surface) -> Bool {
+        let app = AXUIElementCreateApplication(surface.pid)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
+        let window = unsafeDowncast(focused, to: AXUIElement.self)
+        var position: CFTypeRef?
+        var size: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position) == .success,
+              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &size) == .success,
+              let position, let size, CFGetTypeID(position) == AXValueGetTypeID(),
+              CFGetTypeID(size) == AXValueGetTypeID() else { return false }
+        var origin = CGPoint.zero
+        var dimensions = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(position, to: AXValue.self), .cgPoint, &origin),
+              AXValueGetValue(unsafeDowncast(size, to: AXValue.self), .cgSize, &dimensions) else { return false }
+        return CGRect(origin: origin, size: dimensions).insetBy(dx: 2, dy: 2)
+            .intersects(surface.window.frame) && abs(origin.x - surface.window.frame.minX) < 3 &&
+            abs(origin.y - surface.window.frame.minY) < 3
     }
 
     private nonisolated static func iconData(_ icon: NSImage) -> Data? {

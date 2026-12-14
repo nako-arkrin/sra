@@ -184,20 +184,12 @@ struct Launcher: View {
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14)], spacing: 14) {
                             ForEach(apps) { app in
-                                VStack(spacing: 8) {
-                                    if let data = app.icon, let image = NSImage(data: data) {
-                                        Image(nsImage: image).resizable().scaledToFit()
-                                            .frame(width: 48, height: 48)
-                                    } else {
-                                        Image(systemName: "app").font(.system(size: 40))
-                                            .frame(width: 48, height: 48)
-                                    }
-                                    Text(app.name).font(.headline)
-                                    Text(app.device.name).font(.caption).foregroundStyle(.secondary)
+                                if CoreSession.experimentalRemoteWindows {
+                                    Button { core.launch(app) } label: { applicationCard(app) }
+                                        .buttonStyle(.plain)
+                                } else {
+                                    applicationCard(app)
                                 }
-                                .frame(maxWidth: .infinity)
-                                .padding(14)
-                                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
                             }
                         }
                         .padding(.horizontal, 24)
@@ -208,6 +200,23 @@ struct Launcher: View {
             .searchable(text: $query, isPresented: $searchVisible, placement: .toolbar, prompt: "Search Applications")
         }
         .focusedSceneValue(\.findApplications, { searchVisible = true })
+    }
+
+    private func applicationCard(_ app: RemoteApp) -> some View {
+        VStack(spacing: 8) {
+            if let data = app.icon, let image = NSImage(data: data) {
+                Image(nsImage: image).resizable().scaledToFit()
+                    .frame(width: 48, height: 48)
+            } else {
+                Image(systemName: "app").font(.system(size: 40))
+                    .frame(width: 48, height: 48)
+            }
+            Text(app.name).font(.headline)
+            Text(app.device.name).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(14)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func pairingSheet(_ prompt: PairingPrompt) -> some View {

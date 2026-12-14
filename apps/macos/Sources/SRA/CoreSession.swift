@@ -40,6 +40,7 @@ struct AutomaticHostSelection {
 private final class EventContext {
     weak var session: CoreSession?
     let generation: UUID
+    let frames = RemoteFrameInbox()
 
     init(_ session: CoreSession, generation: UUID) {
         self.session = session
@@ -49,6 +50,14 @@ private final class EventContext {
 
 @MainActor
 final class CoreSession: ObservableObject {
+    static let experimentalRemoteWindows: Bool = {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["SRA_EXPERIMENTAL_REMOTE_WINDOWS"] == "1"
+        #else
+        false
+        #endif
+    }()
+
     @Published private(set) var devices: [RemoteDevice] = []
     @Published private(set) var hosting = false
     @Published private(set) var hostPeers: [RemoteDevice] = []
@@ -64,6 +73,11 @@ final class CoreSession: ObservableObject {
     private let defaults: UserDefaults
     weak var model: AppModel?
     private var hostBackend: MacHostBackend?
+    #if DEBUG
+    private var pendingWindows: [UInt64: (surface: RemoteSurface, frame: RemoteFrameInbox.Frame?)] = [:]
+    private var remoteWindows: [UInt64: String] = [:]
+    private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
+    #endif
     private var handle: OpaquePointer?
     private var context: UnsafeMutableRawPointer?
     private var generation = UUID()
@@ -131,7 +145,21 @@ final class CoreSession: ObservableObject {
                         DispatchQueue.main.async {
                             contextObject.session?.event(data, generation: contextObject.generation)
                         }
-                    }, nil, context)
+                    }, Self.experimentalRemoteWindows ? { context, window, width, height, rgba, count in
+                        guard let context, let rgba, width > 0, height > 0, width <= 4096, height <= 2160,
+                              count == UInt(width) * UInt(height) * 4 else { return }
+                        let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
+                        if owner.frames.append(window: window, frame: .init(bytes: Data(bytes: rgba, count: Int(count)),
+                                                                            width: Int(width), height: Int(height))) {
+                            DispatchQueue.main.async {
+                                let frames = owner.frames.drain()
+                                guard let session = owner.session, session.generation == owner.generation else { return }
+                                for (window, frame) in frames {
+                                    session.displayRemoteFrame(frame, window: window)
+                                }
+                            }
+                        }
+                    } : nil, context)
                 }
             }
             guard let handle else {
@@ -196,6 +224,7 @@ final class CoreSession: ObservableObject {
         if prompt?.host == true { prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst() }
         _ = sra_stop_host(handle)
         approvedHostPeers = [:]
+        hostBackend?.stop()
         hostBackend = nil
         hosting = false
         hostPeers = []
@@ -277,6 +306,124 @@ final class CoreSession: ObservableObject {
     private func requestCatalog() {
         guard let handle, connected != nil, !disconnecting else { return }
         _ = sra_client_send(handle, #"{"command":"list_apps"}"#)
+    }
+
+    func launch(_ app: RemoteApp) {
+        guard Self.experimentalRemoteWindows, connected == app.device.id, applications.contains(app) else { return }
+        sendRemoteCommand(["command": "launch", "app": app.id])
+    }
+
+    private func sendRemoteCommand(_ command: [String: Any]) {
+        guard let handle, connected != nil, !disconnecting,
+              let data = try? JSONSerialization.data(withJSONObject: command) else { return }
+        _ = sra_client_send(handle, String(decoding: data, as: UTF8.self))
+    }
+
+    private func applyWindowEvent(_ payload: [String: Any]) {
+        #if DEBUG
+        if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
+           let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data),
+           remoteWindows[surface.id] == nil, pendingWindows.count < 8 {
+            pendingWindows[surface.id] = (surface, nil)
+        } else if let destroy = payload["WindowDestroy"] as? [String: Any],
+                  let id = (destroy["window"] as? [String: NSNumber])?["value"]?.uint64Value {
+            removeRemoteWindow(id)
+        } else if let resize = payload["WindowResize"] as? [String: Any],
+                  let id = (resize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
+                  let bounds = resize["bounds"] as? [String: Int], let w = bounds["width"], let h = bounds["height"] {
+            pendingWindows[id]?.surface.bounds = .init(width: w, height: h)
+            if let app = remoteWindows[id] {
+                proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, width: w, height: h))
+            }
+        } else if let rejection = payload["RequestRejected"] as? [String: Any],
+                  let reason = rejection["reason"] as? String, !reason.isEmpty {
+            error = Self.windowRejection(reason)
+        }
+        #endif
+    }
+
+    static func windowRejection(_ reason: String) -> String {
+        reason == "screen_recording_denied" ? String(localized: "Host has not authorized Screen Recording.") : reason
+    }
+
+    private func displayRemoteFrame(_ frame: RemoteFrameInbox.Frame, window: UInt64) {
+        #if DEBUG
+        if let app = remoteWindows[window] {
+            proxies[app]?.proxy.channel.display(frame, id: window)
+        } else if pendingWindows[window] != nil {
+            pendingWindows[window]?.frame = frame
+            openPendingWindow(window)
+        }
+        #endif
+    }
+
+    #if DEBUG
+    private func openPendingWindow(_ id: UInt64) {
+        guard let (surface, pendingFrame) = pendingWindows[id], let frame = pendingFrame,
+              let app = applications.first(where: { $0.id == surface.app?.value }) else { return }
+        pendingWindows.removeValue(forKey: id)
+        do {
+            if proxies[app.id] == nil {
+                let token = UUID()
+                let proxy = try RemoteProxy(app: app) { [weak self] message in
+                    guard let self, self.proxies[app.id]?.token == token else { return }
+                    self.proxyEvent(message, appID: app.id)
+                } ended: { [weak self] in
+                    guard let self, self.proxies[app.id]?.token == token else { return }
+                    self.proxies.removeValue(forKey: app.id)
+                    for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
+                        self.remoteWindows.removeValue(forKey: id)
+                        self.sendRemoteCommand(["command": "minimize", "window": id])
+                    }
+                }
+                proxies[app.id] = (token, proxy)
+            }
+            remoteWindows[id] = app.id
+            if let channel = proxies[app.id]?.proxy.channel {
+                channel.send(.init(kind: .open, id: id, surface: surface))
+                channel.display(frame, id: id)
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func removeRemoteWindow(_ id: UInt64) {
+        pendingWindows.removeValue(forKey: id)
+        guard let app = remoteWindows.removeValue(forKey: id) else { return }
+        if remoteWindows.values.contains(app) {
+            proxies[app]?.proxy.channel.send(.init(kind: .close, id: id))
+        } else {
+            proxies.removeValue(forKey: app)?.proxy.stop()
+        }
+    }
+
+    private func proxyEvent(_ message: ProxyMessage, appID: String) {
+        guard remoteWindows[message.id] == appID else { return }
+        switch message.kind {
+        case .input:
+            guard let input = message.input, input.window.value == message.id,
+                  let data = try? JSONEncoder().encode(input),
+                  let event = try? JSONSerialization.jsonObject(with: data) else { return }
+            sendRemoteCommand(["command": "input", "event": event])
+        case .close, .minimize:
+            if message.kind == .close { removeRemoteWindow(message.id) }
+            sendRemoteCommand(["command": "minimize", "window": message.id])
+        case .restore:
+            sendRemoteCommand(["command": "restore", "window": message.id])
+        default: break
+        }
+    }
+    #endif
+
+    private func closeRemoteWindows() {
+        #if DEBUG
+        pendingWindows.removeAll()
+        remoteWindows.removeAll()
+        let active = proxies
+        proxies.removeAll()
+        active.values.forEach { $0.proxy.stop() }
+        #endif
     }
 
     func forget(_ device: RemoteDevice) {
@@ -367,16 +514,22 @@ final class CoreSession: ObservableObject {
             pollTrust()
             requestCatalog()
         case "protocol":
+            if Self.experimentalRemoteWindows, connected != nil { applyWindowEvent(payload) }
             if let id = connected, let list = payload["AppList"] as? [String: Any],
                let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))),
                catalog != applications {
                 applications = catalog
+                #if DEBUG
+                for id in Array(pendingWindows.keys) { openPendingWindow(id) }
+                #endif
             }
         case "reconnecting":
+            closeRemoteWindows()
             connecting = connected
             connected = nil
             explicitlyPairing = false
         case "disconnected":
+            closeRemoteWindows()
             lastDisconnectedHost = connecting ?? connected
             applications = []
             disconnecting = false
@@ -425,6 +578,8 @@ final class CoreSession: ObservableObject {
 
     private func stop() {
         timer?.cancel()
+        closeRemoteWindows()
+        hostBackend?.stop()
         if let handle, let context {
             let directory = trust?.directory
             let handleAddress = UInt(bitPattern: handle)

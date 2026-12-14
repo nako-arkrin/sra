@@ -39,7 +39,7 @@ message AppStateChanged { AppId app = 1; AppInstanceId instance = 2; bool runnin
 message Rect { sint32 x = 1; sint32 y = 2; uint32 width = 3; uint32 height = 4; }
 message Window {
   WindowId window = 1; AppInstanceId instance = 2; WindowId parent = 3;
-  string title = 4; Rect bounds = 5;
+  string title = 4; Rect bounds = 5; AppId app = 6;
 }
 message WindowRef { WindowId window = 1; }
 message WindowGeometry { WindowId window = 1; Rect bounds = 2; }

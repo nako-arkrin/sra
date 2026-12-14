@@ -212,11 +212,6 @@ final class AppModel: ObservableObject {
         defaults.set(names, forKey: "selectedAppNames")
     }
 
-    func trusts(_ peer: AuthenticatedPeer) -> Bool {
-        let role = defaults.string(forKey: "role").flatMap(DeviceRole.init(rawValue:)) ?? .both
-        return role.hosts && core.paired.contains { $0.id == peer.id }
-    }
-
     init(defaults: UserDefaults = .standard, profile: String = "default", name: String? = nil) {
         self.defaults = defaults
         var name = name ?? Host.current().localizedName ?? "Mac"

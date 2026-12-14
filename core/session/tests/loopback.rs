@@ -173,6 +173,24 @@ async fn scenario() -> Result<()> {
     client.channels.control.tx.send(launch("notes")).await?;
     until(&mut client, |b| matches!(b, Body::RequestRejected(_))).await?;
     assert_eq!(platform.windows()?.len(), 2);
+    platform.set_screen_recording_denied(true);
+    client.channels.control.tx.send(launch("editor")).await?;
+    let Body::RequestRejected(rejection) =
+        tokio::time::timeout(WAIT, client.channels.control.rx.receive()).await??
+    else {
+        panic!("expected rejection before any proxy or application event");
+    };
+    assert_eq!(rejection.reason, "screen_recording_denied");
+    assert_eq!(platform.windows()?.len(), 2);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            client.channels.graphics.rx.receive()
+        )
+        .await
+        .is_err()
+    );
+    platform.set_screen_recording_denied(false);
     client.channels.control.tx.send(launch("editor")).await?;
     let Body::WindowCreate(window) =
         until(&mut client, |b| matches!(b, Body::WindowCreate(_))).await?
@@ -230,6 +248,18 @@ async fn scenario() -> Result<()> {
     assert!(frame.full);
     assert_eq!(decoder.apply(&frame)?, FrameStatus::Applied);
     assert_eq!(decoder.image().unwrap().rgba, vec![10; 64 * 64 * 4]);
+
+    platform.resize_window(window.value, 100, 80);
+    let Body::WindowResize(geometry) =
+        until(&mut client, |b| matches!(b, Body::WindowResize(_))).await?
+    else {
+        unreachable!()
+    };
+    assert_eq!(geometry.window, Some(window));
+    assert_eq!(
+        geometry.bounds.map(|bounds| (bounds.width, bounds.height)),
+        Some((100, 80))
+    );
 
     let event = InputEvent {
         window: Some(window),

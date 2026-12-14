@@ -462,8 +462,15 @@ impl Runtime<'_> {
                 if !make_launch_room(&mut self.launched, self.host.platform.as_ref()) {
                     return reject(tx, "too many app instances in this session").await;
                 }
+                let policy = self.policy()?;
+                if !policy.apps.allows(&app.value) {
+                    return reject(tx, "application is not shared").await;
+                }
                 let launch = match self.host.platform.launch(&app) {
                     Ok(launch) => launch,
+                    Err(error) if error.is::<sra_platform_api::ScreenRecordingDenied>() => {
+                        return reject(tx, "screen_recording_denied").await;
+                    }
                     Err(_) => return reject(tx, "platform could not launch application").await,
                 };
                 let id = launch.instance;
@@ -583,6 +590,7 @@ impl Runtime<'_> {
             .collect();
         let known: BTreeSet<_> = updated.keys().copied().collect();
         for entry in updated.values_mut() {
+            entry.window.app = Some(entry.app.clone());
             if entry
                 .window
                 .parent
@@ -697,8 +705,18 @@ impl Runtime<'_> {
                 break;
             };
             self.capture_cursor = Some(window);
+            let image = self.host.platform.capture(window);
+            let policy = self.host.policy(&self.peer);
+            if !self.host.trust.knows(&self.peer)
+                || !self
+                    .windows
+                    .get(&window)
+                    .is_some_and(|entry| self.visible(entry, &policy))
+            {
+                continue;
+            }
             let encoder = self.encoders.get_mut(&window).unwrap();
-            let frame = self.host.platform.capture(window).and_then(|image| {
+            let frame = image.and_then(|image| {
                 encoder.update(image.context("no captured image")?, self.compression)
             });
             match frame {
@@ -814,11 +832,44 @@ mod tests {
         frames: mpsc::Sender<PendingFrame>,
         windows: &[u64],
     ) -> Runtime<'a> {
+        let identity = Identity::generate();
+        host.trust
+            .attempt(identity.public_key(), host.trust.epoch())
+            .unwrap()
+            .0
+            .finish()
+            .unwrap();
+        let peer = identity.id();
+        host.set_policy(
+            peer,
+            PeerPolicy {
+                apps: sra_security::AppAccessPolicy::Open,
+                allow_existing_windows: true,
+                ..Default::default()
+            },
+        );
         Runtime {
             host,
-            peer: [1; 32],
+            peer,
             launched: BTreeMap::new(),
-            windows: BTreeMap::new(),
+            windows: windows
+                .iter()
+                .map(|&value| {
+                    (
+                        value,
+                        ManagedWindow {
+                            app: AppId {
+                                value: "test".into(),
+                            },
+                            window: sra_protocol::Window {
+                                window: Some(WindowId { value }),
+                                instance: Some(AppInstanceId { value }),
+                                ..Default::default()
+                            },
+                        },
+                    )
+                })
+                .collect(),
             encoders: windows
                 .iter()
                 .map(|window| (*window, Encoder::default()))

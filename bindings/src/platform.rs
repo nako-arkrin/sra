@@ -7,7 +7,7 @@ use sra_graphics::Image;
 use sra_input::InputState;
 use sra_platform_api::{
     AppDiscovery, AppLauncher, ClipboardProvider, InputInjector, LaunchResult, ManagedWindow,
-    PermissionManager, WindowCapture, WindowManager,
+    PermissionManager, ScreenRecordingDenied, WindowCapture, WindowManager,
 };
 use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent};
 
@@ -93,7 +93,11 @@ impl AppLauncher for NativePlatform {
     }
 
     fn launch(&self, app: &AppId) -> Result<LaunchResult> {
-        self.json("launch", app)
+        let bytes = self.request("launch", app)?;
+        if bytes == br#""screen_recording_denied""# {
+            return Err(ScreenRecordingDenied.into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     fn activate(&self, instance: u64) -> Result<()> {
