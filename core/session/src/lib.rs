@@ -17,6 +17,7 @@ pub use host::Host;
 
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Trust(Arc<TrustStore>);
