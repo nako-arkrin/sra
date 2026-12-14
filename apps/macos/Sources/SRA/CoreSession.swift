@@ -92,6 +92,10 @@ final class CoreSession: ObservableObject {
     private var found: [String: (RemoteDevice, String)] = [:]
     private var names: [String: String]
     @Published private(set) var connecting: String?
+    @Published private(set) var filesAllowed = false
+    @Published var pendingOpenFileURL: URL?
+    @Published var fileTransferStatus: String?
+    private var nextTransferID: UInt64 = 1
     private var automaticHosts: AutomaticHostSelection {
         didSet {
             if oldValue.manualHosts != automaticHosts.manualHosts {
@@ -333,6 +337,87 @@ final class CoreSession: ObservableObject {
         sendRemoteCommand(["command": "launch", "app": app.id])
     }
 
+    func openFile(_ url: URL, with app: RemoteApp) {
+        guard connected == app.device.id, applications.contains(app) else { return }
+        guard filesAllowed else {
+            error = Self.fileTransferError("file_sharing_disabled")
+            return
+        }
+        let paths = RemoteFileDrop.regularFilePaths(from: [url])
+        guard let path = paths.first else {
+            error = Self.fileTransferError("not_a_regular_file")
+            return
+        }
+        let transferID = nextTransferID
+        nextTransferID += 1
+        fileTransferStatus = String(localized: "Sending \(url.lastPathComponent) to \(app.name)…")
+        sendRemoteCommand([
+            "command": "send_file",
+            "transfer_id": transferID,
+            "path": path,
+            "name": url.lastPathComponent,
+            "app": app.id,
+            "action": "open_with_app",
+        ])
+    }
+
+    func dropFiles(_ drop: RemoteFileDrop) {
+        guard connected != nil else { return }
+        guard filesAllowed else {
+            error = Self.fileTransferError("file_sharing_disabled")
+            return
+        }
+        for path in drop.paths {
+            let url = URL(fileURLWithPath: path)
+            let transferID = nextTransferID
+            nextTransferID += 1
+            fileTransferStatus = String(localized: "Sending \(url.lastPathComponent)…")
+            sendRemoteCommand([
+                "command": "send_file",
+                "transfer_id": transferID,
+                "path": path,
+                "name": url.lastPathComponent,
+                "window": drop.window.value,
+                "drop_x": drop.x,
+                "drop_y": drop.y,
+                "action": "drop_on_window",
+            ])
+        }
+    }
+
+    private func applyFileEvent(_ payload: [String: Any]) {
+        if let permission = payload["FilePermission"] as? [String: Any],
+           let allowed = permission["allowed"] as? Bool {
+            filesAllowed = allowed
+        } else if let result = payload["FileTransferResult"] as? [String: Any],
+                  let ok = result["ok"] as? Bool {
+            fileTransferStatus = nil
+            if !ok {
+                let reason = result["error"] as? String ?? "file_transfer_failed"
+                error = Self.fileTransferError(reason)
+            }
+        }
+    }
+
+    static func fileTransferError(_ reason: String) -> String {
+        switch reason {
+        case "file_sharing_disabled":
+            return String(localized: "File sharing is turned off for this device on the Host. Enable it in Host Settings › Sharing.")
+        case "file_too_large":
+            return String(localized: "This file exceeds the 64 MB transfer limit.")
+        case "not_a_regular_file":
+            return String(localized: "Only individual files can be sent to a remote app.")
+        case "target_window_unavailable":
+            return String(localized: "The target remote window is no longer available.")
+        case "application is not shared":
+            return String(localized: "That application is no longer shared by the Host.")
+        case "screen_recording_denied":
+            return String(localized: "Host has not authorized Screen Recording.")
+        default:
+            return reason
+        }
+    }
+
     private func sendRemoteCommand(_ command: [String: Any]) {
         guard let handle, connected != nil, !disconnecting,
               let data = try? JSONSerialization.data(withJSONObject: command) else { return }
@@ -443,6 +528,18 @@ final class CoreSession: ObservableObject {
     }
 
     private func proxyEvent(_ message: ProxyMessage, appID: String) {
+        if message.kind == .dropFiles, let drop = message.fileDrop {
+            if message.id == 0 {
+                if let app = applications.first(where: { $0.id == appID }) {
+                    for path in drop.paths {
+                        openFile(URL(fileURLWithPath: path), with: app)
+                    }
+                }
+            } else if remoteWindows[message.id] == appID {
+                dropFiles(drop)
+            }
+            return
+        }
         guard remoteWindows[message.id] == appID else { return }
         switch message.kind {
         case .input:
@@ -567,6 +664,7 @@ final class CoreSession: ObservableObject {
             pollTrust()
             requestCatalog()
         case "protocol":
+            if connected != nil { applyFileEvent(payload) }
             if Self.experimentalRemoteWindows, connected != nil { applyWindowEvent(payload) }
             if let id = connected, let list = payload["AppList"] as? [String: Any],
                let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))),
@@ -578,11 +676,15 @@ final class CoreSession: ObservableObject {
             }
         case "reconnecting":
             closeRemoteWindows()
+            filesAllowed = false
+            fileTransferStatus = nil
             connecting = connected
             connected = nil
             explicitlyPairing = false
         case "disconnected":
             closeRemoteWindows()
+            filesAllowed = false
+            fileTransferStatus = nil
             lastDisconnectedHost = connecting ?? connected
             applications = []
             disconnecting = false

@@ -38,6 +38,7 @@ pub struct PeerPolicy {
     pub apps: AppAccessPolicy,
     pub allow_existing_windows: bool,
     pub clipboard: bool,
+    pub files: bool,
 }
 
 pub fn random<const N: usize>() -> [u8; N] {

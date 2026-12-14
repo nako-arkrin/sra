@@ -112,6 +112,29 @@ pub trait ClipboardProvider: Send + Sync {
     fn write(&self, content: &ClipboardSync) -> Result<()>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAction {
+    DropOnWindow,
+    OpenWithApp,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct IncomingFile {
+    pub transfer_id: u64,
+    pub name: String,
+    pub path: String,
+    pub app: AppId,
+    pub window: Option<u64>,
+    pub drop_x: Option<f64>,
+    pub drop_y: Option<f64>,
+    pub action: FileAction,
+}
+
+pub trait FileHandler: Send + Sync {
+    fn open_file(&self, file: &IncomingFile, peer: &[u8; 32]) -> Result<LaunchResult>;
+}
+
 pub trait AudioCapture: Send + Sync {
     fn next_block(&self) -> Result<Option<Vec<f32>>>;
 }
@@ -131,6 +154,7 @@ pub trait HostPlatform:
     + AppLauncher
     + InputInjector
     + ClipboardProvider
+    + FileHandler
     + PermissionManager
 {
 }
@@ -142,6 +166,7 @@ impl<T> HostPlatform for T where
         + AppLauncher
         + InputInjector
         + ClipboardProvider
+        + FileHandler
         + PermissionManager
 {
 }
@@ -149,11 +174,14 @@ impl<T> HostPlatform for T where
 #[derive(Default)]
 struct Memory {
     apps: BTreeMap<String, String>,
+    file_extensions: BTreeMap<String, Vec<String>>,
+    content_types: BTreeMap<String, Vec<String>>,
     windows: BTreeMap<u64, ManagedWindow>,
     instances: BTreeMap<u64, String>,
     active_window: Option<u64>,
     images: BTreeMap<u64, Image>,
     clipboard: Option<ClipboardSync>,
+    opened_files: Vec<IncomingFile>,
     input: Vec<InputEvent>,
     resets: Vec<InputState>,
     local_input: bool,
@@ -168,6 +196,29 @@ pub struct MockPlatform(Mutex<Memory>);
 impl MockPlatform {
     pub fn add_app(&self, id: &str, name: &str) {
         self.0.lock().unwrap().apps.insert(id.into(), name.into());
+    }
+
+    pub fn add_app_with_types(
+        &self,
+        id: &str,
+        name: &str,
+        file_extensions: &[&str],
+        content_types: &[&str],
+    ) {
+        let mut state = self.0.lock().unwrap();
+        state.apps.insert(id.into(), name.into());
+        state.file_extensions.insert(
+            id.into(),
+            file_extensions.iter().map(|s| (*s).to_string()).collect(),
+        );
+        state.content_types.insert(
+            id.into(),
+            content_types.iter().map(|s| (*s).to_string()).collect(),
+        );
+    }
+
+    pub fn opened_files(&self) -> Vec<IncomingFile> {
+        self.0.lock().unwrap().opened_files.clone()
     }
 
     pub fn inputs(&self) -> Vec<InputEvent> {
@@ -211,16 +262,16 @@ impl MockPlatform {
 
 impl AppDiscovery for MockPlatform {
     fn apps(&self) -> Result<Vec<App>> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
+        let state = self.0.lock().unwrap();
+        Ok(state
             .apps
             .iter()
             .map(|(id, name)| App {
                 app: Some(AppId { value: id.clone() }),
                 name: name.clone(),
                 icon_png: Vec::new(),
+                file_extensions: state.file_extensions.get(id).cloned().unwrap_or_default(),
+                content_types: state.content_types.get(id).cloned().unwrap_or_default(),
             })
             .collect())
     }
@@ -344,6 +395,31 @@ impl ClipboardProvider for MockPlatform {
     }
 }
 
+impl FileHandler for MockPlatform {
+    fn open_file(&self, file: &IncomingFile, _peer: &[u8; 32]) -> Result<LaunchResult> {
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.screen_recording_denied {
+                return Err(ScreenRecordingDenied.into());
+            }
+            ensure!(state.apps.contains_key(&file.app.value), "unknown app");
+            state.opened_files.push(file.clone());
+            if file.action == FileAction::DropOnWindow
+                && let Some(window_id) = file.window
+                && let Some(managed) = state.windows.get(&window_id)
+                && let Some(instance) = managed.window.instance
+            {
+                return Ok(LaunchResult {
+                    instance: instance.value,
+                    new_instance: false,
+                    created_windows: BTreeSet::new(),
+                });
+            }
+        }
+        self.launch(&file.app)
+    }
+}
+
 impl PermissionManager for MockPlatform {
     fn capabilities(&self) -> Vec<Capability> {
         vec![
@@ -352,6 +428,7 @@ impl PermissionManager for MockPlatform {
             Capability::Zstd,
             Capability::Input,
             Capability::Clipboard,
+            Capability::Files,
         ]
     }
 

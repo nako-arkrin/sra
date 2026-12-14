@@ -3,11 +3,12 @@ import AppKit
 import CryptoKit
 
 struct ProxyMessage: Codable {
-    enum Kind: String, Codable { case open, close, frame, input, minimize, restore, resize }
+    enum Kind: String, Codable { case open, close, frame, input, minimize, restore, resize, dropFiles }
     let kind: Kind
     let id: UInt64
     var surface: RemoteSurface?
     var input: RemoteInput?
+    var fileDrop: RemoteFileDrop?
     var width: Int?
     var height: Int?
 }
@@ -111,7 +112,7 @@ final class RemoteProxy {
         do {
             try FileManager.default.createDirectory(at: binaries, withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: source, to: binary)
-            var info: [String: String] = [
+            var info: [String: Any] = [
                 "CFBundleIdentifier": "io.github.nako-arkrin.sra.proxy.\(identity)",
                 "CFBundleName": app.name,
                 "CFBundleDisplayName": app.name,
@@ -119,6 +120,20 @@ final class RemoteProxy {
                 "CFBundlePackageType": "APPL",
                 "CFBundleVersion": "1"
             ]
+            if !app.fileExtensions.isEmpty || !app.contentTypes.isEmpty {
+                var docType: [String: Any] = [
+                    "CFBundleTypeName": "\(app.name) Document",
+                    "CFBundleTypeRole": "Editor",
+                    "LSHandlerRank": "Alternate",
+                ]
+                if !app.fileExtensions.isEmpty {
+                    docType["CFBundleTypeExtensions"] = app.fileExtensions
+                }
+                if !app.contentTypes.isEmpty {
+                    docType["LSItemContentTypes"] = app.contentTypes
+                }
+                info["CFBundleDocumentTypes"] = [docType]
+            }
             if let icon = app.icon, let image = NSImage(data: icon),
                let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 128, pixelsHigh: 128,
                                              bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -175,6 +190,22 @@ final class RemoteProxy {
 }
 
 @MainActor
+private final class RemoteProxyAppDelegate: NSObject, NSApplicationDelegate {
+    let channel: ProxyChannel
+
+    init(channel: ProxyChannel) {
+        self.channel = channel
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let paths = RemoteFileDrop.regularFilePaths(from: urls)
+        guard !paths.isEmpty else { return }
+        let drop = RemoteFileDrop(window: WireID(value: 0), paths: paths, x: 0.5, y: 0.5)
+        channel.send(.init(kind: .dropFiles, id: 0, fileDrop: drop))
+    }
+}
+
+@MainActor
 enum RemoteProxyHelper {
     static func run() {
         let app = NSApplication.shared
@@ -187,14 +218,18 @@ enum RemoteProxyHelper {
         menu.addItem(appItem)
         app.mainMenu = menu
         let channel = ProxyChannel(input: .standardInput, output: .standardOutput)
+        let delegate = RemoteProxyAppDelegate(channel: channel)
+        app.delegate = delegate
         var windows: [UInt64: RemoteWindow] = [:]
         channel.start { message, data in
             switch message.kind {
             case .open:
                 guard let surface = message.surface, surface.id == message.id, windows[surface.id] == nil else { return }
-                let window = RemoteWindow(surface: surface) { input in
+                let window = RemoteWindow(surface: surface, deliver: { input in
                     channel.send(.init(kind: .input, id: surface.id, input: input))
-                }
+                }, onDropFiles: { drop in
+                    channel.send(.init(kind: .dropFiles, id: surface.id, fileDrop: drop))
+                })
                 window.didClose = {
                     windows.removeValue(forKey: surface.id)
                     channel.send(.init(kind: .close, id: surface.id))
