@@ -29,6 +29,9 @@
 "Review Permissions" = "检查权限";
 "Change these permissions any time in System Settings." = "你可以随时在系统设置中更改这些权限。";
 "Screen Recording" = "屏幕录制";
+"Screen Recording and unattended access" = "了解屏幕录制与无人值守的限制";
+"First, allow Screen Recording on this Mac. This lets SRA capture shared windows without a picker for each window. macOS may separately ask you to confirm direct screen access. Someone at this Mac must respond to system prompts or change permissions." = "请先在此 Mac 上允许屏幕录制。SRA 即可捕捉共享窗口，无需逐个从系统选择器中选取。macOS 可能另行要求确认直接访问屏幕。系统提示和权限变更均须在主机上操作。";
+"Capture requires a logged-in desktop session. After a FileVault restart, someone must log in first. A locked screen or a Mac without a display may prevent capture." = "捕捉窗口需要已登录的桌面会话。启用 FileVault 的 Mac 重启后，须先在主机上登录。锁屏或未连接显示器时，可能无法捕捉窗口。";
 "Share an app window, not your entire desktop." = "只共享应用窗口，不共享整个桌面。";
 "Accessibility" = "辅助功能";
 "Let your paired Mac control shared app windows." = "允许已配对的 Mac 控制共享的应用窗口。";

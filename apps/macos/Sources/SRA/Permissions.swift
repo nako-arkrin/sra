@@ -54,6 +54,29 @@ struct PermissionSteps: View {
     var host: Bool
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            permissionRows
+            if host {
+                DisclosureGroup("Screen Recording and unattended access") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("First, allow Screen Recording on this Mac. This lets SRA capture shared windows without a picker for each window. macOS may separately ask you to confirm direct screen access. Someone at this Mac must respond to system prompts or change permissions.")
+                        Text("Capture requires a logged-in desktop session. After a FileVault restart, someone must log in first. A locked screen or a Mac without a display may prevent capture.")
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 6)
+                }
+            }
+        }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            permissions.refresh()
+        }
+        .onAppear {
+            permissions.refresh()
+        }
+    }
+
+    private var permissionRows: some View {
         VStack(spacing: 0) {
             if host {
                 row("Screen Recording", icon: "record.circle", detail: "Share an app window, not your entire desktop.",
@@ -78,12 +101,6 @@ struct PermissionSteps: View {
                 prepare: permissions.checkNetwork)
         }
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-            permissions.refresh()
-        }
-        .onAppear {
-            permissions.refresh()
-        }
     }
 
     private var networkLabel: LocalizedStringKey {
