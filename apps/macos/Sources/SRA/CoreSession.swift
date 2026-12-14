@@ -51,7 +51,9 @@ private final class EventContext {
 @MainActor
 final class CoreSession: ObservableObject {
     static let experimentalRemoteWindows: Bool = {
-        #if DEBUG
+        #if SRA_EXPERIMENTAL_TRIAL
+        true
+        #elseif DEBUG
         ProcessInfo.processInfo.environment["SRA_EXPERIMENTAL_REMOTE_WINDOWS"] == "1"
         #else
         false
@@ -73,7 +75,7 @@ final class CoreSession: ObservableObject {
     private let defaults: UserDefaults
     weak var model: AppModel?
     private var hostBackend: MacHostBackend?
-    #if DEBUG
+    #if DEBUG || SRA_EXPERIMENTAL_TRIAL
     private var pendingWindows: [UInt64: (surface: RemoteSurface, frame: RemoteFrameInbox.Frame?)] = [:]
     private var windowSurfaces: [UInt64: RemoteSurface] = [:]
     private var detachedWindows = DetachedProxyWindows()
@@ -316,7 +318,7 @@ final class CoreSession: ObservableObject {
 
     func launch(_ app: RemoteApp) {
         guard Self.experimentalRemoteWindows, connected == app.device.id, applications.contains(app) else { return }
-        #if DEBUG
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         let detached = detachedWindows.take(appID: app.id)
         if !detached.isEmpty {
             for surface in detached {
@@ -336,7 +338,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func applyWindowEvent(_ payload: [String: Any]) {
-        #if DEBUG
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
            let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data),
            remoteWindows[surface.id] == nil, pendingWindows.count < 8 {
@@ -368,7 +370,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func displayRemoteFrame(_ frame: RemoteFrameInbox.Frame, window: UInt64) {
-        #if DEBUG
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         if let app = remoteWindows[window] {
             proxies[app]?.proxy.channel.display(frame, id: window)
         } else if pendingWindows[window] != nil {
@@ -378,7 +380,7 @@ final class CoreSession: ObservableObject {
         #endif
     }
 
-    #if DEBUG
+    #if DEBUG || SRA_EXPERIMENTAL_TRIAL
     private func openPendingWindow(_ id: UInt64) {
         guard let (surface, pendingFrame) = pendingWindows[id], let frame = pendingFrame,
               let app = applications.first(where: { $0.id == surface.app?.value }) else { return }
@@ -442,7 +444,7 @@ final class CoreSession: ObservableObject {
     #endif
 
     private func closeRemoteWindows() {
-        #if DEBUG
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         pendingWindows.removeAll()
         windowSurfaces.removeAll()
         detachedWindows = DetachedProxyWindows()
@@ -546,7 +548,7 @@ final class CoreSession: ObservableObject {
                let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))),
                catalog != applications {
                 applications = catalog
-                #if DEBUG
+                #if DEBUG || SRA_EXPERIMENTAL_TRIAL
                 for id in Array(pendingWindows.keys) { openPendingWindow(id) }
                 #endif
             }

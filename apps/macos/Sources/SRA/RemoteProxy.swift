@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || SRA_EXPERIMENTAL_TRIAL
 import AppKit
 import CryptoKit
 

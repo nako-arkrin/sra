@@ -4,12 +4,11 @@ import SwiftUI
 @main
 enum SRAEntry {
     @MainActor static func main() {
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        if CommandLine.arguments.dropFirst().first == "--sra-proxy-helper" { RemoteProxyHelper.run(); return }
+        #endif
         #if DEBUG
-        switch CommandLine.arguments.dropFirst().first {
-        case "--sra-proxy-helper": RemoteProxyHelper.run(); return
-        case "--sra-simulated-proxy": SimulatedProxy.run(); return
-        default: break
-        }
+        if CommandLine.arguments.dropFirst().first == "--sra-simulated-proxy" { SimulatedProxy.run(); return }
         #endif
         SRAApp.main()
     }
@@ -34,13 +33,18 @@ struct SRAApp: App {
         }.flatMap { name in
             name.range(of: "^[A-Za-z0-9-]{1,40}$", options: .regularExpression) != nil ? name : nil
         }
-        let defaults = profile.flatMap { UserDefaults(suiteName: "io.github.nako-arkrin.sra.profile.\($0)") } ?? .standard
+        #if SRA_EXPERIMENTAL_TRIAL
+        let storageProfile = "remote-window-trial.\(profile ?? "default")"
+        #else
+        let storageProfile = profile ?? "default"
+        #endif
+        let defaults = (profile == nil ? nil : UserDefaults(suiteName: "io.github.nako-arkrin.sra.profile.\(storageProfile)")) ?? .standard
         _setupComplete = AppStorage(wrappedValue: false, "setupComplete", store: defaults)
         _role = AppStorage(wrappedValue: .both, "role", store: defaults)
         _onboardingStep = AppStorage(wrappedValue: .welcome, "onboardingStep", store: defaults)
         _sharingPaused = AppStorage(wrappedValue: false, "sharingPaused", store: defaults)
         _backgroundSharingNoticeSeen = AppStorage(wrappedValue: false, "backgroundSharingNoticeSeen", store: defaults)
-        _model = StateObject(wrappedValue: AppModel(defaults: defaults, profile: profile ?? "default", name: profile))
+        _model = StateObject(wrappedValue: AppModel(defaults: defaults, profile: storageProfile, name: profile))
     }
 
     var body: some Scene {
@@ -309,8 +313,13 @@ struct Onboarding: View {
             VStack(alignment: .leading, spacing: 17) {
                 feature("Browse apps from another Mac", "Find shared apps on nearby Macs in one launcher.",
                         icon: "macbook.and.iphone")
+                #if SRA_EXPERIMENTAL_TRIAL
+                feature("Experimental remote windows", "Try opening a shared app after pairing. Remote windows are not yet verified end to end.",
+                        icon: "macwindow")
+                #else
                 feature("Remote windows are not yet available", "This preview supports pairing and browsing shared apps.",
                         icon: "macwindow")
+                #endif
                 feature("You decide what to share", "Choose who can connect and which apps they can access.",
                         icon: "lock.shield")
             }
