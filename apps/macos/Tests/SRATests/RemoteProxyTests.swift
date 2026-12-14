@@ -4,6 +4,31 @@ import XCTest
 @testable import SRA
 
 final class RemoteProxyTests: XCTestCase {
+    func testLocalInputUsesThreeSecondHIDIdleWindow() {
+        var ages: [CGEventType: TimeInterval] = [.keyDown: 2.99]
+        func active() -> Bool {
+            HostLocalInput.isActive { state, type in
+                XCTAssertEqual(state, .hidSystemState)
+                return ages[type] ?? 100
+            }
+        }
+        XCTAssertTrue(active())
+        ages[.keyDown] = 3
+        XCTAssertFalse(active())
+        ages[.scrollWheel] = 0
+        XCTAssertTrue(active())
+        ages[.scrollWheel] = 3
+        XCTAssertFalse(active())
+    }
+
+    func testSyntheticEventsUsePrivateStateNotCheckedByLocalDetector() throws {
+        let source = try XCTUnwrap(HostLocalInput.makeRemoteSource())
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true))
+        XCTAssertEqual(event.getIntegerValueField(.eventSourceStateID), Int64(source.sourceStateID.rawValue))
+        XCTAssertNotEqual(source.sourceStateID, .hidSystemState)
+        XCTAssertFalse(HostLocalInput.isActive { state, _ in state == source.sourceStateID ? 0 : 3 })
+    }
+
     @MainActor
     func testOverlappingAccessibilityWindowsRequireUniqueTitle() {
         let frame = CGRect(x: 20, y: 30, width: 600, height: 400)

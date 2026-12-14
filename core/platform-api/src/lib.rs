@@ -42,6 +42,17 @@ impl std::fmt::Display for InputTargetUnavailable {
 
 impl std::error::Error for InputTargetUnavailable {}
 
+#[derive(Debug)]
+pub struct LocalInputActive;
+
+impl std::fmt::Display for LocalInputActive {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the Host is being used locally")
+    }
+}
+
+impl std::error::Error for LocalInputActive {}
+
 pub trait WindowCapture: Send + Sync {
     fn capture(&self, window: u64) -> Result<Option<Image>>;
 }
@@ -108,6 +119,9 @@ pub trait AudioCapture: Send + Sync {
 pub trait PermissionManager: Send + Sync {
     fn capabilities(&self) -> Vec<Capability>;
     fn remote_input_allowed(&self) -> bool;
+    fn local_input_active(&self) -> bool {
+        false
+    }
 }
 
 pub trait HostPlatform:
@@ -307,9 +321,10 @@ impl InputInjector for MockPlatform {
         if state.input_target_unavailable {
             return Err(InputTargetUnavailable.into());
         }
-        if !state.local_input {
-            state.input.push(event.clone());
+        if state.local_input {
+            return Err(LocalInputActive.into());
         }
+        state.input.push(event.clone());
         Ok(())
     }
 
@@ -341,6 +356,10 @@ impl PermissionManager for MockPlatform {
     }
 
     fn remote_input_allowed(&self) -> bool {
-        !self.0.lock().unwrap().local_input
+        true
+    }
+
+    fn local_input_active(&self) -> bool {
+        self.0.lock().unwrap().local_input
     }
 }
