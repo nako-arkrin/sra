@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
-use sra_graphics::Image;
+pub use sra_graphics::{
+    EncodedVideo, Image, VideoDecoder as HardwareDecoder, VideoEncoder as HardwareEncoder,
+};
 use sra_input::InputState;
 use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent, Rect, Window};
 
@@ -55,6 +57,9 @@ impl std::error::Error for LocalInputActive {}
 
 pub trait WindowCapture: Send + Sync {
     fn capture(&self, window: u64) -> Result<Option<Image>>;
+    fn video_encoder(&self) -> Option<Arc<dyn HardwareEncoder>> {
+        None
+    }
 }
 
 pub trait WindowManager: Send + Sync {
@@ -97,14 +102,6 @@ pub trait InputInjector: Send + Sync {
 pub trait VirtualDisplay: Send + Sync {
     fn create(&self, width: u32, height: u32) -> Result<u64>;
     fn destroy(&self, display: u64) -> Result<()>;
-}
-
-pub trait HardwareEncoder: Send + Sync {
-    fn encode(&self, image: &Image) -> Result<Vec<u8>>;
-}
-
-pub trait HardwareDecoder: Send + Sync {
-    fn decode(&self, data: &[u8]) -> Result<Image>;
 }
 
 pub trait ClipboardProvider: Send + Sync {
@@ -159,6 +156,7 @@ struct Memory {
     local_input: bool,
     screen_recording_denied: bool,
     input_target_unavailable: bool,
+    video_encoder: Option<Arc<dyn HardwareEncoder>>,
     next: u64,
 }
 
@@ -192,6 +190,10 @@ impl MockPlatform {
 
     pub fn set_screen_recording_denied(&self, denied: bool) {
         self.0.lock().unwrap().screen_recording_denied = denied;
+    }
+
+    pub fn set_video_encoder(&self, encoder: Option<Arc<dyn HardwareEncoder>>) {
+        self.0.lock().unwrap().video_encoder = encoder;
     }
 
     pub fn resize_window(&self, window: u64, width: u32, height: u32) {
@@ -313,6 +315,10 @@ impl WindowCapture for MockPlatform {
     fn capture(&self, window: u64) -> Result<Option<Image>> {
         Ok(self.0.lock().unwrap().images.get(&window).cloned())
     }
+
+    fn video_encoder(&self) -> Option<Arc<dyn HardwareEncoder>> {
+        self.0.lock().unwrap().video_encoder.clone()
+    }
 }
 
 impl InputInjector for MockPlatform {
@@ -346,13 +352,17 @@ impl ClipboardProvider for MockPlatform {
 
 impl PermissionManager for MockPlatform {
     fn capabilities(&self) -> Vec<Capability> {
-        vec![
+        let mut caps = vec![
             Capability::Qoi,
             Capability::Lz4,
             Capability::Zstd,
             Capability::Input,
             Capability::Clipboard,
-        ]
+        ];
+        if self.0.lock().unwrap().video_encoder.is_some() {
+            caps.push(Capability::HardwareVideo);
+        }
+        caps
     }
 
     fn remote_input_allowed(&self) -> bool {

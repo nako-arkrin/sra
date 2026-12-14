@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sra_discovery::Discovery;
+use sra_graphics::VideoDecoder;
 use sra_platform_api::{HostPlatform, MockPlatform};
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_session::{Approval, ApprovalRequest, Host, NotPaired, Trust};
@@ -51,6 +52,7 @@ pub struct SraHandle {
     host: Mutex<Option<HostService>>,
     next_host: AtomicU64,
     client: Mutex<Option<client::Commands>>,
+    video_decoder: Mutex<Option<Arc<dyn VideoDecoder>>>,
     approval: Arc<Approvals>,
 }
 
@@ -211,6 +213,7 @@ pub unsafe extern "C" fn sra_create(
         host: Mutex::default(),
         next_host: AtomicU64::new(1),
         client: Mutex::default(),
+        video_decoder: Mutex::default(),
         approval: Arc::default(),
     }))
 }
@@ -424,6 +427,30 @@ pub unsafe extern "C" fn sra_discover(handle: *const SraHandle, timeout_ms: u32)
     0
 }
 
+/// Register or clear a native hardware video decoder callback for outgoing client sessions.
+///
+/// # Safety
+/// Handle must be live. Decoder callback context must remain valid until cleared or sra_destroy
+/// returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_set_video_decoder(
+    handle: *const SraHandle,
+    callback: SraPlatformCallback,
+    context: *mut c_void,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let decoder = callback.map(|_| {
+        Arc::new(platform::NativeVideoDecoder::new(
+            callback,
+            context as usize,
+        )) as Arc<dyn VideoDecoder>
+    });
+    *handle.video_decoder.lock().unwrap() = decoder;
+    0
+}
+
 /// Start a client connection to a discovered or pinned host; negotiate or prompt for pairing.
 ///
 /// # Safety
@@ -482,6 +509,7 @@ unsafe fn start_client(
         trust: handle.trust.clone(),
         approval: (!trusted_only).then(|| handle.approval("client", 0)),
         callbacks: handle.callbacks,
+        video_decoder: handle.video_decoder.lock().unwrap().clone(),
         address,
         host,
     };

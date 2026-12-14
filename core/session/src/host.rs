@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use sra_graphics::Encoder;
+use sra_graphics::{Encoder, VideoEncoder};
 use sra_input::InputState;
 use sra_platform_api::{HostPlatform, ManagedWindow};
 use sra_protocol::{
@@ -130,6 +130,7 @@ impl Host {
             })
             .await?;
         let (request, support) = tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
+            let has_video = self.platform.video_encoder().is_some();
             let platform_caps = self.platform.capabilities();
             let support = exchange(
                 &mut channels,
@@ -143,7 +144,7 @@ impl Host {
                                 | Capability::Zstd
                                 | Capability::Input
                                 | Capability::Clipboard
-                        )
+                        ) || (*cap == Capability::HardwareVideo && has_video)
                     })
                     .collect::<Vec<_>>(),
             )
@@ -198,6 +199,9 @@ impl Host {
             clipboard_enabled: false,
             frames,
             qoi: caps(Capability::Qoi),
+            video_encoder: caps(Capability::HardwareVideo)
+                .then(|| self.platform.video_encoder())
+                .flatten(),
             input_cap: caps(Capability::Input),
             clipboard_cap: caps(Capability::Clipboard),
             compression,
@@ -318,6 +322,7 @@ struct Runtime<'a> {
     frames: mpsc::Sender<PendingFrame>,
     stale: BTreeMap<u64, Option<Arc<AtomicBool>>>,
     qoi: bool,
+    video_encoder: Option<Arc<dyn VideoEncoder>>,
     input_cap: bool,
     clipboard_cap: bool,
     compression: Compression,
@@ -331,6 +336,11 @@ struct PendingFrame {
 impl Drop for Runtime<'_> {
     fn drop(&mut self) {
         self.release_input();
+        if let Some(video) = &self.video_encoder {
+            for &window in self.encoders.keys() {
+                video.reset(window);
+            }
+        }
     }
 }
 
@@ -673,6 +683,9 @@ impl Runtime<'_> {
                         && let Some(encoder) = self.encoders.get_mut(&window.value)
                     {
                         encoder.resync();
+                        if let Some(video) = &self.video_encoder {
+                            video.reset(window.value);
+                        }
                     }
                 }
             }
@@ -682,6 +695,9 @@ impl Runtime<'_> {
                     && let Some(encoder) = self.encoders.get_mut(&window.value)
                 {
                     encoder.resync();
+                    if let Some(video) = &self.video_encoder {
+                        video.reset(window.value);
+                    }
                 }
             }
             _ => return reject(tx, "message is not supported on the control channel").await,
@@ -740,6 +756,9 @@ impl Runtime<'_> {
         }
         for id in removed {
             self.encoders.remove(&id);
+            if let Some(video) = &self.video_encoder {
+                video.reset(id);
+            }
             self.stale.remove(&id);
             self.paused.remove(&id);
             self.deactivate_input_window(id);
@@ -847,8 +866,14 @@ impl Runtime<'_> {
                 continue;
             }
             let encoder = self.encoders.get_mut(&window).unwrap();
+            let video = self.video_encoder.as_deref();
             let frame = image.and_then(|image| {
-                encoder.update(image.context("no captured image")?, self.compression)
+                encoder.update_adaptive(
+                    window,
+                    image.context("no captured image")?,
+                    self.compression,
+                    video,
+                )
             });
             match frame {
                 Ok(Some(mut frame)) => {
@@ -870,6 +895,9 @@ impl Runtime<'_> {
                 Ok(None) => {}
                 Err(_) => {
                     encoder.resync();
+                    if let Some(video) = &self.video_encoder {
+                        video.reset(window);
+                    }
                     if !matches!(self.stale.insert(window, None), Some(None)) {
                         slot.send(PendingFrame {
                             body: Body::StreamResync(stream_for(window)),
@@ -1018,6 +1046,7 @@ mod tests {
             clipboard_enabled: false,
             frames,
             qoi: true,
+            video_encoder: None,
             input_cap: false,
             clipboard_cap: false,
             compression: Compression::None,

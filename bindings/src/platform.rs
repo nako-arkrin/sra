@@ -1,19 +1,21 @@
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sra_graphics::Image;
+use sra_graphics::{EncodedVideo, Image, VideoDecoder, VideoEncoder};
 use sra_input::InputState;
 use sra_platform_api::{
     AppDiscovery, AppLauncher, ClipboardProvider, InputInjector, InputTargetUnavailable,
     LaunchResult, LocalInputActive, ManagedWindow, PermissionManager, ScreenRecordingDenied,
     WindowCapture, WindowManager,
 };
-use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent};
+use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent, VideoCodec, VideoFrame};
 
 use crate::SraPlatformCallback;
 
+#[derive(Clone, Copy)]
 pub(crate) struct NativePlatform {
     callback: SraPlatformCallback,
     context: usize,
@@ -24,9 +26,8 @@ impl NativePlatform {
         Self { callback, context }
     }
 
-    fn request(&self, operation: &str, input: &impl Serialize) -> Result<Vec<u8>> {
+    fn request_bytes(&self, operation: &str, request: &[u8]) -> Result<Vec<u8>> {
         let mut response = Vec::new();
-        let request = serde_json::to_vec(input)?;
         let result = (self.callback.unwrap())(
             self.context as *mut c_void,
             operation.as_ptr(),
@@ -43,8 +44,69 @@ impl NativePlatform {
         Ok(response)
     }
 
+    fn request(&self, operation: &str, input: &impl Serialize) -> Result<Vec<u8>> {
+        let request = serde_json::to_vec(input)?;
+        self.request_bytes(operation, &request)
+    }
+
     fn json<T: DeserializeOwned>(&self, operation: &str, input: &impl Serialize) -> Result<T> {
         Ok(serde_json::from_slice(&self.request(operation, input)?)?)
+    }
+}
+
+impl VideoEncoder for NativePlatform {
+    fn encode(&self, window: u64, image: &Image, force_keyframe: bool) -> Result<EncodedVideo> {
+        let mut request = Vec::with_capacity(17 + image.rgba.len());
+        request.extend_from_slice(&window.to_be_bytes());
+        request.extend_from_slice(&image.width.to_be_bytes());
+        request.extend_from_slice(&image.height.to_be_bytes());
+        request.push(u8::from(force_keyframe));
+        request.extend_from_slice(&image.rgba);
+        let bytes = self.request_bytes("video_encode", &request)?;
+        ensure!(bytes.len() > 2, "invalid encoded video response");
+        let codec = VideoCodec::try_from(i32::from(bytes[0]))
+            .ok()
+            .filter(|codec| *codec != VideoCodec::Unspecified)
+            .ok_or_else(|| anyhow::anyhow!("unsupported video codec: {}", bytes[0]))?;
+        let keyframe = bytes[1] != 0;
+        Ok(EncodedVideo {
+            codec,
+            keyframe,
+            data: bytes[2..].to_vec(),
+        })
+    }
+
+    fn reset(&self, window: u64) {
+        let _ = self.request("video_reset", &window);
+    }
+}
+
+pub(crate) struct NativeVideoDecoder(NativePlatform);
+
+impl NativeVideoDecoder {
+    pub(crate) fn new(callback: SraPlatformCallback, context: usize) -> Self {
+        Self(NativePlatform::new(callback, context))
+    }
+}
+
+impl VideoDecoder for NativeVideoDecoder {
+    fn decode(&self, window: u64, width: u32, height: u32, video: &VideoFrame) -> Result<Image> {
+        let mut request = Vec::with_capacity(18 + video.data.len());
+        request.extend_from_slice(&window.to_be_bytes());
+        request.extend_from_slice(&width.to_be_bytes());
+        request.extend_from_slice(&height.to_be_bytes());
+        request.push(video.codec as u8);
+        request.push(u8::from(video.keyframe));
+        request.extend_from_slice(&video.data);
+        let bytes = self.0.request_bytes("video_decode", &request)?;
+        ensure!(bytes.len() >= 8, "invalid decoded video RGBA header");
+        let out_width = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        let out_height = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+        Image::new(out_width, out_height, bytes[8..].to_vec())
+    }
+
+    fn reset(&self, window: u64) {
+        let _ = self.0.request("video_decode_reset", &window);
     }
 }
 
@@ -69,6 +131,12 @@ impl WindowCapture for NativePlatform {
         let width = u32::from_be_bytes(bytes[..4].try_into().unwrap());
         let height = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
         Ok(Some(Image::new(width, height, bytes[8..].to_vec())?))
+    }
+
+    fn video_encoder(&self) -> Option<Arc<dyn VideoEncoder>> {
+        self.capabilities()
+            .contains(&Capability::HardwareVideo)
+            .then(|| Arc::new(*self) as Arc<dyn VideoEncoder>)
     }
 }
 

@@ -6,10 +6,10 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sra_graphics::{Decoder, FrameStatus};
+use sra_graphics::{Decoder, FrameStatus, VideoDecoder};
 use sra_protocol::{
-    AppId, AppLaunch, AppList, Body, ClipboardSync, FrameUpdate, InputEvent, Stream, WindowId,
-    WindowRef,
+    AppId, AppLaunch, AppList, Body, Capability, ClipboardSync, FrameUpdate, InputEvent, Stream,
+    WindowId, WindowRef,
 };
 use sra_security::{DeviceId, Identity};
 use sra_session::{Approval, Client, NotPaired, RECONNECT_GRACE, Trust};
@@ -91,11 +91,26 @@ pub(crate) struct Node {
     pub trust: Trust,
     pub approval: Option<Approval>,
     pub callbacks: Callbacks,
+    pub video_decoder: Option<Arc<dyn VideoDecoder>>,
     pub address: SocketAddr,
     pub host: DeviceId,
 }
 
 impl Node {
+    fn capabilities(&self) -> Vec<Capability> {
+        let mut caps = vec![
+            Capability::Qoi,
+            Capability::Lz4,
+            Capability::Zstd,
+            Capability::Input,
+            Capability::Clipboard,
+        ];
+        if self.video_decoder.is_some() {
+            caps.push(Capability::HardwareVideo);
+        }
+        caps
+    }
+
     pub async fn run(&self, mut commands: CommandReceiver) -> Result<()> {
         let bind = if self.address.is_ipv4() {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
@@ -103,10 +118,11 @@ impl Node {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
         let endpoint = sra_transport::client(bind)?;
+        let capabilities = self.capabilities();
         let connect = async {
             match &self.approval {
                 Some(approval) => {
-                    Client::connect(
+                    Client::connect_with_capabilities(
                         &endpoint,
                         self.address,
                         self.host,
@@ -114,17 +130,19 @@ impl Node {
                         &self.trust,
                         approval.clone(),
                         None,
+                        &capabilities,
                     )
                     .await
                 }
                 None => {
-                    Client::connect_trusted(
+                    Client::connect_trusted_with_capabilities(
                         &endpoint,
                         self.address,
                         self.host,
                         &self.identity,
                         &self.trust,
                         None,
+                        &capabilities,
                     )
                     .await
                 }
@@ -158,13 +176,14 @@ impl Node {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     let wait = Duration::from_secs(2)
                         .min(deadline.saturating_duration_since(Instant::now()));
-                    let attempt = Client::connect_trusted(
+                    let attempt = Client::connect_trusted_with_capabilities(
                         &endpoint,
                         self.address,
                         self.host,
                         &self.identity,
                         &self.trust,
                         Some(session.clone()),
+                        &capabilities,
                     );
                     match tokio::time::timeout(wait, attempt).await {
                         Ok(Ok(client)) => return Ok(client),
@@ -217,6 +236,9 @@ impl Node {
                             if let Some(id) = window.window {
                                 windows.remove(&id.value);
                                 pending.remove(&id.value);
+                                if let Some(video) = &self.video_decoder {
+                                    video.reset(id.value);
+                                }
                             }
                         }
                         Body::ClipboardPermission(permission) => clipboard_allowed = permission.allowed,
@@ -229,6 +251,9 @@ impl Node {
                         Body::StreamResync(stream) => {
                             if let Some(id) = stream.window {
                                 pending.remove(&id.value);
+                                if let Some(video) = &self.video_decoder {
+                                    video.reset(id.value);
+                                }
                             }
                             self.callbacks.event("protocol", serde_json::to_value(Body::StreamResync(stream))?);
                             continue;
@@ -283,12 +308,14 @@ impl Node {
         decoder: &mut Decoder,
         control: &mut sra_transport::Sender,
     ) -> Result<()> {
-        match decoder.apply(&frame)? {
-            FrameStatus::Applied => self
-                .callbacks
-                .frame(frame.window.unwrap().value, decoder.image().unwrap()),
+        let window_id = frame.window.unwrap().value;
+        match decoder.apply_with_video(window_id, &frame, self.video_decoder.as_deref())? {
+            FrameStatus::Applied => self.callbacks.frame(window_id, decoder.image().unwrap()),
             FrameStatus::Stale => {}
             FrameStatus::Resync => {
+                if let Some(video) = &self.video_decoder {
+                    video.reset(window_id);
+                }
                 control
                     .send(Body::StreamResync(Stream {
                         window: frame.window,
