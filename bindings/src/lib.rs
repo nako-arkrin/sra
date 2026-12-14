@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sra_discovery::Discovery;
 use sra_platform_api::{HostPlatform, MockPlatform};
 use sra_security::{DeviceId, Identity, PeerPolicy};
-use sra_session::{Approval, Host, NotPaired, Trust};
+use sra_session::{Approval, ApprovalRequest, Host, NotPaired, Trust};
 use tokio::{runtime::Runtime, sync::oneshot};
 
 pub type SraEventCallback =
@@ -103,8 +103,13 @@ impl Callbacks {
 
 #[derive(Default)]
 struct Approvals {
-    pending: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    pending: Mutex<HashMap<u64, PendingApproval>>,
     next: std::sync::atomic::AtomicU64,
+}
+
+struct PendingApproval {
+    request: ApprovalRequest,
+    reply: oneshot::Sender<bool>,
 }
 
 struct Pending(Arc<Approvals>, u64);
@@ -126,10 +131,19 @@ impl SraHandle {
                     .next
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (tx, rx) = oneshot::channel();
-                approvals.pending.lock().unwrap().insert(token, tx);
+                let peer = request.peer;
+                let code = request.code;
+                if !request.is_current() {
+                    return false;
+                }
+                approvals
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .insert(token, PendingApproval { request, reply: tx });
                 let _pending = Pending(approvals, token);
                 callbacks.event("pairing", json!({
-                    "token": token, "peer": hex::encode(request.peer), "code": format!("{:06}", request.code), "role": role,
+                    "token": token, "peer": hex::encode(peer), "code": format!("{:06}", code), "role": role,
                     "host_generation": generation,
                 }));
                 rx.await.unwrap_or(false)
@@ -502,8 +516,10 @@ pub unsafe extern "C" fn sra_pair_approve(
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return -1;
     };
-    let sender = handle.approval.pending.lock().unwrap().remove(&token);
-    if sender.is_some_and(|sender| sender.send(approved).is_ok()) {
+    let pending = handle.approval.pending.lock().unwrap().remove(&token);
+    if pending
+        .is_some_and(|pending| pending.request.is_current() && pending.reply.send(approved).is_ok())
+    {
         0
     } else {
         -1
