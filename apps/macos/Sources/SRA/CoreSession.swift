@@ -69,6 +69,7 @@ final class CoreSession: ObservableObject {
         }
     }
     private var explicitlyPairing = false
+    private var lastDisconnectedHost: String?
     private var role: DeviceRole?
     private var timer: Task<Void, Never>?
     private var promptQueue: [PairingPrompt] = []
@@ -219,11 +220,17 @@ final class CoreSession: ObservableObject {
             if explicitly { error = CoreError.failed.localizedDescription }
             return
         }
-        if sra_start_client(handle, address, device.id) == 0 {
+        let result = explicitly
+            ? sra_start_client(handle, address, device.id)
+            : sra_start_client_trusted(handle, address, device.id)
+        if result == 0 {
             connecting = device.id
+            lastDisconnectedHost = nil
             explicitlyPairing = explicitly
             names[device.id] = device.name
             defaults.set(names, forKey: "pairedDeviceNames")
+        } else if !explicitly && result == SRA_ERR_NOT_PAIRED {
+            automaticHosts.forget(device.id)
         } else if explicitly {
             error = CoreError.failed.localizedDescription
         }
@@ -284,12 +291,17 @@ final class CoreSession: ObservableObject {
             connected = nil
             explicitlyPairing = false
         case "disconnected":
+            lastDisconnectedHost = connecting ?? connected
             applications = []
             disconnecting = false
             connecting = nil
             connected = nil
             explicitlyPairing = false
         case "error":
+            if payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED,
+               let peer = connecting ?? lastDisconnectedHost {
+                automaticHosts.forget(peer)
+            }
             if explicitlyPairing && !disconnecting { error = envelope["data"] as? String ?? CoreError.failed.localizedDescription }
             disconnecting = false
             connecting = nil
@@ -343,6 +355,7 @@ final class CoreSession: ObservableObject {
         connecting = nil
         disconnecting = false
         explicitlyPairing = false
+        lastDisconnectedHost = nil
         automaticHosts.enabled = true
         devices = []
         addresses = [:]
