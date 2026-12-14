@@ -613,11 +613,12 @@ final class CoreSession: ObservableObject {
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
         case "connected":
             connected = connecting ?? connected
-            connectionRoute = (payload["path"] as? String).flatMap(ConnectionRoute.init(rawValue:))
+            let route = (payload["path"] as? String).flatMap(ConnectionRoute.init(rawValue:))
+            connectionRoute = route
             if let connected {
                 automaticHosts.manualHosts.remove(connected)
-                if let pendingDirectAddress {
-                    directAddresses[connected] = pendingDirectAddress
+                if let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pendingDirectAddress, via: route) {
+                    directAddresses[connected] = confirmedAddress
                     defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
                 }
             }

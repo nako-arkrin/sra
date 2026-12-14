@@ -3,6 +3,10 @@ import Foundation
 
 enum ConnectionRoute: String {
     case lan, direct, relay
+
+    static func confirmedDirectAddress(_ pending: String?, via route: Self?) -> String? {
+        route == .direct ? pending : nil
+    }
 }
 
 struct NetworkAddresses: Encodable {

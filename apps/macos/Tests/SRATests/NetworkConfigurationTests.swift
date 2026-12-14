@@ -2,6 +2,14 @@ import XCTest
 @testable import SRA
 
 final class NetworkConfigurationTests: XCTestCase {
+    func testOnlyADirectConnectionConfirmsAPendingDirectAddress() {
+        let pending = "192.0.2.20:4242"
+        XCTAssertEqual(ConnectionRoute.confirmedDirectAddress(pending, via: .direct), pending)
+        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, via: .lan))
+        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, via: .relay))
+        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, via: nil))
+    }
+
     func testNumericEndpointsMatchCoreAddressFormat() {
         XCTAssertEqual(NetworkAddresses.numericEndpoint(" 192.0.2.20:4242\n"), "192.0.2.20:4242")
         XCTAssertEqual(NetworkAddresses.numericEndpoint("[2001:db8::1]:4242"), "[2001:db8::1]:4242")
