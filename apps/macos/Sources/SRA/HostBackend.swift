@@ -1,0 +1,107 @@
+import AppKit
+import ScreenCaptureKit
+
+struct AuthenticatedPeer {
+    let id: String
+}
+
+struct SharedApplication: Codable, Equatable {
+    let id: String
+    let name: String
+    let icon: Data?
+}
+
+struct SharedWindow: Codable, Equatable {
+    let id: UInt32
+    let title: String?
+}
+
+enum HostError: Error {
+    case notAllowed
+    case windowUnavailable
+}
+
+@MainActor
+protocol HostBackend {
+    func applications(for peer: AuthenticatedPeer) throws -> [SharedApplication]
+    func launch(appID: String, for peer: AuthenticatedPeer) async throws
+    func openWindows(appID: String, for peer: AuthenticatedPeer) async throws -> [SharedWindow]
+    func captureOpenWindow(id: UInt32, appID: String, for peer: AuthenticatedPeer) async throws -> Data
+}
+
+@MainActor
+final class MacHostBackend: HostBackend {
+    private let model: AppModel
+
+    init(model: AppModel) {
+        self.model = model
+    }
+
+    func applications(for peer: AuthenticatedPeer) throws -> [SharedApplication] {
+        guard model.trusts(peer) else { throw HostError.notAllowed }
+        return model.installed.filter { model.policy.shares($0.id) }.map { app in
+            SharedApplication(id: app.id, name: app.name, icon: iconData(app.icon))
+        }
+    }
+
+    func launch(appID: String, for peer: AuthenticatedPeer) async throws {
+        guard model.trusts(peer), model.policy.shares(appID),
+              let app = model.installed.first(where: { $0.id == appID }) else {
+            throw HostError.notAllowed
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        _ = try await NSWorkspace.shared.openApplication(at: app.url, configuration: configuration)
+    }
+
+    func openWindows(appID: String, for peer: AuthenticatedPeer) async throws -> [SharedWindow] {
+        try await permittedWindows(appID: appID, peer: peer).map {
+            SharedWindow(id: $0.windowID, title: $0.title)
+        }
+    }
+
+    func captureOpenWindow(id: UInt32, appID: String, for peer: AuthenticatedPeer) async throws -> Data {
+        let windows = try await permittedWindows(appID: appID, peer: peer)
+        guard let window = windows.first(where: { $0.windowID == id }) else {
+            throw HostError.windowUnavailable
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let configuration = SCStreamConfiguration()
+        let scale = CGFloat(filter.pointPixelScale)
+        configuration.width = max(1, min(2560, Int(filter.contentRect.width * scale)))
+        configuration.height = max(1, min(1600, Int(filter.contentRect.height * scale)))
+        configuration.showsCursor = false
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        try requireWindowAccess(appID: appID, peer: peer)
+        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+            throw HostError.windowUnavailable
+        }
+        return data
+    }
+
+    private func permittedWindows(appID: String, peer: AuthenticatedPeer) async throws -> [SCWindow] {
+        try requireWindowAccess(appID: appID, peer: peer)
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        try requireWindowAccess(appID: appID, peer: peer)
+        return content.windows.filter { $0.owningApplication?.bundleIdentifier == appID }
+    }
+
+    private func requireWindowAccess(appID: String, peer: AuthenticatedPeer) throws {
+        guard model.trusts(peer),
+              model.installed.contains(where: { $0.id == appID }),
+              model.policy.allowsOpenWindow(appID: appID, authenticatedPeerID: peer.id) else {
+            throw HostError.notAllowed
+        }
+    }
+
+    private func iconData(_ icon: NSImage) -> Data? {
+        var rect = NSRect(x: 0, y: 0, width: 64, height: 64)
+        guard let image = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+        context.cgContext.draw(image, in: rect)
+        return bitmap.representation(using: .png, properties: [:])
+    }
+}
