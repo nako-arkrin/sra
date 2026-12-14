@@ -225,6 +225,7 @@ struct SharingPicker: View {
                     .padding(.vertical, 8)
             }
         }
+        .onAppear { model.reloadApps() }
     }
 }
 
