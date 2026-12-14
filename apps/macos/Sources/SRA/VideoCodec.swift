@@ -521,30 +521,29 @@ final class VideoToolboxCodec: @unchecked Sendable {
         }
 
         guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
-        var totalLength = 0
-        var dataPointer: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(
+        let totalLength = CMBlockBufferGetDataLength(blockBuffer)
+        guard totalLength > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: totalLength)
+        guard CMBlockBufferCopyDataBytes(
             blockBuffer,
             atOffset: 0,
-            lengthAtOffsetOut: nil,
-            totalLengthOut: &totalLength,
-            dataPointerOut: &dataPointer
-        ) == kCMBlockBufferNoErr, let dataPointer else {
+            dataLength: totalLength,
+            destination: &buffer
+        ) == kCMBlockBufferNoErr else {
             return nil
         }
 
         var offset = 0
         while offset + 4 <= totalLength {
-            var naluLengthBE: UInt32 = 0
-            memcpy(&naluLengthBE, dataPointer.advanced(by: offset), 4)
-            let naluLength = Int(UInt32(bigEndian: naluLengthBE))
+            let naluLength =
+                (Int(buffer[offset]) << 24)
+                | (Int(buffer[offset + 1]) << 16)
+                | (Int(buffer[offset + 2]) << 8)
+                | Int(buffer[offset + 3])
             offset += 4
             guard naluLength > 0, offset + naluLength <= totalLength else { return nil }
             output.append(contentsOf: startCode)
-            output.append(
-                UnsafeRawPointer(dataPointer.advanced(by: offset)).assumingMemoryBound(to: UInt8.self),
-                count: naluLength
-            )
+            output.append(contentsOf: buffer[offset..<(offset + naluLength)])
             offset += naluLength
         }
         return output.isEmpty ? nil : output
