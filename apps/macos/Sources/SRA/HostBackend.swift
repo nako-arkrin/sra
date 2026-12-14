@@ -32,7 +32,7 @@ final class MacHostBackend {
     private var nextID: UInt64 = 0
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
     private var windows: [UInt64: Surface] = [:]
-    private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date)?
+    private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date, bounds: CGRect)?
     private var inputWindow: AXUIElement?
     private var buttons: UInt32 = 0
     private var keys: Set<CGKeyCode> = []
@@ -264,7 +264,7 @@ final class MacHostBackend {
         }
         if !sameTarget {
             releaseInput()
-            inputTarget = (pid, surface.window.windowID, launchDate)
+            inputTarget = (pid, surface.window.windowID, launchDate, surface.window.frame)
             inputWindow = target
         }
         guard isFocused(target, in: app) else { return unresolved }
@@ -316,20 +316,27 @@ final class MacHostBackend {
         for key in keys {
             CGEvent(keyboardEventSource: remoteEventSource, virtualKey: key, keyDown: false)?.postToPid(target.pid)
         }
-        if buttons & 1 != 0 {
-            postMouseRelease(.leftMouseUp, button: .left, pid: target.pid, windowID: target.windowID)
-        }
-        if buttons & 2 != 0 {
-            postMouseRelease(.rightMouseUp, button: .right, pid: target.pid, windowID: target.windowID)
-        }
+        let bounds = inputWindow.flatMap(accessibilityBounds).map(target.bounds.union) ?? target.bounds
+        Self.mouseCancellationEvents(source: remoteEventSource, buttons: buttons, bounds: bounds,
+                                     windowID: target.windowID).forEach { $0.postToPid(target.pid) }
     }
 
-    private func postMouseRelease(_ type: CGEventType, button: CGMouseButton, pid: pid_t, windowID: CGWindowID) {
-        guard let remoteEventSource else { return }
-        let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: type, mouseCursorPosition: pointer, mouseButton: button)
-        event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
-        event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
-        event?.postToPid(pid)
+    static func mouseCancellationEvents(source: CGEventSource, buttons: UInt32,
+                                        bounds: CGRect, windowID: CGWindowID) -> [CGEvent] {
+        let outside = CGPoint(x: bounds.minX - 32, y: bounds.minY - 32)
+        let held: [(UInt32, CGMouseButton, CGEventType, CGEventType)] = [
+            (1, .left, .leftMouseDragged, .leftMouseUp),
+            (2, .right, .rightMouseDragged, .rightMouseUp),
+        ]
+        return held.filter { buttons & $0.0 != 0 }.flatMap { _, button, drag, up in
+            [drag, up].compactMap { type in
+                guard let event = CGEvent(mouseEventSource: source, mouseType: type,
+                                          mouseCursorPosition: outside, mouseButton: button) else { return nil }
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
+                return event
+            }
+        }
     }
 
     private func isFocused(_ target: AXUIElement, in app: AXUIElement) -> Bool {
