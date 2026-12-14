@@ -10,12 +10,28 @@ enum RemotePCM {
 
 final class RemotePCMQueue: @unchecked Sendable {
     private let lock = NSLock()
+    private let capacity: Int
     private var bytes = Data()
+
+    init(capacity: Int = 6) {
+        self.capacity = capacity
+    }
+
+    func append(samples: UnsafeBufferPointer<Float>) {
+        for start in stride(from: 0, to: samples.count, by: RemotePCM.frames) {
+            let end = min(start + RemotePCM.frames, samples.count)
+            let pcm = samples[start ..< end].map { sample -> Int16 in
+                guard sample.isFinite else { return 0 }
+                return Int16((max(-1, min(1, sample)) * 32767).rounded()).littleEndian
+            }
+            append(pcm.withUnsafeBytes { Data($0) })
+        }
+    }
 
     func append(_ pcm: Data) {
         lock.withLock {
             bytes.append(pcm)
-            let excess = (bytes.count / RemotePCM.byteCount - 2) * RemotePCM.byteCount
+            let excess = (bytes.count / RemotePCM.byteCount - capacity) * RemotePCM.byteCount
             if excess > 0 { bytes.removeFirst(excess) }
         }
     }
@@ -23,7 +39,7 @@ final class RemotePCMQueue: @unchecked Sendable {
     func take() -> [Data] {
         lock.withLock {
             var blocks: [Data] = []
-            while bytes.count >= RemotePCM.byteCount {
+            while blocks.count < 2, bytes.count >= RemotePCM.byteCount {
                 blocks.append(Data(bytes.prefix(RemotePCM.byteCount)))
                 bytes.removeFirst(RemotePCM.byteCount)
             }
@@ -56,14 +72,7 @@ private final class AppAudioOutput: NSObject, SCStreamDelegate, SCStreamOutput, 
             guard list.count == 1, let data = list[0].mData,
                   list[0].mDataByteSize >= MemoryLayout<Float>.size else { return }
             let count = Int(list[0].mDataByteSize) / MemoryLayout<Float>.size
-            let latest = min(count, RemotePCM.frames * 2)
-            let samples = data.assumingMemoryBound(to: Float.self)
-            let pcm = (count - latest ..< count).map { index -> Int16 in
-                let sample = samples[index]
-                guard sample.isFinite else { return 0 }
-                return Int16((max(-1, min(1, sample)) * 32767).rounded()).littleEndian
-            }
-            queue.append(pcm.withUnsafeBytes { Data($0) })
+            queue.append(samples: UnsafeBufferPointer(start: data.assumingMemoryBound(to: Float.self), count: count))
         }
     }
 }
