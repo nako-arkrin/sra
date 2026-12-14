@@ -129,6 +129,11 @@ fn check_trusted_client(
                 assert_eq!(value["data"]["code"], SRA_ERR_NOT_PAIRED);
                 assert!(disconnected);
                 assert_eq!(prompts.load(Ordering::Relaxed), 1);
+                assert!(client.trust.knows(&host_id));
+                assert_eq!(unsafe { sra_host_generation(handle) }, 0);
+                assert_eq!(unsafe { sra_revoke_peer(handle, peer.as_ptr()) }, 0);
+                assert!(!client.trust.knows(&host_id));
+                assert_eq!(start(), SRA_ERR_NOT_PAIRED);
                 return Ok(());
             }
             Some("pairing" | "connected") => panic!("unexpected event: {value}"),
