@@ -61,17 +61,31 @@ struct Launcher: View {
                 }
                 .padding(24)
 
+                if let active = core.connected ?? core.connecting {
+                    HStack {
+                        if let device = (core.devices + core.paired).first(where: { $0.id == active }) {
+                            Text(core.connected == nil ? "Connecting to \(device.name)…" : "Connected to \(device.name)")
+                        }
+                        Spacer()
+                        Button("Disconnect") { core.disconnect() }
+                            .disabled(core.disconnecting)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 12)
+                }
+
                 if !role.connects {
                     empty("This Mac is a Host", icon: "macmini",
                           detail: "To open apps from another Mac, change this Mac’s role in Settings.")
                 } else if let device = core.devices.first(where: { $0.id == selection }),
-                          !core.paired.contains(where: { $0.id == device.id }) {
+                          core.connected != device.id {
+                    let trusted = core.paired.contains(device)
                     ContentUnavailableView {
                         Text(device.name).accessibilityAddTraits(.isHeader)
                     } description: {
-                        Text("Compare the six-digit code on both Macs to pair them.")
+                        if !trusted { Text("Compare the six-digit code on both Macs to pair them.") }
                     } actions: {
-                        Button("Pair") { core.pair(device) }
+                        Button(trusted ? "Connect" : "Pair") { core.pair(device) }
                             .buttonStyle(.borderedProminent)
                     }
                 } else if apps.isEmpty {
