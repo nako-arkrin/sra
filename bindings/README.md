@@ -20,7 +20,7 @@ Requests use operation names below and JSON arguments. Call the provided sink sy
 |---|---|---|
 | `capabilities` | null | array of capability variant strings, e.g. `["Qoi","Lz4","Input","Clipboard"]` |
 | `remote_input_allowed` | null | boolean; false during local interaction or when input permission is unavailable |
-| `apps` | null | array of `App` objects |
+| `apps` | null | array of `App` objects; optional `icon_png` is an array of PNG bytes |
 | `windows` | null | array of `{"app":{"value":"app.id"},"window":{…}}` objects |
 | `launch` | AppID | `{"instance":1,"new_instance":true,"created_windows":[]}`; report true only for a new process, otherwise report only window IDs explicitly created for that launch. Never foreground an unauthorized existing window. |
 | `activate`, `terminate` | app-instance ID | no response |

@@ -31,7 +31,7 @@ enum Capability {
   QOI = 1; LZ4 = 2; ZSTD = 3; INPUT = 4; CLIPBOARD = 5;
   AUDIO = 6; FILES = 7; VIRTUAL_DISPLAY = 8; HARDWARE_VIDEO = 9;
 }
-message App { AppId app = 1; string name = 2; }
+message App { AppId app = 1; string name = 2; bytes icon_png = 3; }
 message AppList { bool response = 1; repeated App apps = 2; }
 message AppLaunch { AppId app = 1; }
 message AppInstance { AppInstanceId instance = 1; }

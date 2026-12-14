@@ -3,9 +3,15 @@ import Foundation
 
 struct PairingPrompt: Identifiable {
     let id: UInt64
+    let peer: String
     let device: String
     let code: String
     let host: Bool
+}
+
+private final class PlatformResponse: @unchecked Sendable {
+    let completed = DispatchSemaphore(value: 0)
+    var bytes: Data?
 }
 
 struct AutomaticHostSelection {
@@ -35,11 +41,14 @@ final class CoreSession: ObservableObject {
     @Published private(set) var prompt: PairingPrompt?
     @Published private(set) var connected: String?
     @Published private(set) var disconnecting = false
+    @Published private(set) var applications: [RemoteApp] = []
     @Published var error: String?
 
     private let profile: String
     private let name: String
     private let defaults: UserDefaults
+    weak var model: AppModel?
+    private var hostBackend: MacHostBackend?
     private var handle: OpaquePointer?
     private var context: UnsafeMutableRawPointer?
     private var generation = UUID()
@@ -103,7 +112,30 @@ final class CoreSession: ObservableObject {
             self.context = context
             self.trust = trust
             publishPaired()
-            if role.hosts && sra_start_host(handle, 0, name, nil, nil) != 0 { throw CoreError.failed }
+            if role.hosts, let model {
+                hostBackend = MacHostBackend(model: model)
+                let result = sra_start_host(handle, 0, name, { context, op, opSize, body, bodySize, reply, replyContext in
+                    guard let context, let op, let body, opSize <= 128, bodySize <= 64 * 1024,
+                          !Thread.isMainThread else { return -1 }
+                    let eventContext = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
+                    let operation = String(decoding: UnsafeBufferPointer(start: op, count: Int(opSize)), as: UTF8.self)
+                    let request = Data(bytes: body, count: Int(bodySize))
+                    let response = PlatformResponse()
+                    Task { @MainActor in
+                        if let session = eventContext.session, session.generation == eventContext.generation {
+                            response.bytes = session.hostBackend?.request(operation, body: request)
+                        }
+                        response.completed.signal()
+                    }
+                    response.completed.wait()
+                    guard let bytes = response.bytes else { return -1 }
+                    if bytes.isEmpty { return 0 }
+                    guard let reply else { return -1 }
+                    return bytes.withUnsafeBytes { reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count)) }
+                }, context)
+                guard result == 0 else { throw CoreError.failed }
+                updateHostPolicies()
+            }
             if role.connects { _ = sra_discover(handle, 1_500) }
             timer = Task { [weak self] in
                 while !Task.isCancelled {
@@ -140,10 +172,26 @@ final class CoreSession: ObservableObject {
 
     func answer(_ approved: Bool) {
         guard let handle, let prompt else { return }
+        if approved && prompt.host { updateHostPolicy(for: prompt.peer) }
         self.prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
         if sra_pair_approve(handle, prompt.id, approved) != 0 {
             error = CoreError.failed.localizedDescription
         }
+    }
+
+    func updateHostPolicies() {
+        for peer in paired { updateHostPolicy(for: peer.id) }
+    }
+
+    private func updateHostPolicy(for peer: String) {
+        guard role?.hosts == true, let handle, let policy = model?.policy,
+              let data = try? JSONSerialization.data(withJSONObject: policy.wireValue(for: peer)) else { return }
+        _ = sra_set_peer_policy(handle, peer, String(decoding: data, as: UTF8.self))
+    }
+
+    private func requestCatalog() {
+        guard let handle, connected != nil, !disconnecting else { return }
+        _ = sra_client_send(handle, #"{"command":"list_apps"}"#)
     }
 
     func forget(_ device: RemoteDevice) {
@@ -190,6 +238,7 @@ final class CoreSession: ObservableObject {
             if let known = automaticHosts.nextHost(in: devices, trusted: trust?.trustedIDs ?? []) {
                 connect(known, explicitly: false)
             }
+            requestCatalog()
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, self.generation == generation, let handle = self.handle else { return }
@@ -207,7 +256,7 @@ final class CoreSession: ObservableObject {
                 _ = sra_pair_approve(handle, token, false)
                 return
             }
-            let request = PairingPrompt(id: token, device: displayName(peer), code: code, host: host)
+            let request = PairingPrompt(id: token, peer: peer, device: displayName(peer), code: code, host: host)
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
         case "connected":
             connected = connecting ?? connected
@@ -215,11 +264,19 @@ final class CoreSession: ObservableObject {
             connecting = nil
             explicitlyPairing = false
             pollTrust()
+            requestCatalog()
+        case "protocol":
+            if let id = connected, let list = payload["AppList"] as? [String: Any],
+               let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))),
+               catalog != applications {
+                applications = catalog
+            }
         case "reconnecting":
             connecting = connected
             connected = nil
             explicitlyPairing = false
         case "disconnected":
+            applications = []
             disconnecting = false
             connecting = nil
             connected = nil
@@ -272,6 +329,8 @@ final class CoreSession: ObservableObject {
         trust = nil
         prompt = nil
         promptQueue = []
+        applications = []
+        hostBackend = nil
         connected = nil
         connecting = nil
         disconnecting = false

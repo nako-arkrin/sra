@@ -43,6 +43,7 @@ struct SRAApp: App {
             .onChange(of: setupComplete) { _, complete in
                 if complete { model.core.start(role: role) }
             }
+            .onChange(of: sharing) { _, _ in model.core.updateHostPolicies() }
         }
         .defaultSize(width: 860, height: 610)
         .commands {
