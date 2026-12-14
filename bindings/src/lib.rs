@@ -270,7 +270,7 @@ pub unsafe extern "C" fn sra_start_host(
         handle.trust.clone(),
         backend,
     ));
-    let Ok(discovery) = Discovery::new() else {
+    let Ok(discovery) = Discovery::ipv4() else {
         return -1;
     };
     if discovery
