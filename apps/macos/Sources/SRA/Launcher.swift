@@ -27,11 +27,28 @@ struct Launcher: View {
 
     private var canConnect: Bool { core.connected == nil && core.connecting == nil && !core.disconnecting }
 
-    private var apps: [RemoteApp] {
-        core.applications.filter { app in
-            (selection?.isEmpty != false || app.device.id == selection) &&
-            (query.isEmpty || app.name.localizedCaseInsensitiveContains(query))
+    private var selectedPeer: String? { selection?.isEmpty == false ? selection : nil }
+
+    private var libraryDevices: [RemoteDevice] {
+        var devices = Dictionary(uniqueKeysWithValues: core.library.devices.map { ($0.id, $0) })
+        for device in core.devices where core.paired.contains(where: { $0.id == device.id }) {
+            devices[device.id] = device
         }
+        if let id = core.connected, devices[id] == nil {
+            devices[id] = core.paired.first { $0.id == id }
+        }
+        return devices.values.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+    }
+
+    private var unpairedDevices: [RemoteDevice] {
+        core.devices.filter { device in !core.paired.contains { $0.id == device.id } }
+    }
+
+    private var apps: [RemoteApp] {
+        core.library.apps(for: selectedPeer, matching: query)
     }
 
     var body: some View {
@@ -112,13 +129,19 @@ struct Launcher: View {
                 Section("Library") {
                     Label("All Applications", systemImage: "square.grid.2x2").tag("")
                 }
-                Section("Nearby Macs") {
-                    ForEach(core.devices) { device in
-                        Label(device.name, systemImage: core.connected == device.id ? "desktopcomputer.and.arrow.down" : "desktopcomputer")
-                            .tag(device.id)
+                if !libraryDevices.isEmpty {
+                    Section("Paired Macs") {
+                        ForEach(libraryDevices) { device in
+                            Label(device.name, systemImage: core.connected == device.id ? "desktopcomputer.and.arrow.down" : "desktopcomputer")
+                                .tag(device.id)
+                        }
                     }
-                    if core.devices.isEmpty {
-                        Text("No Macs found").foregroundStyle(.secondary)
+                }
+                if !unpairedDevices.isEmpty {
+                    Section("Nearby Macs") {
+                        ForEach(unpairedDevices) { device in
+                            Label(device.name, systemImage: "desktopcomputer").tag(device.id)
+                        }
                     }
                 }
                 if !pairedAway.isEmpty {
@@ -150,7 +173,7 @@ struct Launcher: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Applications").font(.largeTitle.bold())
                         .accessibilityAddTraits(.isHeader)
-                    Text("Browse apps shared by another Mac.").foregroundStyle(.secondary)
+                    Text("Browse apps shared by your paired Macs.").foregroundStyle(.secondary)
                 }
                 .padding(24)
                 .toolbar {
@@ -195,47 +218,63 @@ struct Launcher: View {
                         .padding(.bottom, 12)
                 }
 
-                if let device = (core.devices + pairedAway).first(where: { $0.id == selection }),
-                          core.connected != device.id {
-                    let trusted = core.paired.contains { $0.id == device.id }
-                    let nearby = core.devices.contains { $0.id == device.id }
+                if let peer = selectedPeer, core.connected == nil, core.connecting == nil,
+                   permissions.network != .blocked, let device = libraryDevices.first(where: { $0.id == peer }),
+                   (core.devices.contains(where: { $0.id == peer }) || core.directAddresses[peer] != nil || core.relay != nil),
+                   CoreSession.experimentalRemoteWindows || !core.isCatalogAvailable(peer) {
+                    Button("Connect to \(device.name)") { core.connectManually(to: device) }
+                        .disabled(core.catalogRequests[peer] != nil)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 12)
+                }
+                if let peer = selectedPeer, libraryDevices.contains(where: { $0.id == peer }), core.connected != peer {
+                    Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: peer) }
+                        .disabled(!canConnect)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 12)
+                }
+
+                if permissions.network == .blocked && core.library.isEmpty {
+                    discoveryState("Local Network Access Is Blocked", icon: "network.slash",
+                                   detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
+                } else if let device = unpairedDevices.first(where: { $0.id == selectedPeer }) {
                     ContentUnavailableView {
                         Text(device.name).accessibilityAddTraits(.isHeader)
                     } description: {
-                        if !trusted { Text("Compare the six-digit code on both Macs to pair them.") }
+                        Text("Compare the six-digit code on both Macs to pair them.")
                     } actions: {
-                        if nearby || core.directAddresses[device.id] != nil || core.relay != nil {
-                            Button(trusted ? "Connect" : "Pair") { core.connectManually(to: device) }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(!canConnect)
-                        }
-                        if trusted {
-                            Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: device.id) }
-                                .disabled(!canConnect)
-                        }
+                        Button("Pair") { core.connectManually(to: device) }
+                            .buttonStyle(.borderedProminent)
                     }
                 } else if permissions.network == .blocked && core.connected == nil && core.connecting == nil {
                     discoveryState("Local Network Access Is Blocked", icon: "network.slash",
                                    detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
                 } else if apps.isEmpty {
-                    if core.connected != nil && !core.applications.isEmpty {
+                    if !core.library.apps(for: selectedPeer).isEmpty {
                         empty("No matching applications", icon: "magnifyingglass",
                               detail: "Try another search.")
-                    } else if core.devices.isEmpty && pairedAway.isEmpty && core.connected == nil {
+                    } else if let peer = selectedPeer, core.catalogRequests[peer] != nil || core.connecting == peer {
+                        ProgressView("Loading Shared Applications")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let peer = selectedPeer, !core.isCatalogAvailable(peer) {
+                        empty("Mac Unavailable", icon: "desktopcomputer",
+                              detail: "Apps will appear once SRA can reach this Mac.")
+                    } else if core.devices.isEmpty && core.connected == nil && libraryDevices.isEmpty {
                         discoveryState("No Macs found", icon: "desktopcomputer",
                                        detail: "Make sure the other Mac is sharing. To connect across networks, choose Connect to Mac in the toolbar.")
-                    } else if core.connected == nil {
+                    } else if core.paired.isEmpty {
                         empty("Choose a Mac", icon: "desktopcomputer",
-                              detail: "Select a Mac to connect and browse its shared apps.")
+                              detail: "Pair with a nearby Mac to add its shared apps.")
                     } else {
                         empty("No Shared Applications", icon: "macwindow.on.rectangle",
-                              detail: "No apps are available from the connected Mac.")
+                              detail: "No apps are available from the paired Macs in this view.")
                     }
                 } else {
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14)], spacing: 14) {
-                            ForEach(apps) { app in
-                                if CoreSession.experimentalRemoteWindows {
+                            ForEach(apps, id: \.libraryID) { app in
+                                if CoreSession.experimentalRemoteWindows && core.connected == app.device.id &&
+                                    !core.disconnecting && permissions.network != .blocked {
                                     Button { core.launch(app) } label: { applicationCard(app) }
                                         .buttonStyle(.plain)
                                 } else {
@@ -264,6 +303,12 @@ struct Launcher: View {
             }
             Text(app.name).font(.headline)
             Text(app.device.name).font(.caption).foregroundStyle(.secondary)
+            if permissions.network == .blocked || !core.isCatalogAvailable(app.device.id) {
+                let nearby = core.devices.contains { $0.id == app.device.id }
+                Text(nearby && permissions.network != .blocked ? "Not Connected" : "Offline")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(14)

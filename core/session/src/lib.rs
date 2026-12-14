@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use sra_protocol::{Body, CapabilitiesExchange, Capability, SessionId, SessionOpen, SessionResume};
+use sra_protocol::{
+    AppList, Body, CapabilitiesExchange, Capability, SessionId, SessionOpen, SessionResume,
+};
 use sra_security::{DeviceId, Identity};
 use sra_transport::Channels;
 
@@ -56,6 +58,39 @@ pub struct Client {
 }
 
 impl Client {
+    /// Fetch a policy-filtered app list without pairing or negotiating streaming, input, or clipboard.
+    pub async fn catalog(
+        endpoint: &quinn::Endpoint,
+        address: SocketAddr,
+        host: DeviceId,
+        identity: &Identity,
+        trust: &Trust,
+    ) -> Result<AppList> {
+        if !trust.knows(&host) {
+            return Err(NotPaired.into());
+        }
+        tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
+            let (connection, mut channels) =
+                authenticated_channels(endpoint, address, host, identity, trust, None).await?;
+            exchange(&mut channels, &[]).await?;
+            channels
+                .control
+                .tx
+                .send(Body::AppList(AppList::default()))
+                .await?;
+            let response = channels.control.rx.receive().await;
+            let revoked = remote_revoked_trust(&connection);
+            connection.close(0u32.into(), b"catalog complete");
+            ensure!(!revoked && trust.knows(&host), NotPaired);
+            let Body::AppList(list) = response? else {
+                anyhow::bail!("expected catalog response");
+            };
+            ensure!(list.response, "expected catalog response");
+            Ok(list)
+        })
+        .await?
+    }
+
     pub async fn connect(
         endpoint: &quinn::Endpoint,
         address: SocketAddr,
@@ -179,6 +214,43 @@ impl Client {
     pub fn close(&self) {
         self.connection.close(0u32.into(), b"client closed");
     }
+}
+
+async fn authenticated_channels(
+    endpoint: &quinn::Endpoint,
+    address: SocketAddr,
+    host: DeviceId,
+    identity: &Identity,
+    trust: &Trust,
+    approval: Option<Approval>,
+) -> Result<(quinn::Connection, Channels)> {
+    let epoch = trust.epoch();
+    let known_only = approval.is_none();
+    let connection = sra_transport::connect(endpoint, address, host).await?;
+    let mut channels = Channels::establish(&connection, false).await?;
+    let auth = auth::authenticate(
+        &mut channels.control,
+        identity,
+        trust,
+        Some(host),
+        &connection,
+        approval,
+        epoch,
+    )
+    .await;
+    if known_only && auth.is_err() && remote_revoked_trust(&connection) {
+        return Err(NotPaired.into());
+    }
+    auth?;
+    Ok((connection, channels))
+}
+
+fn remote_revoked_trust(connection: &quinn::Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code == NOT_PAIRED_CLOSE_CODE.into()
+    )
 }
 
 async fn exchange(channels: &mut Channels, support: &[Capability]) -> Result<CapabilitiesExchange> {
