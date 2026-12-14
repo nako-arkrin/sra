@@ -8,6 +8,7 @@ struct SRAApp: App {
     @AppStorage("sharingMode") private var sharing: SharingMode = .selected
     @StateObject private var model: AppModel
     @StateObject private var permissions = Permissions()
+    @FocusedValue(\.findApplications) private var findApplications
 
     init() {
         let args = CommandLine.arguments
@@ -44,6 +45,13 @@ struct SRAApp: App {
             }
         }
         .defaultSize(width: 860, height: 610)
+        .commands {
+            CommandGroup(after: .textEditing) {
+                Button("Find Applications") { findApplications?() }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .disabled(findApplications == nil)
+            }
+        }
 
         Settings {
             SettingsView(model: model, core: model.core, permissions: permissions, role: $role, sharing: $sharing)
@@ -59,6 +67,7 @@ struct Onboarding: View {
     let finish: () -> Void
 
     @State private var step = Step.welcome
+    @FocusState private var roleFocused: Bool
 
     private enum Step: Int, CaseIterable {
         case welcome, role, sharing, permissions
@@ -96,7 +105,10 @@ struct Onboarding: View {
                             .frame(width: 6, height: 6)
                     }
                 }
-                .accessibilityLabel("Setup progress")
+                .accessibilityRepresentation {
+                    Text("Step \((steps.firstIndex(of: step) ?? 0) + 1) of \(steps.count)")
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
                 Spacer()
                 Button(step == .permissions ? "Open Launcher" : "Continue") {
                     if let index = steps.firstIndex(of: step), index + 1 < steps.count {
@@ -132,36 +144,31 @@ struct Onboarding: View {
         VStack(spacing: 16) {
             header("Set Up This Mac", subtitle: "You can change how you use this Mac in Settings.",
                    icon: "desktopcomputer")
-            VStack(spacing: 4) {
+            Picker("Use this Mac as", selection: $role) {
                 ForEach(DeviceRole.allCases) { choice in
-                    Button {
-                        role = choice
-                    } label: {
-                        HStack(spacing: 15) {
-                            Image(systemName: choice.icon).font(.title2)
-                                .foregroundStyle(Color.accentColor).frame(width: 30)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(choice.title).fontWeight(.semibold)
-                                Text(choice.detail).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if choice == role {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                        }
-                        .padding(12)
-                        .background(choice == role ? Color.accentColor.opacity(0.09) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 10))
-                        .contentShape(Rectangle())
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(choice.title).fontWeight(.semibold)
+                        Text(choice.detail).foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(choice == role ? .isSelected : [])
+                    .tag(choice)
                 }
             }
-            .padding(5)
+            .pickerStyle(.radioGroup)
+            .labelsHidden()
+            .accessibilityLabel("Use this Mac as")
+            .focusable(interactions: .edit)
+            .focused($roleFocused)
+            .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                let roles = DeviceRole.allCases
+                guard let index = roles.firstIndex(of: role) else { return .ignored }
+                role = roles[max(0, min(roles.count - 1, index + (press.key == .upArrow ? -1 : 1)))]
+                return .handled
+            }
+            .padding(12)
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
         }
+        .defaultFocus($roleFocused, true, priority: .userInitiated)
+        .onAppear { roleFocused = true }
     }
 
     private var sharingStep: some View {
@@ -186,7 +193,9 @@ struct Onboarding: View {
                 .font(.system(size: 53, weight: .light))
                 .foregroundStyle(Color.accentColor.gradient)
                 .padding(.bottom, 5)
+                .accessibilityHidden(true)
             Text(title).font(.largeTitle.weight(.semibold)).multilineTextAlignment(.center)
+                .accessibilityAddTraits(.isHeader)
             Text(subtitle).font(.title3).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
     }
@@ -195,6 +204,7 @@ struct Onboarding: View {
         HStack(spacing: 14) {
             Image(systemName: icon).font(.title2).foregroundStyle(Color.accentColor)
                 .frame(width: 32)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.headline)
                 Text(detail).foregroundStyle(.secondary)
@@ -207,6 +217,8 @@ struct SharingPicker: View {
     @ObservedObject var model: AppModel
     @Binding var sharing: SharingMode
     @State private var query = ""
+    @State private var keyboardRow: String?
+    @FocusState private var checklistFocused: Bool
 
     private var filtered: [InstalledApp] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -231,7 +243,13 @@ struct SharingPicker: View {
             .pickerStyle(.segmented)
             VStack(alignment: .leading, spacing: 9) {
                 if sharing == .selected {
-                    AppSearchField(query: $query).frame(height: 25)
+                    AppSearchField(query: $query, prompt: "Find installed apps") {
+                        guard let first = filtered.first else { return false }
+                        keyboardRow = first.id
+                        checklistFocused = true
+                        return true
+                    }
+                    .frame(height: 25)
                     Group {
                         if filtered.isEmpty {
                             VStack(spacing: 8) {
@@ -272,43 +290,73 @@ struct SharingPicker: View {
 
     private var appList: some View {
         let duplicates = duplicateBundles
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(filtered) { app in
-                    Toggle(isOn: Binding(get: { model.selected.contains(app.id) }, set: { selected in
-                        if selected { model.selected.insert(app.id) } else { model.selected.remove(app.id) }
-                    })) {
-                        HStack(spacing: 8) {
-                            Image(nsImage: app.icon).resizable().frame(width: 24, height: 24)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(app.name)
-                                if duplicates.contains(app.bundleID) {
-                                    Text([app.version, app.url.path].compactMap { $0 }.joined(separator: " · "))
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                        .truncationMode(.middle)
+        return ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(filtered) { app in
+                        Toggle(isOn: Binding(get: { model.selected.contains(app.id) }, set: { selected in
+                            if selected { model.selected.insert(app.id) } else { model.selected.remove(app.id) }
+                        })) {
+                            HStack(spacing: 8) {
+                                Image(nsImage: app.icon).resizable().frame(width: 24, height: 24)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.name)
+                                    if duplicates.contains(app.bundleID) {
+                                        Text([app.version, app.url.path].compactMap { $0 }.joined(separator: " · "))
+                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
                                 }
+                                Spacer()
                             }
-                            Spacer()
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .toggleStyle(.checkbox)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(checklistFocused && keyboardRow == app.id ? Color.accentColor.opacity(0.2) : .clear)
+                        .id(app.id)
+                        Divider().padding(.leading, 33)
                     }
-                    .toggleStyle(.checkbox)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 3)
-                    Divider().padding(.leading, 33)
                 }
+            }
+            .focusable(interactions: .edit)
+            .focused($checklistFocused)
+            .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                let apps = filtered
+                guard !apps.isEmpty else { return .ignored }
+                let offset = press.key == .upArrow ? -1 : 1
+                let index = apps.firstIndex { $0.id == keyboardRow } ?? (offset < 0 ? apps.count : -1)
+                keyboardRow = apps[max(0, min(apps.count - 1, index + offset))].id
+                return .handled
+            }
+            .onKeyPress(.space) {
+                guard let id = keyboardRow, filtered.contains(where: { $0.id == id }) else { return .ignored }
+                if model.selected.remove(id) == nil { model.selected.insert(id) }
+                return .handled
+            }
+            .accessibilityLabel("Installed applications")
+            .onChange(of: checklistFocused) { _, focused in
+                if focused && !filtered.contains(where: { $0.id == keyboardRow }) { keyboardRow = filtered.first?.id }
+            }
+            .onChange(of: keyboardRow) { _, id in
+                if let id { scroll.scrollTo(id) }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }
 
-private struct AppSearchField: NSViewRepresentable {
+struct AppSearchField: NSViewRepresentable {
     @Binding var query: String
+    let prompt: String.LocalizationValue
+    var moveDown: () -> Bool = { false }
+    var focusRequest = 0
 
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField()
-        field.placeholderString = String(localized: "Find installed apps")
+        field.placeholderString = String(localized: prompt)
         field.setAccessibilityLabel(field.placeholderString)
         field.delegate = context.coordinator
         field.sendsSearchStringImmediately = true
@@ -317,13 +365,23 @@ private struct AppSearchField: NSViewRepresentable {
     }
 
     func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.moveDown = moveDown
         if field.stringValue != query { field.stringValue = query }
+        if context.coordinator.focusRequest != focusRequest {
+            context.coordinator.focusRequest = focusRequest
+            DispatchQueue.main.async { [weak field] in
+                guard let field else { return }
+                field.window?.makeFirstResponder(field)
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(query: $query) }
 
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         @Binding var query: String
+        var moveDown: () -> Bool = { false }
+        var focusRequest = 0
 
         init(query: Binding<String>) { _query = query }
 
@@ -332,6 +390,7 @@ private struct AppSearchField: NSViewRepresentable {
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.moveDown(_:)) { return moveDown() }
             guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
             textView.string = ""
             control.stringValue = ""

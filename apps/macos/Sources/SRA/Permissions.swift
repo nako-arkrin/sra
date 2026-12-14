@@ -58,13 +58,13 @@ struct PermissionSteps: View {
             if host {
                 row("Screen Recording", icon: "record.circle", detail: "Share an app window, not your entire desktop.",
                     status: permissions.screen ? "Allowed" : "Not granted", allowed: permissions.screen,
-                    pane: "ScreenCapture", prepare: {
+                    pane: "ScreenCapture", actionLabel: "Open System Settings for Screen Recording", prepare: {
                         if !permissions.screen { _ = CGRequestScreenCaptureAccess() }
                     })
                 Divider().padding(.leading, 48)
                 row("Accessibility", icon: "accessibility", detail: "Let your paired Mac control shared app windows.",
                     status: permissions.accessibility ? "Allowed" : "Not granted", allowed: permissions.accessibility,
-                    pane: "Accessibility", prepare: {
+                    pane: "Accessibility", actionLabel: "Open System Settings for Accessibility", prepare: {
                         if !permissions.accessibility {
                             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
                             _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
@@ -72,8 +72,9 @@ struct PermissionSteps: View {
                     })
                 Divider().padding(.leading, 48)
             }
-            row("Local Network", icon: "network", detail: "Find and connect to nearby Macs on your network.",
+            row("Local Network", icon: "network", detail: "Allow access in the macOS prompt to find nearby Macs.",
                 status: networkLabel, allowed: false, pane: "LocalNetwork",
+                actionLabel: "Open System Settings for Local Network",
                 prepare: permissions.checkNetwork)
         }
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
@@ -82,7 +83,6 @@ struct PermissionSteps: View {
         }
         .onAppear {
             permissions.refresh()
-            if permissions.network == .unchecked { permissions.checkNetwork() }
         }
     }
 
@@ -97,25 +97,31 @@ struct PermissionSteps: View {
     }
 
     private func row(_ title: LocalizedStringKey, icon: String, detail: LocalizedStringKey,
-                     status: LocalizedStringKey, allowed: Bool, pane: String,
+                     status: LocalizedStringKey, allowed: Bool, pane: String, actionLabel: LocalizedStringKey,
                      prepare: @escaping () -> Void) -> some View {
         HStack(spacing: 13) {
             Image(systemName: icon)
                 .font(.title2)
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 27)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).fontWeight(.semibold)
                 Text(detail).font(.callout).foregroundStyle(.secondary)
                 Label(status, systemImage: allowed ? "checkmark.circle.fill" : "circle")
                     .font(.caption)
                     .foregroundStyle(allowed ? Color.green : Color.secondary)
+                    .labelStyle(.titleOnly)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilitySortPriority(1)
             Spacer()
-            if pane != "LocalNetwork" {
-                settingsButton(pane: pane, prepare: prepare)
+            if pane == "LocalNetwork" && permissions.network == .unchecked {
+                Button("Check Local Network", action: prepare)
+            } else if pane != "LocalNetwork" {
+                settingsButton(pane: pane, label: actionLabel, prepare: prepare)
             } else if #available(macOS 15, *) {
-                settingsButton(pane: pane, prepare: prepare)
+                settingsButton(pane: pane, label: actionLabel, prepare: prepare)
             } else {
                 Text("No separate setting on macOS 14")
                     .font(.caption)
@@ -123,12 +129,14 @@ struct PermissionSteps: View {
             }
         }
         .padding(12)
+        .accessibilityElement(children: .contain)
     }
 
-    private func settingsButton(pane: String, prepare: @escaping () -> Void) -> some View {
+    private func settingsButton(pane: String, label: LocalizedStringKey, prepare: @escaping () -> Void) -> some View {
         Button("Open System Settings") {
             prepare()
             permissions.open(pane)
         }
+        .accessibilityLabel(label)
     }
 }

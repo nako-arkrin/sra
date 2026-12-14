@@ -32,7 +32,14 @@
 "Accessibility" = "辅助功能";
 "Let your paired Mac control shared app windows." = "允许已配对的 Mac 控制共享的应用窗口。";
 "Local Network" = "本地网络";
-"Find and connect to nearby Macs on your network." = "查找并连接同一网络中的 Mac。";
+"Allow access in the macOS prompt to find nearby Macs." = "请在 macOS 提示中允许访问，以查找附近的 Mac。";
+"Check Local Network" = "检查本地网络";
+"Open System Settings for Screen Recording" = "打开屏幕录制的系统设置";
+"Open System Settings for Accessibility" = "打开辅助功能的系统设置";
+"Open System Settings for Local Network" = "打开本地网络的系统设置";
+"Find Applications" = "查找应用";
+"Installed applications" = "已安装的应用";
+"Step %lld of %lld" = "第 %lld 步，共 %lld 步";
 "Allowed" = "已允许";
 "Not granted" = "未授权";
 "Not checked" = "尚未检查";
