@@ -1,0 +1,4 @@
+module CSRA [system] {
+    header "shim.h"
+    export *
+}

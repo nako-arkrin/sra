@@ -80,7 +80,17 @@ impl Host {
     }
 
     pub async fn serve(&self, connection: quinn::Connection, approval: Approval) -> Result<()> {
-        let result = self.serve_inner(&connection, approval).await;
+        self.serve_with_status(connection, approval, |_, _| {})
+            .await
+    }
+
+    pub async fn serve_with_status(
+        &self,
+        connection: quinn::Connection,
+        approval: Approval,
+        status: impl Fn(DeviceId, bool) + Send,
+    ) -> Result<()> {
+        let result = self.serve_inner(&connection, approval, status).await;
         if result.as_ref().is_err_and(|error| error.is::<NotPaired>()) {
             connection.close(
                 NOT_PAIRED_CLOSE_CODE.into(),
@@ -92,7 +102,12 @@ impl Host {
         result
     }
 
-    async fn serve_inner(&self, connection: &quinn::Connection, approval: Approval) -> Result<()> {
+    async fn serve_inner(
+        &self,
+        connection: &quinn::Connection,
+        approval: Approval,
+        status: impl Fn(DeviceId, bool) + Send,
+    ) -> Result<()> {
         let approval = self.limit_approval(approval);
         let epoch = self.trust.epoch();
         let ((mut channels, peer), _active) = self
@@ -175,6 +190,10 @@ impl Host {
             paused: BTreeSet::new(),
             input: InputState::default(),
             pointer_buttons: BTreeMap::new(),
+            interrupted_buttons: 0,
+            local_input_paused: false,
+            active_input_windows: BTreeSet::new(),
+            suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
             clipboard_enabled: false,
             frames,
@@ -196,12 +215,14 @@ impl Host {
             .send(Body::SessionReady(SessionReady {}))
             .await?;
         self.consume_resume(peer, &id);
+        status(peer, true);
         let result = tokio::select! {
             result = runtime.run(&mut channels.control, &mut channels.input, &mut channels.clipboard) => result,
             result = graphics => result,
             error = connection.closed() => Err(error.into()),
         };
         self.platform.reset(runtime.input.reset());
+        status(peer, false);
         if self.trust.knows(&peer) {
             *self.suspended.lock().unwrap() = Some(Suspended {
                 peer,
@@ -288,6 +309,10 @@ struct Runtime<'a> {
     paused: BTreeSet<u64>,
     input: InputState,
     pointer_buttons: BTreeMap<u64, u32>,
+    interrupted_buttons: u32,
+    local_input_paused: bool,
+    active_input_windows: BTreeSet<u64>,
+    suppressed_keys: BTreeSet<u32>,
     last_clipboard: Option<ClipboardSync>,
     clipboard_enabled: bool,
     frames: mpsc::Sender<PendingFrame>,
@@ -323,6 +348,7 @@ impl Runtime<'_> {
     ) -> Result<()> {
         let mut ticks = tokio::time::interval(Duration::from_millis(100));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_input_rejection = None;
         loop {
             tokio::select! {
                 request = control.rx.receive() => {
@@ -332,14 +358,49 @@ impl Runtime<'_> {
                     let policy = self.policy()?;
                     let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
                     sra_input::validate(&event)?;
+                    let allowed = self.input_cap && self.host.platform.remote_input_allowed();
+                    let local = allowed && self.host.platform.local_input_active();
+                    self.set_local_input_pause(local, &policy, &mut control.tx).await?;
+                    if local {
+                        self.drop_paused_input(&event);
+                        continue;
+                    }
+                    if let Some(input_event::Event::Key(key)) = &event.event
+                        && self.suppressed_keys.contains(&key.usage)
+                    {
+                        if !key.pressed {
+                            self.suppressed_keys.remove(&key.usage);
+                        }
+                        continue;
+                    }
+                    if self.ignore_interrupted_drag(&event) {
+                        continue;
+                    }
                     if self.handle_blocked_pointer(&event) {
                         continue;
                     }
-                    if self.input_cap && self.host.platform.remote_input_allowed()
+                    if allowed
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
-                        self.host.platform.inject(&event)?;
-                        self.record_input(&event);
+                        match self.host.platform.inject(&event) {
+                            Ok(()) => self.record_input(&event),
+                            Err(error) if error.is::<sra_platform_api::LocalInputActive>() => {
+                                self.set_local_input_pause(true, &policy, &mut control.tx).await?;
+                                self.drop_paused_input(&event);
+                            }
+                            Err(error) if error.is::<sra_platform_api::InputTargetUnavailable>() => {
+                                self.release_input();
+                                if let Some(input_event::Event::Pointer(pointer)) = &event.event {
+                                    self.interrupted_buttons = pointer.buttons;
+                                }
+                                let now = Instant::now();
+                                if last_input_rejection.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2)) {
+                                    reject(&mut control.tx, "input_target_unavailable").await?;
+                                    last_input_rejection = Some(now);
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
                     } else {
                         self.release_input();
                     }
@@ -355,15 +416,72 @@ impl Runtime<'_> {
                 }
                 _ = ticks.tick() => {
                     let policy = self.policy()?;
-                    if !self.host.platform.remote_input_allowed() {
+                    let allowed = self.input_cap && self.host.platform.remote_input_allowed();
+                    let local = allowed && self.host.platform.local_input_active();
+                    if local {
+                        self.interrupt_for_local_input();
+                    } else if !allowed {
                         self.release_input();
                     }
                     self.sync_windows(&policy, &mut control.tx).await?;
+                    let policy = self.policy()?;
+                    self.set_local_input_pause(local, &policy, &mut control.tx).await?;
                     self.capture();
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
                     self.sync_clipboard(&mut clipboard.tx).await?;
                 }
             }
+        }
+    }
+
+    fn interrupt_for_local_input(&mut self) {
+        self.suppressed_keys.extend(&self.input.keys);
+        self.release_input();
+    }
+
+    async fn set_local_input_pause(
+        &mut self,
+        paused: bool,
+        policy: &PeerPolicy,
+        tx: &mut Sender,
+    ) -> Result<()> {
+        if paused {
+            self.interrupt_for_local_input();
+        }
+        let may_notify = self.active_input_windows.iter().any(|id| {
+            self.windows
+                .get(id)
+                .is_some_and(|window| self.visible(window, policy))
+        });
+        if !may_notify {
+            self.local_input_paused = false;
+        } else if self.local_input_paused != paused {
+            self.local_input_paused = paused;
+            reject(
+                tx,
+                if paused {
+                    "local_input_active"
+                } else {
+                    "local_input_resumed"
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn drop_paused_input(&mut self, event: &sra_protocol::InputEvent) {
+        match &event.event {
+            Some(input_event::Event::Key(key)) if key.pressed => {
+                self.suppressed_keys.insert(key.usage);
+            }
+            Some(input_event::Event::Key(key)) => {
+                self.suppressed_keys.remove(&key.usage);
+            }
+            Some(input_event::Event::Pointer(pointer)) => {
+                self.interrupted_buttons = pointer.buttons
+            }
+            _ => {}
         }
     }
 
@@ -386,8 +504,21 @@ impl Runtime<'_> {
     fn release_input(&mut self) {
         self.pointer_buttons.clear();
         if self.input != InputState::default() {
+            self.interrupted_buttons |= self.input.buttons;
             self.host.platform.reset(self.input.reset());
         }
+    }
+
+    fn ignore_interrupted_drag(&mut self, event: &sra_protocol::InputEvent) -> bool {
+        if self.interrupted_buttons == 0 {
+            return false;
+        }
+        let Some(input_event::Event::Pointer(pointer)) = &event.event else {
+            return false;
+        };
+        self.reset_pointer_buttons(self.input.buttons & !pointer.buttons);
+        self.interrupted_buttons = pointer.buttons;
+        true
     }
 
     fn release_pointer_buttons(&mut self, window: u64) {
@@ -398,6 +529,7 @@ impl Runtime<'_> {
 
     fn reset_pointer_buttons(&mut self, buttons: u32) {
         if buttons != 0 {
+            self.interrupted_buttons |= buttons;
             self.input.buttons &= !buttons;
             self.pointer_buttons.retain(|_, held| {
                 *held &= !buttons;
@@ -414,10 +546,9 @@ impl Runtime<'_> {
         let policy = self.policy()?;
         match body {
             Body::AppList(request) if !request.response => {
-                let apps = self
-                    .host
-                    .platform
-                    .apps()?
+                let apps = self.host.platform.apps()?;
+                let policy = self.policy()?;
+                let apps = apps
                     .into_iter()
                     .filter(|app| {
                         app.app
@@ -446,8 +577,15 @@ impl Runtime<'_> {
                 if !make_launch_room(&mut self.launched, self.host.platform.as_ref()) {
                     return reject(tx, "too many app instances in this session").await;
                 }
-                let launch = match self.host.platform.launch(&app) {
+                let policy = self.policy()?;
+                if !policy.apps.allows(&app.value) {
+                    return reject(tx, "application is not shared").await;
+                }
+                let launch = match self.host.platform.launch_for_peer(&app, &self.peer) {
                     Ok(launch) => launch,
+                    Err(error) if error.is::<sra_platform_api::ScreenRecordingDenied>() => {
+                        return reject(tx, "screen_recording_denied").await;
+                    }
                     Err(_) => return reject(tx, "platform could not launch application").await,
                 };
                 let id = launch.instance;
@@ -519,15 +657,23 @@ impl Runtime<'_> {
                     && self.windows.contains_key(&window.value)
                 {
                     self.paused.insert(window.value);
+                    self.deactivate_input_window(window.value);
                     self.release_input();
                 }
             }
             Body::WindowRestore(reference) => {
                 if let Some(window) = reference.window
-                    && self.paused.remove(&window.value)
-                    && let Some(encoder) = self.encoders.get_mut(&window.value)
+                    && self
+                        .windows
+                        .get(&window.value)
+                        .is_some_and(|entry| self.visible(entry, &policy))
                 {
-                    encoder.resync();
+                    self.active_input_windows.insert(window.value);
+                    if self.paused.remove(&window.value)
+                        && let Some(encoder) = self.encoders.get_mut(&window.value)
+                    {
+                        encoder.resync();
+                    }
                 }
             }
             Body::StreamResync(stream) => {
@@ -555,6 +701,13 @@ impl Runtime<'_> {
                 }))
     }
 
+    fn deactivate_input_window(&mut self, id: u64) {
+        self.active_input_windows.remove(&id);
+        if self.active_input_windows.is_empty() {
+            self.local_input_paused = false;
+        }
+    }
+
     async fn sync_windows(&mut self, policy: &PeerPolicy, tx: &mut Sender) -> Result<()> {
         let mut updated: BTreeMap<_, _> = self
             .host
@@ -567,6 +720,7 @@ impl Runtime<'_> {
             .collect();
         let known: BTreeSet<_> = updated.keys().copied().collect();
         for entry in updated.values_mut() {
+            entry.window.app = Some(entry.app.clone());
             if entry
                 .window
                 .parent
@@ -588,6 +742,7 @@ impl Runtime<'_> {
             self.encoders.remove(&id);
             self.stale.remove(&id);
             self.paused.remove(&id);
+            self.deactivate_input_window(id);
             let window = Some(WindowId { value: id });
             if self.qoi {
                 tx.send(Body::StreamDetach(stream_for(id))).await?;
@@ -681,8 +836,18 @@ impl Runtime<'_> {
                 break;
             };
             self.capture_cursor = Some(window);
+            let image = self.host.platform.capture(window);
+            let policy = self.host.policy(&self.peer);
+            if !self.host.trust.knows(&self.peer)
+                || !self
+                    .windows
+                    .get(&window)
+                    .is_some_and(|entry| self.visible(entry, &policy))
+            {
+                continue;
+            }
             let encoder = self.encoders.get_mut(&window).unwrap();
-            let frame = self.host.platform.capture(window).and_then(|image| {
+            let frame = image.and_then(|image| {
                 encoder.update(image.context("no captured image")?, self.compression)
             });
             match frame {
@@ -798,11 +963,44 @@ mod tests {
         frames: mpsc::Sender<PendingFrame>,
         windows: &[u64],
     ) -> Runtime<'a> {
+        let identity = Identity::generate();
+        host.trust
+            .attempt(identity.public_key(), host.trust.epoch())
+            .unwrap()
+            .0
+            .finish()
+            .unwrap();
+        let peer = identity.id();
+        host.set_policy(
+            peer,
+            PeerPolicy {
+                apps: sra_security::AppAccessPolicy::Open,
+                allow_existing_windows: true,
+                ..Default::default()
+            },
+        );
         Runtime {
             host,
-            peer: [1; 32],
+            peer,
             launched: BTreeMap::new(),
-            windows: BTreeMap::new(),
+            windows: windows
+                .iter()
+                .map(|&value| {
+                    (
+                        value,
+                        ManagedWindow {
+                            app: AppId {
+                                value: "test".into(),
+                            },
+                            window: sra_protocol::Window {
+                                window: Some(WindowId { value }),
+                                instance: Some(AppInstanceId { value }),
+                                ..Default::default()
+                            },
+                        },
+                    )
+                })
+                .collect(),
             encoders: windows
                 .iter()
                 .map(|window| (*window, Encoder::default()))
@@ -812,6 +1010,10 @@ mod tests {
             paused: BTreeSet::new(),
             input: InputState::default(),
             pointer_buttons: BTreeMap::new(),
+            interrupted_buttons: 0,
+            local_input_paused: false,
+            active_input_windows: BTreeSet::new(),
+            suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
             clipboard_enabled: false,
             frames,
@@ -820,6 +1022,30 @@ mod tests {
             clipboard_cap: false,
             compression: Compression::None,
         }
+    }
+
+    #[test]
+    fn interrupted_pointer_waits_for_release_before_accepting_another_press() {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, _) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1]);
+        let pointer = |buttons| sra_protocol::InputEvent {
+            window: Some(WindowId { value: 1 }),
+            event: Some(input_event::Event::Pointer(sra_protocol::Pointer {
+                buttons,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        runtime.record_input(&pointer(1));
+        runtime.release_input();
+        assert_eq!(platform.take_resets()[0].buttons, 1);
+        assert!(runtime.ignore_interrupted_drag(&pointer(1)));
+        assert!(runtime.ignore_interrupted_drag(&pointer(3)));
+        assert!(runtime.ignore_interrupted_drag(&pointer(2)));
+        assert!(runtime.ignore_interrupted_drag(&pointer(0)));
+        assert!(!runtime.ignore_interrupted_drag(&pointer(1)));
     }
 
     #[test]
@@ -975,6 +1201,7 @@ mod tests {
                 x: 100.0,
                 y: 100.0,
                 buttons,
+                click_count: None,
             })),
         };
         runtime.record_input(&pointer(1, 3));
