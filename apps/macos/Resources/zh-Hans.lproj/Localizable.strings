@@ -63,3 +63,15 @@
 "No Shared Applications" = "没有共享应用";
 "Pair with a nearby Mac to see its shared applications here." = "与附近的 Mac 配对后，即可在此查看它共享的应用。";
 "Search Applications" = "搜索应用";
+"Forget Device" = "忘记设备";
+"Compare the six-digit code on both Macs to pair them." = "核对两台 Mac 上的六位数代码以完成配对。";
+"Pair" = "配对";
+"Pair with %@" = "与 %@ 配对";
+"Verify that the same code appears on both Macs before continuing." = "继续前，请确认两台 Mac 显示相同的代码。";
+"Approve Pairing" = "批准配对";
+"Codes Match" = "代码一致";
+"Cancel" = "取消";
+"Connection Issue" = "连接问题";
+"Mac · %@" = "Mac · %@";
+"The shared connection service could not complete this request." = "共享连接服务无法完成此请求。";
+"This Mac’s stored pairing information is invalid." = "这台 Mac 存储的配对信息无效。";

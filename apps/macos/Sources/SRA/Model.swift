@@ -96,10 +96,7 @@ struct RemoteApp: Identifiable, Equatable {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var installed: [InstalledApp] = []
-    @Published var devices: [RemoteDevice] = []
     @Published var applications: [RemoteApp] = []
-    @Published var paired: [RemoteDevice] = []
-    @Published var error: String?
     @Published var selected: Set<String> {
         didSet { defaults.set(selected.sorted(), forKey: "selectedApps") }
     }
@@ -107,8 +104,8 @@ final class AppModel: ObservableObject {
         didSet { defaults.set(openWindowPeers.sorted(), forKey: "openWindowPeers") }
     }
 
-    private let defaults = UserDefaults.standard
-    private let discovery = BonjourDiscovery()
+    private let defaults: UserDefaults
+    let core: CoreSession
 
     var policy: HostPolicy {
         let mode = defaults.string(forKey: "sharingMode").flatMap(SharingMode.init(rawValue:)) ?? .selected
@@ -117,10 +114,14 @@ final class AppModel: ObservableObject {
 
     func trusts(_ peer: AuthenticatedPeer) -> Bool {
         let role = defaults.string(forKey: "role").flatMap(DeviceRole.init(rawValue:)) ?? .both
-        return role.hosts && paired.contains { $0.id == peer.id }
+        return role.hosts && core.paired.contains { $0.id == peer.id }
     }
 
-    init() {
+    init(defaults: UserDefaults = .standard, profile: String = "default", name: String? = nil) {
+        self.defaults = defaults
+        var name = name ?? Host.current().localizedName ?? "Mac"
+        while name.utf8.count > 120 { name.removeLast() }
+        core = CoreSession(profile: profile, name: name.isEmpty ? "Mac" : name, defaults: defaults)
         selected = Set(defaults.stringArray(forKey: "selectedApps") ?? [])
         openWindowPeers = Set(defaults.stringArray(forKey: "openWindowPeers") ?? [])
     }
@@ -132,12 +133,4 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func discoverDevices(enabled: Bool) {
-        if enabled {
-            discovery.start { [weak self] devices in self?.devices = devices }
-        } else {
-            discovery.stop()
-            devices = []
-        }
-    }
 }

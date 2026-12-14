@@ -5,7 +5,8 @@ let package = Package(
     name: "SRA",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "SRA"),
+        .systemLibrary(name: "CSRA"),
+        .executableTarget(name: "SRA", dependencies: ["CSRA"]),
         .testTarget(name: "SRATests", dependencies: ["SRA"])
     ]
 )

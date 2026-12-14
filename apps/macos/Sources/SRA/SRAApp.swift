@@ -5,14 +5,28 @@ struct SRAApp: App {
     @AppStorage("setupComplete") private var setupComplete = false
     @AppStorage("role") private var role: DeviceRole = .both
     @AppStorage("sharingMode") private var sharing: SharingMode = .selected
-    @StateObject private var model = AppModel()
+    @StateObject private var model: AppModel
     @StateObject private var permissions = Permissions()
+
+    init() {
+        let args = CommandLine.arguments
+        let profile = args.firstIndex(of: "--sra-profile").flatMap { index in
+            args.indices.contains(index + 1) ? args[index + 1] : nil
+        }.flatMap { name in
+            name.range(of: "^[A-Za-z0-9-]{1,40}$", options: .regularExpression) != nil ? name : nil
+        }
+        let defaults = profile.flatMap { UserDefaults(suiteName: "io.github.nako-arkrin.sra.profile.\($0)") } ?? .standard
+        _setupComplete = AppStorage(wrappedValue: false, "setupComplete", store: defaults)
+        _role = AppStorage(wrappedValue: .both, "role", store: defaults)
+        _sharing = AppStorage(wrappedValue: .selected, "sharingMode", store: defaults)
+        _model = StateObject(wrappedValue: AppModel(defaults: defaults, profile: profile ?? "default", name: profile))
+    }
 
     var body: some Scene {
         Window("Seamless Remote Applications", id: "launcher") {
             Group {
                 if setupComplete {
-                    Launcher(model: model, role: role)
+                    Launcher(model: model, core: model.core, role: role)
                 } else {
                     Onboarding(model: model, permissions: permissions, role: $role, sharing: $sharing) {
                         setupComplete = true
@@ -21,14 +35,17 @@ struct SRAApp: App {
             }
             .frame(minWidth: 700, minHeight: 560)
             .onAppear { model.reloadApps() }
-            .onChange(of: setupComplete && role.connects, initial: true) { _, enabled in
-                model.discoverDevices(enabled: enabled)
+            .onChange(of: role, initial: true) { _, role in
+                if setupComplete { model.core.start(role: role) }
+            }
+            .onChange(of: setupComplete) { _, complete in
+                if complete { model.core.start(role: role) }
             }
         }
         .defaultSize(width: 860, height: 610)
 
         Settings {
-            SettingsView(model: model, permissions: permissions, role: $role, sharing: $sharing)
+            SettingsView(model: model, core: model.core, permissions: permissions, role: $role, sharing: $sharing)
         }
     }
 }
@@ -231,6 +248,7 @@ struct SharingPicker: View {
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var core: CoreSession
     @ObservedObject var permissions: Permissions
     @Binding var role: DeviceRole
     @Binding var sharing: SharingMode
@@ -250,13 +268,15 @@ struct SettingsView: View {
             Form {
                 if role.hosts {
                     Section("Shared Apps") { SharingPicker(model: model, sharing: $sharing) }
-                    Section {
-                        if model.paired.isEmpty {
-                            Text("No paired devices").foregroundStyle(.secondary)
-                        }
-                        ForEach(model.paired) { device in
-                            VStack(alignment: .leading, spacing: 8) {
-                                Label(device.name, systemImage: "desktopcomputer")
+                }
+                Section {
+                    if core.paired.isEmpty {
+                        Text("No paired devices").foregroundStyle(.secondary)
+                    }
+                    ForEach(core.paired) { device in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label(device.name, systemImage: "desktopcomputer")
+                            if role.hosts {
                                 Toggle("Allow access to open windows", isOn: Binding(get: {
                                     model.openWindowPeers.contains(device.id)
                                 }, set: { enabled in
@@ -267,14 +287,18 @@ struct SettingsView: View {
                                     }
                                 }))
                             }
+                            Button("Forget Device", role: .destructive) {
+                                core.forget(device)
+                                if !core.paired.contains(device) { model.openWindowPeers.remove(device.id) }
+                            }
                         }
-                    } header: {
-                        Text("Paired Devices")
-                    } footer: {
+                    }
+                } header: {
+                    Text("Paired Devices")
+                } footer: {
+                    if role.hosts {
                         Text("Off by default. A paired device can reconnect without approval, but it can access existing windows only if you allow it here. This applies only to shared apps.")
                     }
-                } else {
-                    Text("Choose a Host role in General to share from this Mac.").foregroundStyle(.secondary)
                 }
             }
             .formStyle(.grouped)

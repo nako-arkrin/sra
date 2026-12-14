@@ -13,6 +13,6 @@
     <key>NSLocalNetworkUsageDescription</key>
     <string>Discover and connect to Macs running Seamless Remote Applications on your local network.</string>
     <key>NSBonjourServices</key>
-    <array><string>_sra._tcp</string></array>
+    <array><string>_sra._udp</string></array>
 </dict>
 </plist>
