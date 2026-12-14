@@ -126,6 +126,8 @@
 "Verify that the same code appears on both Macs before continuing." = "继续前，请确认两台 Mac 显示相同的代码。";
 "Approve Pairing" = "批准配对";
 "Codes Match" = "代码一致";
+"Code expires in %lld s" = "配对码将在 %lld 秒后过期";
+"The pairing code expired. Start pairing again." = "配对码已过期，请重新发起";
 "Cancel" = "取消";
 "Connection Issue" = "连接问题";
 "Mac · %@" = "Mac · %@";
