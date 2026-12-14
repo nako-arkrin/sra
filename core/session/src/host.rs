@@ -192,6 +192,7 @@ impl Host {
             pointer_buttons: BTreeMap::new(),
             interrupted_buttons: 0,
             local_input_paused: false,
+            active_input_windows: BTreeSet::new(),
             suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
             clipboard_enabled: false,
@@ -310,6 +311,7 @@ struct Runtime<'a> {
     pointer_buttons: BTreeMap<u64, u32>,
     interrupted_buttons: u32,
     local_input_paused: bool,
+    active_input_windows: BTreeSet<u64>,
     suppressed_keys: BTreeSet<u32>,
     last_clipboard: Option<ClipboardSync>,
     clipboard_enabled: bool,
@@ -358,7 +360,7 @@ impl Runtime<'_> {
                     sra_input::validate(&event)?;
                     let allowed = self.input_cap && self.host.platform.remote_input_allowed();
                     let local = allowed && self.host.platform.local_input_active();
-                    self.set_local_input_pause(local, &mut control.tx).await?;
+                    self.set_local_input_pause(local, &policy, &mut control.tx).await?;
                     if local {
                         self.drop_paused_input(&event);
                         continue;
@@ -383,7 +385,7 @@ impl Runtime<'_> {
                         match self.host.platform.inject(&event) {
                             Ok(()) => self.record_input(&event),
                             Err(error) if error.is::<sra_platform_api::LocalInputActive>() => {
-                                self.set_local_input_pause(true, &mut control.tx).await?;
+                                self.set_local_input_pause(true, &policy, &mut control.tx).await?;
                                 self.drop_paused_input(&event);
                             }
                             Err(error) if error.is::<sra_platform_api::InputTargetUnavailable>() => {
@@ -415,11 +417,15 @@ impl Runtime<'_> {
                 _ = ticks.tick() => {
                     let policy = self.policy()?;
                     let allowed = self.input_cap && self.host.platform.remote_input_allowed();
-                    self.set_local_input_pause(allowed && self.host.platform.local_input_active(), &mut control.tx).await?;
-                    if !allowed {
+                    let local = allowed && self.host.platform.local_input_active();
+                    if local {
+                        self.interrupt_for_local_input();
+                    } else if !allowed {
                         self.release_input();
                     }
                     self.sync_windows(&policy, &mut control.tx).await?;
+                    let policy = self.policy()?;
+                    self.set_local_input_pause(local, &policy, &mut control.tx).await?;
                     self.capture();
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
                     self.sync_clipboard(&mut clipboard.tx).await?;
@@ -428,12 +434,28 @@ impl Runtime<'_> {
         }
     }
 
-    async fn set_local_input_pause(&mut self, paused: bool, tx: &mut Sender) -> Result<()> {
-        if self.local_input_paused != paused {
-            if paused {
-                self.suppressed_keys.extend(&self.input.keys);
-                self.release_input();
-            }
+    fn interrupt_for_local_input(&mut self) {
+        self.suppressed_keys.extend(&self.input.keys);
+        self.release_input();
+    }
+
+    async fn set_local_input_pause(
+        &mut self,
+        paused: bool,
+        policy: &PeerPolicy,
+        tx: &mut Sender,
+    ) -> Result<()> {
+        if paused {
+            self.interrupt_for_local_input();
+        }
+        let may_notify = self.active_input_windows.iter().any(|id| {
+            self.windows
+                .get(id)
+                .is_some_and(|window| self.visible(window, policy))
+        });
+        if !may_notify {
+            self.local_input_paused = false;
+        } else if self.local_input_paused != paused {
             self.local_input_paused = paused;
             reject(
                 tx,
@@ -635,15 +657,23 @@ impl Runtime<'_> {
                     && self.windows.contains_key(&window.value)
                 {
                     self.paused.insert(window.value);
+                    self.deactivate_input_window(window.value);
                     self.release_input();
                 }
             }
             Body::WindowRestore(reference) => {
                 if let Some(window) = reference.window
-                    && self.paused.remove(&window.value)
-                    && let Some(encoder) = self.encoders.get_mut(&window.value)
+                    && self
+                        .windows
+                        .get(&window.value)
+                        .is_some_and(|entry| self.visible(entry, &policy))
                 {
-                    encoder.resync();
+                    self.active_input_windows.insert(window.value);
+                    if self.paused.remove(&window.value)
+                        && let Some(encoder) = self.encoders.get_mut(&window.value)
+                    {
+                        encoder.resync();
+                    }
                 }
             }
             Body::StreamResync(stream) => {
@@ -669,6 +699,13 @@ impl Runtime<'_> {
                     item.app == entry.app
                         && (item.new_instance || item.created_windows.contains(&window.value))
                 }))
+    }
+
+    fn deactivate_input_window(&mut self, id: u64) {
+        self.active_input_windows.remove(&id);
+        if self.active_input_windows.is_empty() {
+            self.local_input_paused = false;
+        }
     }
 
     async fn sync_windows(&mut self, policy: &PeerPolicy, tx: &mut Sender) -> Result<()> {
@@ -705,6 +742,7 @@ impl Runtime<'_> {
             self.encoders.remove(&id);
             self.stale.remove(&id);
             self.paused.remove(&id);
+            self.deactivate_input_window(id);
             let window = Some(WindowId { value: id });
             if self.qoi {
                 tx.send(Body::StreamDetach(stream_for(id))).await?;
@@ -974,6 +1012,7 @@ mod tests {
             pointer_buttons: BTreeMap::new(),
             interrupted_buttons: 0,
             local_input_paused: false,
+            active_input_windows: BTreeSet::new(),
             suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
             clipboard_enabled: false,

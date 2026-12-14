@@ -163,6 +163,16 @@ async fn scenario() -> Result<()> {
     );
     until(&mut client, |b| matches!(b, Body::SessionReady(_))).await?;
     assert!(apps(&mut client).await?.is_empty());
+    platform.set_local_input(true);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            client.channels.control.rx.receive()
+        )
+        .await
+        .is_err()
+    );
+    platform.set_local_input(false);
 
     let mut policy = PeerPolicy {
         apps: AppAccessPolicy::Selected(["editor".into()].into()),
@@ -234,6 +244,16 @@ async fn scenario() -> Result<()> {
             .iter()
             .any(|entry| entry.window.window == Some(window))
     );
+    platform.set_local_input(true);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            client.channels.control.rx.receive()
+        )
+        .await
+        .is_err()
+    );
+    platform.set_local_input(false);
     client
         .channels
         .control
@@ -328,7 +348,7 @@ async fn scenario() -> Result<()> {
         .send(Body::InputEvent(held.clone()))
         .await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(platform.inputs(), [held.clone()]);
+    assert_eq!(platform.inputs(), std::slice::from_ref(&held));
     platform.set_local_input(false);
     let Body::RequestRejected(resumed) =
         until(&mut client, |body| matches!(body, Body::RequestRejected(_))).await?

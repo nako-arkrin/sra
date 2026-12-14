@@ -81,6 +81,7 @@ final class CoreSession: ObservableObject {
     private var windowSurfaces: [UInt64: RemoteSurface] = [:]
     private var detachedWindows = DetachedProxyWindows()
     private var remoteWindows: [UInt64: String] = [:]
+    private var activeProxyWindows: Set<UInt64> = []
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
     #endif
     private var handle: OpaquePointer?
@@ -362,7 +363,7 @@ final class CoreSession: ObservableObject {
         } else if let rejection = payload["RequestRejected"] as? [String: Any],
                   let reason = rejection["reason"] as? String, !reason.isEmpty {
             switch reason {
-            case "local_input_active": remoteInputPaused = true
+            case "local_input_active": remoteInputPaused = !activeProxyWindows.isEmpty
             case "local_input_resumed": remoteInputPaused = false
             default: error = Self.windowRejection(reason)
             }
@@ -406,6 +407,7 @@ final class CoreSession: ObservableObject {
                     self.proxies.removeValue(forKey: app.id)
                     for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
                         self.remoteWindows.removeValue(forKey: id)
+                        self.deactivateProxy(id)
                         if let surface = self.windowSurfaces[id] { self.detachedWindows.insert(surface) }
                         self.sendRemoteCommand(["command": "minimize", "window": id])
                     }
@@ -416,6 +418,8 @@ final class CoreSession: ObservableObject {
             if let channel = proxies[app.id]?.proxy.channel {
                 channel.send(.init(kind: .open, id: id, surface: surface))
                 channel.display(frame, id: id)
+                activeProxyWindows.insert(id)
+                sendRemoteCommand(["command": "restore", "window": id])
             }
         } catch {
             self.error = error.localizedDescription
@@ -424,12 +428,18 @@ final class CoreSession: ObservableObject {
 
     private func removeRemoteWindow(_ id: UInt64) {
         pendingWindows.removeValue(forKey: id)
+        deactivateProxy(id)
         guard let app = remoteWindows.removeValue(forKey: id) else { return }
         if remoteWindows.values.contains(app) {
             proxies[app]?.proxy.channel.send(.init(kind: .close, id: id))
         } else {
             proxies.removeValue(forKey: app)?.proxy.stop()
         }
+    }
+
+    private func deactivateProxy(_ id: UInt64) {
+        activeProxyWindows.remove(id)
+        if activeProxyWindows.isEmpty { remoteInputPaused = false }
     }
 
     private func proxyEvent(_ message: ProxyMessage, appID: String) {
@@ -441,12 +451,14 @@ final class CoreSession: ObservableObject {
                   let event = try? JSONSerialization.jsonObject(with: data) else { return }
             sendRemoteCommand(["command": "input", "event": event])
         case .close, .minimize:
+            deactivateProxy(message.id)
             if message.kind == .close {
                 if let surface = windowSurfaces[message.id] { detachedWindows.insert(surface) }
                 removeRemoteWindow(message.id)
             }
             sendRemoteCommand(["command": "minimize", "window": message.id])
         case .restore:
+            activeProxyWindows.insert(message.id)
             sendRemoteCommand(["command": "restore", "window": message.id])
         default: break
         }
@@ -460,6 +472,7 @@ final class CoreSession: ObservableObject {
         windowSurfaces.removeAll()
         detachedWindows = DetachedProxyWindows()
         remoteWindows.removeAll()
+        activeProxyWindows.removeAll()
         let active = proxies
         proxies.removeAll()
         active.values.forEach { $0.proxy.stop() }
