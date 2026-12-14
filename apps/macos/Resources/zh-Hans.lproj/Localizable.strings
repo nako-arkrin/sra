@@ -38,6 +38,11 @@
 "Open System Settings for Accessibility" = "打开辅助功能的系统设置";
 "Open System Settings for Local Network" = "打开本地网络的系统设置";
 "Find Applications" = "查找应用";
+"Connect" = "连接";
+"Disconnect" = "断开连接";
+"Connecting to %@…" = "正在连接 %@…";
+"Connected to %@" = "已连接到 %@";
+"Disconnect from the current Mac before connecting to another." = "请先断开当前 Mac 的连接，再连接另一台。";
 "Installed applications" = "已安装的应用";
 "Step %lld of %lld" = "第 %lld 步，共 %lld 步";
 "Allowed" = "已允许";

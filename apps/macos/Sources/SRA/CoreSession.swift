@@ -8,6 +8,16 @@ struct PairingPrompt: Identifiable {
     let host: Bool
 }
 
+struct AutomaticHostSelection {
+    var enabled = true
+    var manualHosts: Set<String>
+
+    func nextHost(in devices: [RemoteDevice], trusted: Set<String>) -> RemoteDevice? {
+        guard enabled else { return nil }
+        return devices.first { trusted.contains($0.id) && !manualHosts.contains($0.id) }
+    }
+}
+
 private final class EventContext {
     weak var session: CoreSession?
     let generation: UUID
@@ -24,6 +34,7 @@ final class CoreSession: ObservableObject {
     @Published private(set) var paired: [RemoteDevice] = []
     @Published private(set) var prompt: PairingPrompt?
     @Published private(set) var connected: String?
+    @Published private(set) var disconnecting = false
     @Published var error: String?
 
     private let profile: String
@@ -36,7 +47,14 @@ final class CoreSession: ObservableObject {
     private var addresses: [String: String] = [:]
     private var found: [String: (RemoteDevice, String)] = [:]
     private var names: [String: String]
-    private var connecting: String?
+    @Published private(set) var connecting: String?
+    private var automaticHosts: AutomaticHostSelection {
+        didSet {
+            if oldValue.manualHosts != automaticHosts.manualHosts {
+                defaults.set(automaticHosts.manualHosts.sorted(), forKey: "requiresManualPairing")
+            }
+        }
+    }
     private var explicitlyPairing = false
     private var role: DeviceRole?
     private var timer: Task<Void, Never>?
@@ -47,6 +65,7 @@ final class CoreSession: ObservableObject {
         self.name = name
         self.defaults = defaults
         names = defaults.dictionary(forKey: "pairedDeviceNames") as? [String: String] ?? [:]
+        automaticHosts = AutomaticHostSelection(manualHosts: Set(defaults.stringArray(forKey: "requiresManualPairing") ?? []))
     }
 
     func start(role: DeviceRole) {
@@ -100,7 +119,23 @@ final class CoreSession: ObservableObject {
     }
 
     func pair(_ device: RemoteDevice) {
+        guard connected == nil, connecting == nil, !disconnecting else {
+            error = String(localized: "Disconnect from the current Mac before connecting to another.")
+            return
+        }
         connect(device, explicitly: true)
+    }
+
+    func disconnect() {
+        guard let handle, connected != nil || connecting != nil, !disconnecting else { return }
+        guard sra_client_send(handle, #"{"command":"disconnect"}"#) == 0 else {
+            error = CoreError.failed.localizedDescription
+            return
+        }
+        disconnecting = true
+        automaticHosts.enabled = false
+        if prompt?.host == false { answer(false) }
+        promptQueue.removeAll { !$0.host }
     }
 
     func answer(_ approved: Bool) {
@@ -117,13 +152,17 @@ final class CoreSession: ObservableObject {
             return
         }
         if connected == device.id || connecting == device.id {
-            _ = sra_client_send(handle, #"{"command":"disconnect"}"#)
+            disconnect()
         }
+        automaticHosts.manualHosts.remove(device.id)
         pollTrust()
     }
 
     private func connect(_ device: RemoteDevice, explicitly: Bool) {
-        guard let handle, let address = addresses[device.id], connecting == nil, connected == nil else { return }
+        guard let handle, let address = addresses[device.id], connecting == nil, connected == nil, !disconnecting else {
+            if explicitly { error = CoreError.failed.localizedDescription }
+            return
+        }
         if sra_start_client(handle, address, device.id) == 0 {
             connecting = device.id
             explicitlyPairing = explicitly
@@ -148,7 +187,7 @@ final class CoreSession: ObservableObject {
             devices = found.values.map(\.0).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             addresses = found.mapValues(\.1)
             found = [:]
-            if let known = devices.first(where: { trust?.trustedIDs.contains($0.id) == true }) {
+            if let known = automaticHosts.nextHost(in: devices, trusted: trust?.trustedIDs ?? []) {
                 connect(known, explicitly: false)
             }
             Task { [weak self] in
@@ -161,7 +200,10 @@ final class CoreSession: ObservableObject {
                   let peer = payload["peer"] as? String, let code = payload["code"] as? String,
                   let role = payload["role"] as? String else { return }
             let host = role == "host"
-            if (!host && !explicitlyPairing) || promptQueue.count >= 3 {
+            if !host && !explicitlyPairing && connecting == peer {
+                automaticHosts.manualHosts.insert(peer)
+            }
+            if (!host && (!explicitlyPairing || disconnecting)) || promptQueue.count >= 3 {
                 _ = sra_pair_approve(handle, token, false)
                 return
             }
@@ -169,18 +211,22 @@ final class CoreSession: ObservableObject {
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
         case "connected":
             connected = connecting ?? connected
+            if let connected { automaticHosts.manualHosts.remove(connected) }
             connecting = nil
+            explicitlyPairing = false
             pollTrust()
         case "reconnecting":
             connecting = connected
             connected = nil
             explicitlyPairing = false
         case "disconnected":
+            disconnecting = false
             connecting = nil
             connected = nil
             explicitlyPairing = false
         case "error":
-            if explicitlyPairing { error = envelope["data"] as? String ?? CoreError.failed.localizedDescription }
+            if explicitlyPairing && !disconnecting { error = envelope["data"] as? String ?? CoreError.failed.localizedDescription }
+            disconnecting = false
             connecting = nil
             explicitlyPairing = false
         default:
@@ -228,6 +274,9 @@ final class CoreSession: ObservableObject {
         promptQueue = []
         connected = nil
         connecting = nil
+        disconnecting = false
+        explicitlyPairing = false
+        automaticHosts.enabled = true
         devices = []
         addresses = [:]
         found = [:]
