@@ -18,6 +18,14 @@ The event callback receives borrowed UTF-8 JSON bytes `{"event":"…","data":…
 
 The client receives `{"StreamResync":{…}}` as a `protocol` event when capture fails. Mark that window's image stale until its next frame callback.
 
+## Cross-network connection
+
+- Use `sra_start_client_network(handle, peer_hex, addresses_json, trusted_only)` to supply an optional `lan` address from `sra_discover` and up to four known `direct` addresses (manual or saved). Both fields are optional. For example: `{"lan":"192.168.1.20:4242","direct":["203.0.113.20:4242"]}`. Addresses are numeric socket addresses with ports; bracket IPv6 addresses. The client tries LAN first, then direct addresses in order, then the configured relay. Return codes and explicit pairing rules are the same as the existing start calls.
+- Before starting a Host or Client, optionally call `sra_set_relay(handle, address, relay_hex)` with the operator's socket address and pinned relay device ID. Pass null for both to disable it. Existing single-address client calls try that address before the configured relay. Without configuration, no relay is contacted.
+- Use `trusted_only = true` for saved devices; use `false` only for a user-initiated pairing. The `connected` event includes `data.path` (`lan`, `direct`, or `relay`). Automatic resume uses the same order with trusted-only authentication.
+
+See [relay setup](../relay/README.md) for operator-side configuration.
+
 ## Native host callback
 
 Client commands other than `disconnect` return `-1` during setup or reconnection. Wait for the `connected` event before sending them.

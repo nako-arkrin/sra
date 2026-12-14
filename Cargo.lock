@@ -1463,6 +1463,7 @@ dependencies = [
  "sra-input",
  "sra-platform-api",
  "sra-protocol",
+ "sra-relay",
  "sra-security",
  "sra-session",
  "sra-transport",
@@ -1520,6 +1521,18 @@ dependencies = [
  "protoc-bin-vendored",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "sra-relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "quinn",
+ "sra-security",
+ "sra-transport",
+ "tokio",
 ]
 
 [[package]]

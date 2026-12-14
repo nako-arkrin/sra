@@ -20,6 +20,7 @@ sra-discovery.workspace = true
 sra-session.workspace = true
 sra-platform-api.workspace = true
 sra-transport.workspace = true
+sra-relay.workspace = true
 sra-input.workspace = true
 sra-graphics.workspace = true
 
