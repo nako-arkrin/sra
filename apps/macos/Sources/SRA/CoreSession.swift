@@ -18,6 +18,10 @@ struct AutomaticHostSelection {
     var enabled = true
     var manualHosts: Set<String>
 
+    mutating func forget(_ peer: String) {
+        manualHosts.insert(peer)
+    }
+
     func nextHost(in devices: [RemoteDevice], trusted: Set<String>) -> RemoteDevice? {
         guard enabled else { return nil }
         return devices.first { trusted.contains($0.id) && !manualHosts.contains($0.id) }
@@ -159,13 +163,17 @@ final class CoreSession: ObservableObject {
     }
 
     func disconnect() {
+        disconnect(pauseAutomaticConnections: true)
+    }
+
+    private func disconnect(pauseAutomaticConnections: Bool) {
         guard let handle, connected != nil || connecting != nil, !disconnecting else { return }
         guard sra_client_send(handle, #"{"command":"disconnect"}"#) == 0 else {
             error = CoreError.failed.localizedDescription
             return
         }
         disconnecting = true
-        automaticHosts.enabled = false
+        if pauseAutomaticConnections { automaticHosts.enabled = false }
         if prompt?.host == false { answer(false) }
         promptQueue.removeAll { !$0.host }
     }
@@ -199,10 +207,10 @@ final class CoreSession: ObservableObject {
             error = CoreError.failed.localizedDescription
             return
         }
+        automaticHosts.forget(device.id)
         if connected == device.id || connecting == device.id {
-            disconnect()
+            disconnect(pauseAutomaticConnections: false)
         }
-        automaticHosts.manualHosts.remove(device.id)
         pollTrust()
     }
 
