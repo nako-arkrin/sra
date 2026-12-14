@@ -32,7 +32,11 @@ struct WireID<Value: Codable>: Codable {
 
 struct RemoteInput: Codable, Equatable {
     struct Key: Codable, Equatable { let usage: UInt32; let pressed: Bool }
-    struct Pointer: Codable, Equatable { let x: Double; let y: Double; let buttons: UInt32 }
+    struct Pointer: Codable, Equatable {
+        let x: Double; let y: Double; let buttons: UInt32
+
+        func beginsPress(previous: UInt32) -> Bool { buttons & ~previous != 0 }
+    }
     struct Scroll: Codable, Equatable { let dx: Double; let dy: Double }
     struct Event: Codable, Equatable {
         var key: Key?

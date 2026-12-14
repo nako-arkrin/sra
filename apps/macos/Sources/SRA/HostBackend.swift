@@ -13,7 +13,6 @@ final class MacHostBackend {
     private var catalogApps: [InstalledApp]?
     private var nextID: UInt64 = 0
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
-    private var launched: Set<UInt64> = []
     private var windows: [UInt64: Surface] = [:]
     private var inputTarget: pid_t?
     private var buttons: UInt32 = 0
@@ -127,7 +126,6 @@ final class MacHostBackend {
             process.terminate()
             return nil
         }
-        launched.insert(instance)
         return try? JSONSerialization.data(withJSONObject: ["instance": instance, "new_instance": true, "created_windows": []])
     }
 
@@ -181,7 +179,6 @@ final class MacHostBackend {
         processes = processes.filter { pid, value in
             NSRunningApplication(processIdentifier: pid)?.launchDate == value.launchDate
         }
-        launched.formIntersection(processes.values.map(\.id))
         return try? JSONSerialization.data(withJSONObject: catalogEntries)
     }
 
@@ -224,7 +221,16 @@ final class MacHostBackend {
               let process = NSRunningApplication(processIdentifier: surface.pid),
               process.launchDate == processes[surface.pid]?.launchDate else { return }
         let pid = surface.pid
-        if !launched.contains(surface.instance) && !isFocused(surface) { return }
+        let app = AXUIElementCreateApplication(pid)
+        guard let target = accessibilityWindow(surface, in: app) else { return }
+        if !isFocused(target, in: app) {
+            let previous = inputTarget == pid ? buttons : 0
+            guard let point = input.event.pointer, point.beginsPress(previous: previous),
+                  AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return }
+            _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
+            _ = process.activate(options: [])
+            guard isFocused(target, in: app) else { return }
+        }
         if inputTarget != pid {
             releaseInput()
             inputTarget = pid
@@ -280,25 +286,38 @@ final class MacHostBackend {
         }
     }
 
-    private func isFocused(_ surface: Surface) -> Bool {
-        let app = AXUIElementCreateApplication(surface.pid)
+    private func isFocused(_ target: AXUIElement, in app: AXUIElement) -> Bool {
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
-        let window = unsafeDowncast(focused, to: AXUIElement.self)
+        return CFEqual(focused, target)
+    }
+
+    private func accessibilityWindow(_ surface: Surface, in app: AXUIElement) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+              let candidates = value as? [AXUIElement] else { return nil }
+        let frame = surface.window.frame
+        let matches = candidates.filter { window in
+            guard let bounds = accessibilityBounds(window) else { return false }
+            return abs(bounds.minX - frame.minX) < 3 && abs(bounds.minY - frame.minY) < 3 &&
+                abs(bounds.width - frame.width) < 3 && abs(bounds.height - frame.height) < 3
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    private func accessibilityBounds(_ window: AXUIElement) -> CGRect? {
         var position: CFTypeRef?
         var size: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position) == .success,
               AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &size) == .success,
               let position, let size, CFGetTypeID(position) == AXValueGetTypeID(),
-              CFGetTypeID(size) == AXValueGetTypeID() else { return false }
+              CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
         var origin = CGPoint.zero
         var dimensions = CGSize.zero
         guard AXValueGetValue(unsafeDowncast(position, to: AXValue.self), .cgPoint, &origin),
-              AXValueGetValue(unsafeDowncast(size, to: AXValue.self), .cgSize, &dimensions) else { return false }
-        return CGRect(origin: origin, size: dimensions).insetBy(dx: 2, dy: 2)
-            .intersects(surface.window.frame) && abs(origin.x - surface.window.frame.minX) < 3 &&
-            abs(origin.y - surface.window.frame.minY) < 3
+              AXValueGetValue(unsafeDowncast(size, to: AXValue.self), .cgSize, &dimensions) else { return nil }
+        return CGRect(origin: origin, size: dimensions)
     }
 
     private nonisolated static func iconData(_ icon: NSImage) -> Data? {
