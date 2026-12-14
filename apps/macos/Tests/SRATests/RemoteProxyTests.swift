@@ -5,6 +5,20 @@ import XCTest
 
 final class RemoteProxyTests: XCTestCase {
     @MainActor
+    func testMenuActionCanRaiseButRequiresConfirmedWindowFocus() {
+        XCTAssertTrue(MacHostBackend.canRaiseForInput(.init(menuAction: "item"), previousButtons: 0))
+        XCTAssertFalse(MacHostBackend.canRaiseForInput(.init(key: .init(usage: 4, pressed: true)), previousButtons: 0))
+        var calls: [String] = []
+        func raise() -> Bool { calls.append("raise"); return true }
+        XCTAssertFalse(MacHostBackend.raiseAndConfirmFocus(raise: raise, focused: {
+            calls.append("verify")
+            return false
+        }))
+        XCTAssertEqual(calls, ["raise", "verify"])
+        XCTAssertTrue(MacHostBackend.raiseAndConfirmFocus(raise: raise, focused: { true }))
+    }
+
+    @MainActor
     func testNativeMenuPreservesAppMenuAndRoutesOnlyCurrentEnabledItems() throws {
         let edit = RemoteWindowContext.Item(id: "edit", title: "Edit", enabled: true, checked: false,
                                             shortcut: "", modifiers: 0, children: [

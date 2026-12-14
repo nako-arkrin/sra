@@ -256,6 +256,10 @@ final class MacHostBackend {
         let localActivity = Data(#""local_input_active""#.utf8)
         guard !HostLocalInput.isActive() else { return localActivity }
         let unresolved = Data(#""input_target_unavailable""#.utf8)
+        let menuAction = input.event.menuAction
+        if menuAction != nil {
+            guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved }
+        }
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
         guard let target = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved }
         let sameTarget = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID &&
@@ -264,13 +268,16 @@ final class MacHostBackend {
         if !isFocused(target, in: app) {
             guard buttons == 0, keys.isEmpty else { return unresolved }
             let previous = sameTarget ? buttons : 0
-            guard let point = input.event.pointer, point.beginsPress(previous: previous) else {
+            guard Self.canRaiseForInput(input.event, previousButtons: previous) else {
                 return hover ? Data() : unresolved
             }
             guard !HostLocalInput.isActive() else { return localActivity }
-            guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return unresolved }
-            _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
-            _ = process.activate(options: [])
+            guard Self.raiseAndConfirmFocus(raise: {
+                guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return false }
+                _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
+                _ = process.activate(options: [])
+                return true
+            }, focused: { isFocused(target, in: app) }) else { return unresolved }
         }
         if !sameTarget {
             releaseInput()
@@ -283,7 +290,7 @@ final class MacHostBackend {
         if let text = input.event.text {
             guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved }
             Self.postText(text, source: remoteEventSource, pid: pid)
-        } else if let action = input.event.menuAction {
+        } else if let action = menuAction {
             guard let peer, canLaunch(surface.app.id, for: peer),
                   let item = menuTree(in: app).actions[action],
                   axAttribute(item, kAXEnabledAttribute) as? Bool == true,
@@ -327,6 +334,14 @@ final class MacHostBackend {
             event?.postToPid(pid)
         }
         return Data()
+    }
+
+    static func canRaiseForInput(_ event: RemoteInput.Event, previousButtons: UInt32) -> Bool {
+        event.menuAction != nil || event.pointer?.beginsPress(previous: previousButtons) == true
+    }
+
+    static func raiseAndConfirmFocus(raise: () -> Bool, focused: () -> Bool) -> Bool {
+        raise() && focused()
     }
 
     private func windowContext(_ body: Data) -> Data? {
