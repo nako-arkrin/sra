@@ -378,10 +378,6 @@ final class CoreSession: ObservableObject {
         if let handle, !configureRelay(configuration, on: handle) { return false }
         relay = configuration
         defaults.set(configuration.map { ["address": $0.address, "id": $0.id] }, forKey: "crossNetworkRelay")
-        if role?.hosts == true, let handle, let context {
-            stopHost(handle)
-            startHost(handle, context: context)
-        }
         return true
     }
 
@@ -838,6 +834,8 @@ final class CoreSession: ObservableObject {
         let session = trustedOnly ? resumableSessions.session(for: device.id) : nil
         let result: Int32
         if !routes.allowsFallback, let relay {
+            // Clearing the relay would also unregister a running Host.
+            guard sra_host_generation(handle) == 0 else { return }
             guard configureRelay(nil, on: handle) else { return }
             // The core snapshots relay settings when starting a connection.
             defer { _ = configureRelay(relay, on: handle) }

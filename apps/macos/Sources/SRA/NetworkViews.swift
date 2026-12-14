@@ -61,7 +61,7 @@ struct NetworkSettings: View {
             }
 
             Section("Self-Hosted Relay") {
-                LabeledContent("Status") { Text(core.relay == nil ? "Not Configured" : "Configured") }
+                LabeledContent("Relay Configuration") { Text(core.relay == nil ? "Not Configured" : "Saved") }
                 TextField("Relay Address", text: $address, prompt: Text(verbatim: "192.0.2.10:4242"))
                 TextField("Relay Device ID", text: $relayID, prompt: Text("64 hexadecimal characters"))
                 Text("Use the same relay address and device ID on both Macs. The relay is optional and does not replace pairing.")
@@ -77,9 +77,14 @@ struct NetworkSettings: View {
                     }
                     .disabled(configuration == nil || configuration == core.relay)
                 }
-                Text("Changing the relay restarts sharing on this Mac if it’s active. Outgoing connections use the change the next time you connect.")
+                Text("Saving does not confirm that the relay is reachable. Relay changes keep direct connections open and apply to new outgoing connections.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if role.hosts && role.connects && core.hosting && core.relay != nil {
+                    Text("While this Mac is sharing with a relay configured, connect to other Macs manually.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
