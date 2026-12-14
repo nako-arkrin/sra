@@ -18,8 +18,8 @@ use sra_transport::{Channels, Sender};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
-    Approval, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, RECONNECT_GRACE, Trust, auth, exchange,
-    valid_clipboard,
+    Approval, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, RECONNECT_GRACE,
+    Trust, auth, exchange, valid_clipboard,
 };
 
 const MAX_SHARED_WINDOWS: usize = 8;
@@ -81,7 +81,14 @@ impl Host {
 
     pub async fn serve(&self, connection: quinn::Connection, approval: Approval) -> Result<()> {
         let result = self.serve_inner(&connection, approval).await;
-        connection.close(0u32.into(), b"session ended");
+        if result.as_ref().is_err_and(|error| error.is::<NotPaired>()) {
+            connection.close(
+                NOT_PAIRED_CLOSE_CODE.into(),
+                b"connection requires existing paired trust",
+            );
+        } else {
+            connection.close(0u32.into(), b"session ended");
+        }
         result
     }
 
@@ -99,8 +106,7 @@ impl Host {
                     &self.trust,
                     None,
                     &sra_transport::binding(connection)?,
-                    approval,
-                    false,
+                    Some(approval),
                 )
                 .await?;
                 Ok((channels, peer))
