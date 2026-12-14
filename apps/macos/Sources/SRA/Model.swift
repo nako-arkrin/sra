@@ -102,6 +102,10 @@ struct InstalledApp: Identifiable {
     static func availableSelection(_ selected: Set<String>, in apps: [Self]) -> Set<String> {
         selected.intersection(apps.map(\.id))
     }
+
+    static func unavailableSelection(_ selected: Set<String>, in apps: [Self]) -> Set<String> {
+        selected.subtracting(apps.map(\.id))
+    }
 }
 
 struct HostPolicy {
@@ -199,7 +203,6 @@ final class AppModel: ObservableObject {
             await MainActor.run {
                 guard !Task.isCancelled else { return }
                 self.installed = apps
-                self.selected = InstalledApp.availableSelection(self.selected, in: apps)
             }
         }
     }

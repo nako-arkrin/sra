@@ -272,7 +272,11 @@ struct SharingPicker: View {
                     .frame(height: 181)
                     .background(.background, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
-                    if selectedCount == 0 {
+                    let unavailableCount = InstalledApp.unavailableSelection(model.selected, in: model.installed).count
+                    if unavailableCount > 0 {
+                        Text("\(selectedCount) selected · \(unavailableCount) unavailable")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if selectedCount == 0 {
                         Text("No apps selected. Paired Macs won’t see any apps.").font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
