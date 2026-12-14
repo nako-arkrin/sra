@@ -4,7 +4,7 @@ import XCTest
 final class TitleBarDoubleClickTests: XCTestCase {
     func testModernPreferenceOverridesLegacyPreference() {
         XCTAssertEqual(TitleBarDoubleClick.action(preference: "Maximize", legacyMinimize: true), .zoom)
-        XCTAssertEqual(TitleBarDoubleClick.action(preference: "Fill", legacyMinimize: true), .zoom)
+        XCTAssertEqual(TitleBarDoubleClick.action(preference: "Fill", legacyMinimize: true), .fill)
         XCTAssertEqual(TitleBarDoubleClick.action(preference: "Minimize", legacyMinimize: false), .minimize)
         XCTAssertEqual(TitleBarDoubleClick.action(preference: "None", legacyMinimize: true), .none)
     }
