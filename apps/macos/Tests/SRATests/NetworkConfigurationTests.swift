@@ -1,3 +1,5 @@
+import Combine
+import Security
 import XCTest
 @testable import SRA
 
@@ -67,5 +69,81 @@ final class NetworkConfigurationTests: XCTestCase {
         XCTAssertEqual(CoreSession(profile: suite, name: "Test", defaults: defaults).relay, relay)
         XCTAssertTrue(session.applyRelay(nil))
         XCTAssertNil(CoreSession(profile: suite, name: "Test", defaults: defaults).relay)
+    }
+
+    @MainActor
+    func testChangingAndRemovingRelayKeepsHostPortAndSavedDirectSession() async throws {
+        let hostProfile = "SRARelayHost-\(UUID())"
+        let clientProfile = "SRARelayClient-\(UUID())"
+        let hostDefaults = try XCTUnwrap(UserDefaults(suiteName: hostProfile))
+        let clientDefaults = try XCTUnwrap(UserDefaults(suiteName: clientProfile))
+        let hostModel = AppModel(defaults: hostDefaults, profile: hostProfile, name: "Relay Test Host")
+        let clientModel = AppModel(defaults: clientDefaults, profile: clientProfile, name: "Relay Test Client")
+        let host = hostModel.core
+        let client = clientModel.core
+        defer {
+            client.start(role: nil, keepTrustWhenInactive: false)
+            host.start(role: nil, keepTrustWhenInactive: false)
+            for (profile, defaults) in [(hostProfile, hostDefaults), (clientProfile, clientDefaults)] {
+                defaults.removePersistentDomain(forName: profile)
+                SecItemDelete([
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: "io.github.nako-arkrin.sra.core.\(profile)"
+                ] as CFDictionary)
+            }
+        }
+
+        let first = try XCTUnwrap(RelayConfiguration(address: "127.0.0.1:9", id: String(repeating: "a", count: 64)))
+        let second = try XCTUnwrap(RelayConfiguration(address: "127.0.0.1:10", id: String(repeating: "b", count: 64)))
+        XCTAssertTrue(host.applyRelay(first))
+        host.start(role: .host, keepTrustWhenInactive: false)
+        client.start(role: .client, keepTrustWhenInactive: false)
+        try await eventually("Host starts: \(host.error ?? "no error")") { host.hostPort != nil }
+        let port = try XCTUnwrap(host.hostPort)
+        let hostID = try XCTUnwrap(host.deviceID)
+        let clientID = try XCTUnwrap(client.deviceID)
+        let address = "127.0.0.1:\(port)"
+
+        client.connectManually(to: hostID, directAddress: address)
+        try await eventually("Both devices request pairing") { host.prompt != nil && client.prompt != nil }
+        XCTAssertEqual(host.prompt?.code, client.prompt?.code)
+        host.answer(true)
+        client.answer(true)
+        try await eventually("Paired client connects directly") {
+            client.connectionRoute == .direct && host.hostPeers.contains { $0.id == clientID }
+        }
+        XCTAssertEqual(client.directAddresses[hostID], address)
+
+        var portChanges: [UInt16?] = []
+        var connectionChanges: [String?] = []
+        let portObservation = host.$hostPort.dropFirst().sink { portChanges.append($0) }
+        let clientObservation = client.$connected.dropFirst().sink { connectionChanges.append($0) }
+        defer {
+            portObservation.cancel()
+            clientObservation.cancel()
+        }
+        for configuration in [second, nil] {
+            XCTAssertTrue(host.applyRelay(configuration))
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertEqual(host.relay, configuration)
+            XCTAssertTrue(host.hosting)
+            XCTAssertEqual(host.hostPort, port)
+            XCTAssertTrue(host.hostPeers.contains { $0.id == clientID })
+            XCTAssertEqual(client.connected, hostID)
+            XCTAssertEqual(client.connectionRoute, .direct)
+            XCTAssertEqual(client.directAddresses[hostID], address)
+            XCTAssertEqual(clientDefaults.dictionary(forKey: "crossNetworkDirectAddresses")?[hostID] as? String, address)
+        }
+        XCTAssertTrue(portChanges.isEmpty, "The Host must not stop or bind a new port")
+        XCTAssertTrue(connectionChanges.isEmpty, "The established direct connection must stay active")
+    }
+
+    @MainActor
+    private func eventually(_ message: String, condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(condition(), message)
     }
 }
