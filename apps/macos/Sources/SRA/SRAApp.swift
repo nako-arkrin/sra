@@ -157,13 +157,33 @@ private struct WindowCloseObserver: NSViewRepresentable {
 
     final class TrackingView: NSView {
         var onClose: (() -> Void)?
+        private var titleBarMonitor: Any?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+            stopTitleBarMonitor()
             if let window {
                 NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose),
                                                        name: NSWindow.willCloseNotification, object: window)
+                titleBarMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                    guard let window = self?.window,
+                          event.window === window, event.clickCount == 2, !window.styleMask.contains(.fullScreen),
+                          TitleBarDoubleClick.isInTitleBar(event.locationInWindow, of: window) else { return event }
+                    switch TitleBarDoubleClick.preferredAction {
+                    case .zoom: window.performZoom(nil)
+                    case .minimize: window.performMiniaturize(nil)
+                    case .none: break
+                    }
+                    return nil
+                }
+            }
+        }
+
+        func stopTitleBarMonitor() {
+            if let titleBarMonitor {
+                NSEvent.removeMonitor(titleBarMonitor)
+                self.titleBarMonitor = nil
             }
         }
 
@@ -182,6 +202,10 @@ private struct WindowCloseObserver: NSViewRepresentable {
                 alert.runModal()
             }
         } : nil
+    }
+
+    static func dismantleNSView(_ view: TrackingView, coordinator: ()) {
+        view.stopTitleBarMonitor()
     }
 }
 
