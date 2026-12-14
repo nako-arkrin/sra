@@ -20,7 +20,7 @@ const MAX_PENDING: usize = 16;
 const MAX_ACTIVE: usize = 128;
 const MAX_PACKET: usize = 65_507;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Relay {
     pub address: SocketAddr,
     pub id: DeviceId,
