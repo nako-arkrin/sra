@@ -180,6 +180,181 @@ fn with_event_handle(
 }
 
 #[test]
+fn host_relay_edits_keep_saved_direct_address_and_session() -> anyhow::Result<()> {
+    with_event_handle(|host, host_events| {
+        with_event_handle(|client, client_events| {
+            let host_node = unsafe { &*host };
+            let client_node = unsafe { &*client };
+            let host_id = host_node.identity.id();
+            let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let within = Duration::from_secs(5);
+            let start_relay = || {
+                host_node.runtime.block_on(async {
+                    let identity = Identity::generate();
+                    let server = sra_transport::listen(local, &identity)?;
+                    let relay = Relay {
+                        address: server.local_addr()?,
+                        id: identity.id(),
+                    };
+                    tokio::spawn(sra_relay::serve(
+                        server,
+                        [host_id, client_node.identity.id()].into(),
+                    ));
+                    anyhow::Ok(relay)
+                })
+            };
+            let set_relay = |relay: Relay| -> anyhow::Result<()> {
+                let address = CString::new(relay.address.to_string())?;
+                let id = CString::new(hex::encode(relay.id))?;
+                assert_eq!(
+                    unsafe { sra_set_relay(host, address.as_ptr(), id.as_ptr()) },
+                    0
+                );
+                Ok(())
+            };
+            let wait = |events: &mpsc::Receiver<Value>,
+                        matches: fn(&Value) -> bool|
+             -> anyhow::Result<Value> {
+                let deadline = std::time::Instant::now() + within;
+                loop {
+                    let event = events.recv_timeout(
+                        deadline.saturating_duration_since(std::time::Instant::now()),
+                    )?;
+                    anyhow::ensure!(
+                        event["event"] != "error" && event["event"] != "reconnecting",
+                        "{event}"
+                    );
+                    if matches(&event) {
+                        return Ok(event);
+                    }
+                }
+            };
+            let list_apps = || -> anyhow::Result<()> {
+                assert_eq!(
+                    unsafe { sra_client_send(client, c"{\"command\":\"list_apps\"}".as_ptr()) },
+                    0
+                );
+                wait(&client_events, |event| {
+                    event["event"] == "protocol" && event["data"]["AppList"].is_object()
+                })?;
+                Ok(())
+            };
+
+            assert_eq!(
+                unsafe {
+                    sra_start_host(
+                        host,
+                        0,
+                        c"Live relay test".as_ptr(),
+                        None,
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            let started = wait(&host_events, |event| event["event"] == "host_started")?;
+            let generation = started["data"]["host_generation"].as_u64().unwrap();
+            let port = u16::try_from(started["data"]["port"].as_u64().unwrap())?;
+            let saved_address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let address = CString::new(saved_address.to_string())?;
+            let peer = CString::new(hex::encode(host_id))?;
+            assert_eq!(
+                unsafe { sra_start_client(client, address.as_ptr(), peer.as_ptr()) },
+                0
+            );
+            for (handle, events) in [(host, &host_events), (client, &client_events)] {
+                let prompt = wait(events, |event| event["event"] == "pairing")?;
+                let token = prompt["data"]["token"].as_u64().unwrap();
+                assert_eq!(unsafe { sra_pair_approve(handle, token, true) }, 0);
+            }
+            let connected = wait(&client_events, |event| event["event"] == "connected")?;
+            assert_eq!(connected["data"]["path"], "direct");
+            list_apps()?;
+
+            let first = start_relay()?;
+            let second = start_relay()?;
+            let probe_relay = |relay: Relay| {
+                client_node.runtime.block_on(async {
+                    tokio::time::timeout(within, async {
+                        let addresses = network::Addresses::default();
+                        loop {
+                            if let Ok(route) = network::connect(
+                                &addresses,
+                                Some(relay),
+                                &client_node.identity,
+                                host_id,
+                            )
+                            .await
+                            {
+                                return route;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                })
+            };
+            set_relay(first)?;
+            let (_first_connection, mut first_path) = probe_relay(first)?;
+            list_apps()?;
+            set_relay(second)?;
+            client_node
+                .runtime
+                .block_on(async { tokio::time::timeout(within, first_path.closed()).await })?;
+            let (_second_connection, mut second_path) = probe_relay(second)?;
+            list_apps()?;
+            assert_eq!(
+                unsafe { sra_set_relay(host, std::ptr::null(), std::ptr::null()) },
+                0
+            );
+            client_node.runtime.block_on(async {
+                tokio::time::timeout(within, second_path.closed()).await?;
+                let probe = tokio::net::UdpSocket::bind(local).await?;
+                tokio::time::timeout(within, async {
+                    while second
+                        .route(&client_node.identity, host_id, probe.local_addr()?)
+                        .await
+                        .is_ok()
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    anyhow::Ok(())
+                })
+                .await??;
+                anyhow::Ok(())
+            })?;
+            list_apps()?;
+            assert_eq!(unsafe { sra_host_generation(host) }, generation);
+
+            assert_eq!(
+                unsafe { sra_client_send(client, c"{\"command\":\"disconnect\"}".as_ptr()) },
+                0
+            );
+            wait(&host_events, |event| {
+                event["event"] == "host_peer" && event["data"]["connected"] == false
+            })?;
+            client_node.runtime.block_on(async {
+                let endpoint = sra_transport::client(local)?;
+                let client = tokio::time::timeout(
+                    within,
+                    sra_session::Client::connect_trusted(
+                        &endpoint,
+                        saved_address,
+                        host_id,
+                        &client_node.identity,
+                        &client_node.trust,
+                        None,
+                    ),
+                )
+                .await??;
+                client.close();
+                anyhow::Ok(())
+            })
+        })
+    })
+}
+
+#[test]
 fn revoke_invalidates_native_pairing_tokens_until_explicit_repair() -> anyhow::Result<()> {
     with_event_handle(|host, host_events| {
         with_event_handle(|client, client_events| {

@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use sra_relay::{Relay, Route};
+use sra_relay::{Bridges, Relay, Route};
 use sra_security::{DeviceId, Identity};
+use tokio::sync::watch;
 
 const PROBE: Duration = Duration::from_millis(750);
 pub(crate) const MAX_DIRECT_ADDRESSES: usize = 4;
@@ -27,6 +28,35 @@ impl Path {
         match &mut self.relay {
             Some(route) => route.closed().await,
             None => std::future::pending().await,
+        }
+    }
+}
+
+pub(crate) async fn register_host(
+    mut config: watch::Receiver<Option<Relay>>,
+    identity: &Identity,
+    local: SocketAddr,
+    bridges: &Bridges,
+) {
+    loop {
+        let relay = *config.borrow_and_update();
+        let register = async {
+            if let Some(relay) = relay {
+                loop {
+                    let _ = relay.register(identity, local, bridges).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            changed = config.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = register => {}
         }
     }
 }
