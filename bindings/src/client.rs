@@ -190,8 +190,16 @@ impl Node {
                     }
                 }
                 event = channels.graphics.rx.receive() => {
-                    let (Body::FrameUpdate(frame) | Body::RegionUpdate(frame)) = event? else {
-                        anyhow::bail!("unexpected graphics message");
+                    let frame = match event? {
+                        Body::FrameUpdate(frame) | Body::RegionUpdate(frame) => frame,
+                        Body::StreamResync(stream) => {
+                            if let Some(id) = stream.window {
+                                pending.remove(&id.value);
+                            }
+                            self.callbacks.event("protocol", serde_json::to_value(Body::StreamResync(stream))?);
+                            continue;
+                        }
+                        _ => anyhow::bail!("unexpected graphics message"),
                     };
                     let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
                     if let Some(decoder) = windows.get_mut(&id) {

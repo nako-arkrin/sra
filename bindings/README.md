@@ -12,6 +12,8 @@ Build `cargo build -p sra-bindings`. The library is under `target/debug/` (or `t
 
 The event callback receives borrowed UTF-8 JSON bytes `{"event":"…","data":…}`. `protocol` contains the externally tagged Protobuf body (e.g. `{"WindowCreate":{…}}`, `{"AppList":{…}}`, `{"SessionReady":{}}`), with Protobuf field names in snake case. The frame callback receives a borrowed, decoded, tightly packed RGBA8 buffer. Use `reconnecting` to retain windows for the indicated grace period; on reconnect, upsert returned windows by ID, then reconcile removed windows at `SessionReady`. On final `disconnected`, remove retained windows. The `clipboard` event carries plain text; do not echo a remote write back to the peer.
 
+The client receives `{"StreamResync":{…}}` as a `protocol` event when capture fails. Mark that window's image stale until its next frame callback.
+
 ## Native host callback
 
 Client commands other than `disconnect` return `-1` during setup or reconnection. Wait for the `connected` event before sending them.
