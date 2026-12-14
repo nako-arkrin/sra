@@ -12,6 +12,8 @@ The client opens four bidirectional streams, each prefixed with a single-byte ch
 
 A lost session retains Host apps and per-session launch provenance for a 30-second grace period, not a live input or graphics stream. Resumption follows the same identity exchange with persisted trust and fresh nonces; old stream sequences and stale window texture state are not reused.
 
+For relay fallback, each endpoint establishes a separate pinned QUIC/TLS connection to the configured relay. It signs the register or route request (including the target ID for routes) with its Ed25519 key, bound to an outer TLS exporter and a relay-specific label. Host registration and client route admission are limited to device IDs allowed by the relay operator. Within the route, each packet has a two-byte big-endian length followed by the unchanged inner QUIC packet. The application handshake and Host pin above still apply to that inner connection. The relay cannot grant trust or reopen a revoked session.
+
 The Host signals current clipboard permission on control. The Client must not send clipboard data before receiving an enable signal. Enabling sharing does not send pre-existing clipboard contents.
 
 Host-to-Client `STREAM_RESYNC` on the graphics channel reports a capture failure. It is ordered with the affected stream's frames. Keep the window but indicate that its image is stale until the next full frame. Until the Host sends that frame, it blocks pointer motion, new button presses, and scroll deltas to that window, but still releases held buttons without moving the pointer.

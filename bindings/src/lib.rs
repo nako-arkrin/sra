@@ -1,4 +1,5 @@
 mod client;
+mod network;
 mod platform;
 #[cfg(test)]
 mod trusted_client_tests;
@@ -14,6 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sra_discovery::Discovery;
 use sra_platform_api::{HostPlatform, MockPlatform};
+use sra_relay::{Bridges, Relay};
 use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_session::{Approval, ApprovalRequest, Host, NotPaired, Trust};
 use tokio::{runtime::Runtime, sync::oneshot};
@@ -52,6 +54,7 @@ pub struct SraHandle {
     next_host: AtomicU64,
     client: Mutex<Option<client::Commands>>,
     approval: Arc<Approvals>,
+    relay: Mutex<Option<Relay>>,
 }
 
 struct HostService {
@@ -212,6 +215,7 @@ pub unsafe extern "C" fn sra_create(
         next_host: AtomicU64::new(1),
         client: Mutex::default(),
         approval: Arc::default(),
+        relay: Mutex::default(),
     }))
 }
 
@@ -315,15 +319,30 @@ pub unsafe extern "C" fn sra_start_host(
     let callbacks = handle.callbacks;
     let listener = endpoint.clone();
     let serving_host = host.clone();
+    let relay = *handle.relay.lock().unwrap();
+    let relay_identity = handle.identity.clone();
     let task = handle.runtime.spawn(async move {
         let _discovery = discovery;
         let handshakes = Arc::new(tokio::sync::Semaphore::new(16));
         let mut sessions = tokio::task::JoinSet::new();
+        let bridges = Bridges::default();
+        let register = async {
+            if let Some(relay) = relay {
+                let local = SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()));
+                loop {
+                    let _ = relay.register(&relay_identity, local, &bridges).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(register);
         callbacks.event("host_started", json!({ "port": address.port(), "host_generation": generation }));
         loop {
             let incoming = tokio::select! {
                 incoming = listener.accept() => incoming,
                 _ = sessions.join_next(), if !sessions.is_empty() => continue,
+                _ = &mut register => break,
             };
             let Some(incoming) = incoming else { break };
             let Ok(pending) = handshakes.clone().try_acquire_owned() else {
@@ -332,18 +351,28 @@ pub unsafe extern "C" fn sra_start_host(
             };
             let host = serving_host.clone();
             let approval = approval.clone();
+            let bridges = bridges.clone();
             sessions.spawn(async move {
                 let connection = tokio::time::timeout(Duration::from_secs(5), incoming).await;
                 drop(pending);
                 if let Ok(Ok(connection)) = connection {
-                    let _ = host
-                        .serve_with_status(connection, approval, |peer, connected| {
+                    let bridge_down = async {
+                        if let Some(mut bridge) = bridges.watch(connection.remote_address()) {
+                            let _ = bridge.changed().await;
+                            connection.close(0u32.into(), b"relay route closed");
+                        }
+                    };
+                    let session = host.serve_with_status(connection.clone(), approval, |peer, connected| {
                             callbacks.event(
                                 "host_peer",
                                 json!({ "peer": hex::encode(peer), "connected": connected, "host_generation": generation }),
                             );
-                        })
-                        .await;
+                        });
+                    tokio::pin!(session);
+                    tokio::select! {
+                        _ = &mut session => {}
+                        _ = bridge_down => { let _ = session.await; }
+                    }
                 }
             });
         }
@@ -434,7 +463,7 @@ pub unsafe extern "C" fn sra_start_client(
     address: *const c_char,
     peer_hex: *const c_char,
 ) -> i32 {
-    unsafe { start_client(handle, address, peer_hex, false) }
+    unsafe { start_client_address(handle, address, peer_hex, false) }
 }
 
 pub const SRA_ERR_NOT_PAIRED: i32 = -2;
@@ -449,10 +478,68 @@ pub unsafe extern "C" fn sra_start_client_trusted(
     address: *const c_char,
     peer_hex: *const c_char,
 ) -> i32 {
-    unsafe { start_client(handle, address, peer_hex, true) }
+    unsafe { start_client_address(handle, address, peer_hex, true) }
 }
 
-unsafe fn start_client(
+/// Configure an optional pinned relay for subsequent Host and Client starts.
+/// Pass two null strings to disable the relay.
+///
+/// # Safety
+/// Handle must be live and nonnull strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_set_relay(
+    handle: *const SraHandle,
+    address: *const c_char,
+    relay_hex: *const c_char,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let relay = if address.is_null() && relay_hex.is_null() {
+        None
+    } else {
+        let Some(address) = (unsafe { string(address) }).and_then(|value| value.parse().ok())
+        else {
+            return -1;
+        };
+        let Some(id) = (unsafe { string(relay_hex) }).and_then(parse_id) else {
+            return -1;
+        };
+        Some(Relay { address, id })
+    };
+    *handle.relay.lock().unwrap() = relay;
+    0
+}
+
+/// Start using optional LAN and direct addresses, then the configured relay.
+/// Set trusted_only for saved devices or automatic reconnect.
+///
+/// # Safety
+/// Handle must be live and strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_start_client_network(
+    handle: *const SraHandle,
+    peer_hex: *const c_char,
+    addresses_json: *const c_char,
+    trusted_only: bool,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
+        return -1;
+    };
+    let Some(addresses) = (unsafe { string(addresses_json) })
+        .filter(|value| value.len() <= 1024)
+        .and_then(|value| serde_json::from_str::<network::Addresses>(value).ok())
+        .filter(|value| value.direct.len() <= network::MAX_DIRECT_ADDRESSES)
+    else {
+        return -1;
+    };
+    start_client(handle, peer, addresses, trusted_only)
+}
+
+unsafe fn start_client_address(
     handle: *const SraHandle,
     address: *const c_char,
     peer_hex: *const c_char,
@@ -468,12 +555,33 @@ unsafe fn start_client(
     else {
         return -1;
     };
+    start_client(
+        handle,
+        host,
+        network::Addresses {
+            lan: None,
+            direct: vec![address],
+        },
+        trusted_only,
+    )
+}
+
+fn start_client(
+    handle: &SraHandle,
+    host: DeviceId,
+    addresses: network::Addresses,
+    trusted_only: bool,
+) -> i32 {
     let mut current = handle.client.lock().unwrap();
     if current.as_ref().is_some_and(|sender| !sender.is_closed()) {
         return -1;
     }
     if trusted_only && !handle.trust.knows(&host) {
         return SRA_ERR_NOT_PAIRED;
+    }
+    let relay = *handle.relay.lock().unwrap();
+    if addresses.lan.is_none() && addresses.direct.is_empty() && relay.is_none() {
+        return -1;
     }
     let (tx, rx) = client::Commands::new();
     *current = Some(tx);
@@ -482,7 +590,8 @@ unsafe fn start_client(
         trust: handle.trust.clone(),
         approval: (!trusted_only).then(|| handle.approval("client", 0)),
         callbacks: handle.callbacks,
-        address,
+        addresses,
+        relay,
         host,
     };
     handle.runtime.spawn(async move {

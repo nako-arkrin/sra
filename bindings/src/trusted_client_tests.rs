@@ -14,6 +14,152 @@ fn trusted_client_never_pairs_after_revocation() -> anyhow::Result<()> {
     with_event_handle(check_trusted_client)
 }
 
+#[test]
+fn cross_network_prefers_direct_then_relays_without_bypassing_trust() -> anyhow::Result<()> {
+    with_event_handle(|handle, events| {
+        let node = unsafe { &*handle };
+        let localhost = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let host_identity = Identity::generate();
+        let host_id = host_identity.id();
+        let relay_identity = Identity::generate();
+        let host_trust = Trust::default();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (direct, relay, unavailable, _blackhole) = node.runtime.block_on(async {
+            let endpoint = sra_transport::listen(localhost, &host_identity)?;
+            let direct = endpoint.local_addr()?;
+            let server = sra_transport::listen(localhost, &relay_identity)?;
+            let relay = Relay {
+                address: server.local_addr()?,
+                id: relay_identity.id(),
+            };
+            tokio::spawn(sra_relay::serve(
+                server,
+                [host_id, node.identity.id()].into(),
+            ));
+            let host = Host::new(
+                host_identity.clone(),
+                host_trust.clone(),
+                Arc::new(MockPlatform::default()),
+            );
+            let (idle_tx, mut idle_rx) = tokio::sync::mpsc::channel(1);
+            let approval: Approval = {
+                let prompts = prompts.clone();
+                Arc::new(move |_| {
+                    prompts.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(async { true })
+                })
+            };
+            tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    if let Ok(connection) = incoming.await {
+                        let _ = host.serve(connection, approval.clone()).await;
+                        let _ = idle_tx.send(()).await;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let _ = relay
+                    .register(&host_identity, direct, &Bridges::default())
+                    .await;
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let client = sra_transport::client(localhost)?;
+                let paired = sra_session::Client::connect(
+                    &client,
+                    direct,
+                    host_id,
+                    &node.identity,
+                    &node.trust,
+                    Arc::new(|_| Box::pin(async { true })),
+                    None,
+                )
+                .await?;
+                paired.close();
+                idle_rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("host stopped"))?;
+                let bridge = tokio::net::UdpSocket::bind(localhost).await?;
+                loop {
+                    if let Ok(route) = relay
+                        .route(&node.identity, host_id, bridge.local_addr()?)
+                        .await
+                    {
+                        drop(route);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                anyhow::Ok(())
+            })
+            .await??;
+            let blackhole = tokio::net::UdpSocket::bind(localhost).await?;
+            anyhow::Ok((direct, relay, blackhole.local_addr()?, blackhole))
+        })?;
+
+        let relay_address = CString::new(relay.address.to_string())?;
+        let relay_id = CString::new(hex::encode(relay.id))?;
+        let peer = CString::new(hex::encode(host_id))?;
+        assert_eq!(
+            unsafe { sra_set_relay(handle, relay_address.as_ptr(), relay_id.as_ptr()) },
+            0
+        );
+        let addresses = CString::new(json!({"lan": unavailable, "direct": [direct]}).to_string())?;
+        let start = |addresses: &CString| unsafe {
+            sra_start_client_network(handle, peer.as_ptr(), addresses.as_ptr(), true)
+        };
+        assert_eq!(start(&addresses), 0);
+        let next = || events.recv_timeout(Duration::from_secs(8));
+        let connected = next()?;
+        assert_eq!(connected["event"], "connected");
+        assert_eq!(connected["data"]["path"], "direct");
+        assert!(
+            node.client
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .submit(client::Command::Disconnect)
+        );
+        loop {
+            if next()?["event"] == "disconnected" {
+                break;
+            }
+        }
+        node.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while node
+                    .client
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|client| !client.is_closed())
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        })?;
+
+        let addresses = CString::new(json!({"direct": [unavailable]}).to_string())?;
+        assert_eq!(start(&addresses), 0);
+        let connected = next()?;
+        assert_eq!(connected["event"], "connected");
+        assert_eq!(connected["data"]["path"], "relay");
+        host_trust.revoke(&node.identity.id())?;
+        loop {
+            let value = next()?;
+            assert_ne!(value["event"], "pairing");
+            if value["event"] == "error" {
+                assert_eq!(value["data"]["code"], SRA_ERR_NOT_PAIRED);
+                break;
+            }
+        }
+        assert_eq!(prompts.load(Ordering::Relaxed), 1);
+        Ok(())
+    })
+}
+
 fn with_event_handle(
     check: impl FnOnce(*mut SraHandle, mpsc::Receiver<Value>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {

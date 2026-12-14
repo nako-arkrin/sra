@@ -1,0 +1,13 @@
+[package]
+name = "sra-relay"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+quinn.workspace = true
+sra-security.workspace = true
+sra-transport.workspace = true
+tokio.workspace = true
