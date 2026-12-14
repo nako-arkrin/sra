@@ -11,6 +11,12 @@ extern "C" fn event(context: *mut c_void, json: *const u8, length: usize) {
 
 #[test]
 fn trusted_client_never_pairs_after_revocation() -> anyhow::Result<()> {
+    with_event_handle(check_trusted_client)
+}
+
+fn with_event_handle(
+    check: impl FnOnce(*mut SraHandle, mpsc::Receiver<Value>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let (events, rx) = mpsc::channel::<Value>();
     let handle = unsafe {
         sra_create(
@@ -22,9 +28,88 @@ fn trusted_client_never_pairs_after_revocation() -> anyhow::Result<()> {
         )
     };
     assert!(!handle.is_null());
-    let result = check_trusted_client(handle, rx);
+    let result = check(handle, rx);
     unsafe { sra_destroy(handle) };
     result
+}
+
+#[test]
+fn revoke_invalidates_native_pairing_tokens_until_explicit_repair() -> anyhow::Result<()> {
+    with_event_handle(|host, host_events| {
+        with_event_handle(|client, client_events| {
+            let host_node = unsafe { &*host };
+            let client_node = unsafe { &*client };
+            let host_id = host_node.identity.id();
+            let client_id = client_node.identity.id();
+            let host_peer = CString::new(hex::encode(host_id))?;
+            let client_peer = CString::new(hex::encode(client_id))?;
+            let address = host_node.runtime.block_on(async {
+                let endpoint = sra_transport::listen(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &host_node.identity,
+                )?;
+                let address = endpoint.local_addr()?;
+                let server = Host::new(
+                    host_node.identity.clone(),
+                    host_node.trust.clone(),
+                    Arc::new(MockPlatform::default()),
+                );
+                let approval = host_node.approval("host");
+                tokio::spawn(async move {
+                    while let Some(incoming) = endpoint.accept().await {
+                        if let Ok(connection) = incoming.await {
+                            let _ = server.serve(connection, approval.clone()).await;
+                        }
+                    }
+                });
+                anyhow::Ok(address)
+            })?;
+            let address = CString::new(address.to_string())?;
+            let start =
+                || unsafe { sra_start_client(client, address.as_ptr(), host_peer.as_ptr()) };
+            let receive = |events: &mpsc::Receiver<Value>, event| -> anyhow::Result<Value> {
+                let value = events
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|error| anyhow::anyhow!("waiting for {event}: {error}"))?;
+                anyhow::ensure!(value["event"] == event, "expected {event}, got {value}");
+                Ok(value)
+            };
+            let pair = || -> anyhow::Result<(u64, u64)> {
+                anyhow::ensure!(start() == 0, "could not start explicit pairing");
+                let a = receive(&host_events, "pairing")?;
+                let b = receive(&client_events, "pairing")?;
+                assert_eq!(a["data"]["code"], b["data"]["code"]);
+                Ok((
+                    a["data"]["token"].as_u64().unwrap(),
+                    b["data"]["token"].as_u64().unwrap(),
+                ))
+            };
+
+            let (host_token, _) = pair()?;
+            assert_eq!(unsafe { sra_revoke_peer(host, client_peer.as_ptr()) }, 0);
+            assert_eq!(unsafe { sra_pair_approve(host, host_token, true) }, -1);
+            receive(&client_events, "error")?;
+            assert!(!host_node.trust.knows(&client_id));
+            assert!(!client_node.trust.knows(&host_id));
+
+            let (_, client_token) = pair()?;
+            assert_eq!(unsafe { sra_revoke_peer(client, host_peer.as_ptr()) }, 0);
+            assert_eq!(unsafe { sra_pair_approve(client, client_token, true) }, -1);
+            receive(&client_events, "error")?;
+            assert!(!host_node.trust.knows(&client_id));
+            assert!(!client_node.trust.knows(&host_id));
+
+            let (fresh_host, fresh_client) = pair()?;
+            assert_ne!(fresh_host, host_token);
+            assert_ne!(fresh_client, client_token);
+            assert_eq!(unsafe { sra_pair_approve(host, fresh_host, true) }, 0);
+            assert_eq!(unsafe { sra_pair_approve(client, fresh_client, true) }, 0);
+            receive(&client_events, "connected")?;
+            assert!(host_node.trust.knows(&client_id));
+            assert!(client_node.trust.knows(&host_id));
+            Ok(())
+        })
+    })
 }
 
 fn check_trusted_client(

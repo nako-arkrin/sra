@@ -94,6 +94,7 @@ impl Host {
 
     async fn serve_inner(&self, connection: &quinn::Connection, approval: Approval) -> Result<()> {
         let approval = self.limit_approval(approval);
+        let epoch = self.trust.epoch();
         let ((mut channels, peer), _active) = self
             .admit(PAIRING_TIMEOUT, async {
                 let mut channels =
@@ -105,8 +106,9 @@ impl Host {
                     &self.identity,
                     &self.trust,
                     None,
-                    &sra_transport::binding(connection)?,
+                    connection,
                     Some(approval),
+                    epoch,
                 )
                 .await?;
                 Ok((channels, peer))

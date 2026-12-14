@@ -9,14 +9,16 @@ pub(crate) async fn authenticate(
     identity: &Identity,
     trust: &Trust,
     expected_host: Option<sra_security::DeviceId>,
-    binding: &[u8; 32],
+    connection: &quinn::Connection,
     approve: Option<Approval>,
+    epoch: u64,
 ) -> Result<sra_security::DeviceId> {
     let is_host = expected_host.is_none();
+    let binding = &sra_transport::binding(connection)?;
     let known_only = approve.is_none();
     let nonce: Nonce = random();
     let key = identity.public_key();
-    let (peer_key, peer_nonce, peer_id, trusted, both_trusted) =
+    let (peer_key, peer_nonce, peer_id, attempt, both_trusted) =
         tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
             let commitment = sra_security::commitment(binding, &key, &nonce, is_host);
             stream
@@ -80,7 +82,7 @@ pub(crate) async fn authenticate(
             )?;
             ensure!(peer_id != identity.id(), "cannot connect to own identity");
 
-            let trusted = trust.contains(&peer_key);
+            let (attempt, trusted) = trust.attempt(peer_key, epoch)?;
             stream
                 .tx
                 .send(Body::DevicePair(DevicePair {
@@ -96,7 +98,7 @@ pub(crate) async fn authenticate(
             if !both_trusted && (known_only || state.known_only) {
                 return Err(NotPaired.into());
             }
-            Ok::<_, anyhow::Error>((peer_key, peer_nonce, peer_id, trusted, both_trusted))
+            Ok::<_, anyhow::Error>((peer_key, peer_nonce, peer_id, attempt, both_trusted))
         })
         .await
         .context("device identity exchange timed out")??;
@@ -105,38 +107,45 @@ pub(crate) async fn authenticate(
     } else {
         ((&key, &nonce), (&peer_key, &peer_nonce))
     };
-    let approved = if both_trusted {
-        true
-    } else if let Some(approve) = approve {
-        approve(ApprovalRequest {
-            peer: peer_id,
-            code: sas(binding, client, host),
-        })
-        .await
-    } else {
-        return Err(NotPaired.into());
-    };
-    stream
-        .tx
-        .send(Body::DevicePair(DevicePair {
-            approved: Some(approved),
-            ..Default::default()
-        }))
-        .await?;
-    ensure!(approved, "pairing was not approved");
-    let approval_timeout = if both_trusted {
-        PRE_AUTH_TIMEOUT
-    } else {
-        PAIRING_TIMEOUT
-    };
-    let Body::DevicePair(peer) =
-        tokio::time::timeout(approval_timeout, stream.rx.receive()).await??
-    else {
-        anyhow::bail!("expected pairing approval")
-    };
-    ensure!(peer.approved == Some(true), "pairing was not approved");
-    if !trusted {
-        trust.approve(peer_key)?;
+    tokio::select! {
+        biased;
+        _ = attempt.invalidated() => Err(NotPaired.into()),
+        error = connection.closed() => Err(error.into()),
+        result = async {
+            let approved = if both_trusted {
+                true
+            } else if let Some(approve) = approve {
+                approve(ApprovalRequest {
+                    peer: peer_id,
+                    code: sas(binding, client, host),
+                    attempt: attempt.clone(),
+                })
+                .await
+            } else {
+                return Err(NotPaired.into());
+            };
+            ensure!(attempt.is_current(), NotPaired);
+            stream
+                .tx
+                .send(Body::DevicePair(DevicePair {
+                    approved: Some(approved),
+                    ..Default::default()
+                }))
+                .await?;
+            ensure!(approved, "pairing was not approved");
+            let approval_timeout = if both_trusted {
+                PRE_AUTH_TIMEOUT
+            } else {
+                PAIRING_TIMEOUT
+            };
+            let Body::DevicePair(peer) =
+                tokio::time::timeout(approval_timeout, stream.rx.receive()).await??
+            else {
+                anyhow::bail!("expected pairing approval")
+            };
+            ensure!(peer.approved == Some(true), "pairing was not approved");
+            attempt.finish()?;
+            Ok(peer_id)
+        } => result,
     }
-    Ok(peer_id)
 }
