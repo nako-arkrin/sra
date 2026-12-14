@@ -25,4 +25,19 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(policy.wireValue(for: "other")["allow_existing_windows"] as? Bool, false)
         XCTAssertEqual(HostPolicy(mode: .all).wireValue(for: "other")["apps"] as? String, "open")
     }
+
+    @MainActor
+    func testTighteningPolicyDoesNotWaitForCatalogReload() {
+        let suite = "SRA-CatalogTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(defaults: defaults)
+        model.sharing = .all
+        XCTAssertTrue(model.policy.shares("not-selected"))
+        model.reloadApps()
+        model.sharing = .selected
+        XCTAssertTrue(model.installed.isEmpty)
+        XCTAssertFalse(model.policy.shares("not-selected"))
+        XCTAssertEqual(defaults.string(forKey: "sharingMode"), SharingMode.selected.rawValue)
+    }
 }

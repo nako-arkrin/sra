@@ -38,35 +38,45 @@ final class MacHostBackend: HostBackend {
         self.model = model
     }
 
-    func request(_ operation: String, body: Data) -> Data? {
+    func request(_ operation: String, body: Data) async -> Data? {
         switch operation {
         case "capabilities", "windows": return Data("[]".utf8)
         case "remote_input_allowed": return Data("false".utf8)
         case "reset_input": return Data()
         case "apps":
-            let apps = model.installed.filter { $0.launchURL != nil }
-            cachedIcons = cachedIcons.filter { entry in apps.contains { $0.id == entry.key } }
-            var iconBudget = 512 * 1024
-            let catalog: [[String: Any]] = apps.map { app in
-                var value: [String: Any] = ["app": ["value": app.id], "name": app.name]
-                if let icon = cachedIcons[app.id] ?? iconData(app.icon), icon.count <= 8192 {
-                    cachedIcons[app.id] = icon
-                    if icon.count <= iconBudget {
-                        value["icon_png"] = [UInt8](icon)
-                        iconBudget -= icon.count
-                    }
-                }
-                return value
-            }
-            return try? JSONSerialization.data(withJSONObject: catalog)
+            let snapshot = model.installed
+            let existingIcons = cachedIcons
+            let (catalog, icons) = await Task.detached {
+                Self.catalog(from: snapshot, existingIcons: existingIcons)
+            }.value
+            cachedIcons = icons
+            return catalog
         default: return nil
         }
+    }
+
+    private nonisolated static func catalog(from snapshot: [InstalledApp], existingIcons: [String: Data]) -> (Data?, [String: Data]) {
+        let apps = snapshot.filter { $0.launchURL != nil }
+        var icons: [String: Data] = [:]
+        var iconBudget = 512 * 1024
+        let catalog: [[String: Any]] = apps.map { app in
+            var value: [String: Any] = ["app": ["value": app.id], "name": app.name]
+            if let icon = existingIcons[app.id] ?? iconData(app.icon), icon.count <= 8192 {
+                icons[app.id] = icon
+                if icon.count <= iconBudget {
+                    value["icon_png"] = [UInt8](icon)
+                    iconBudget -= icon.count
+                }
+            }
+            return value
+        }
+        return (try? JSONSerialization.data(withJSONObject: catalog), icons)
     }
 
     func applications(for peer: AuthenticatedPeer) throws -> [SharedApplication] {
         guard model.trusts(peer) else { throw HostError.notAllowed }
         return model.installed.filter { model.policy.shares($0.id) && $0.launchURL != nil }.map { app in
-            SharedApplication(id: app.id, name: app.name, icon: iconData(app.icon))
+            SharedApplication(id: app.id, name: app.name, icon: Self.iconData(app.icon))
         }
     }
 
@@ -125,7 +135,7 @@ final class MacHostBackend: HostBackend {
         }
     }
 
-    private func iconData(_ icon: NSImage) -> Data? {
+    private nonisolated static func iconData(_ icon: NSImage) -> Data? {
         var rect = NSRect(x: 0, y: 0, width: 40, height: 40)
         guard let image = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil),
               let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 40,

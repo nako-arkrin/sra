@@ -293,10 +293,9 @@ impl Runtime<'_> {
         let policy = self.policy()?;
         match body {
             Body::AppList(request) if !request.response => {
-                let apps = self
-                    .host
-                    .platform
-                    .apps()?
+                let apps = self.host.platform.apps()?;
+                let policy = self.policy()?;
+                let apps = apps
                     .into_iter()
                     .filter(|app| {
                         app.app
