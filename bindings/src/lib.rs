@@ -282,14 +282,19 @@ pub unsafe extern "C" fn sra_start_host(
     let callbacks = handle.callbacks;
     handle.runtime.spawn(async move {
         let _discovery = discovery;
+        let handshakes = Arc::new(tokio::sync::Semaphore::new(16));
         callbacks.event("host_started", json!({ "port": address.port() }));
         while let Some(incoming) = endpoint.accept().await {
+            let Ok(pending) = handshakes.clone().try_acquire_owned() else {
+                incoming.refuse();
+                continue;
+            };
             let host = host.clone();
             let approval = approval.clone();
             tokio::spawn(async move {
-                if let Ok(Ok(connection)) =
-                    tokio::time::timeout(Duration::from_secs(5), incoming).await
-                {
+                let connection = tokio::time::timeout(Duration::from_secs(5), incoming).await;
+                drop(pending);
+                if let Ok(Ok(connection)) = connection {
                     let _ = host.serve(connection, approval).await;
                 }
             });

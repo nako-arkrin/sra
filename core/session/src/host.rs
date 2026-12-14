@@ -16,11 +16,15 @@ use sra_security::{DeviceId, Identity, PeerPolicy};
 use sra_transport::{Channels, Sender};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::{Approval, PRE_AUTH_TIMEOUT, RECONNECT_GRACE, Trust, auth, exchange, valid_clipboard};
+use crate::{
+    Approval, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, RECONNECT_GRACE, Trust, auth, exchange,
+    valid_clipboard,
+};
 
 const MAX_SHARED_WINDOWS: usize = 8;
 const MAX_OPENED_INSTANCES: usize = 32;
-const PAIRING_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PENDING_HANDSHAKES: usize = 8;
+const MAX_PENDING_APPROVALS: usize = 2;
 
 pub struct Host {
     identity: Identity,
@@ -28,6 +32,8 @@ pub struct Host {
     platform: Arc<dyn HostPlatform>,
     policies: Mutex<BTreeMap<DeviceId, PeerPolicy>>,
     active: Semaphore,
+    pending: Semaphore,
+    approvals: Arc<Semaphore>,
     suspended: Mutex<Option<Suspended>>,
 }
 
@@ -53,6 +59,8 @@ impl Host {
             platform,
             policies: Mutex::default(),
             active: Semaphore::new(1),
+            pending: Semaphore::new(MAX_PENDING_HANDSHAKES),
+            approvals: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             suspended: Mutex::default(),
         }
     }
@@ -77,6 +85,7 @@ impl Host {
     }
 
     async fn serve_inner(&self, connection: &quinn::Connection, approval: Approval) -> Result<()> {
+        let approval = self.limit_approval(approval);
         let ((mut channels, peer), _active) = self
             .admit(PAIRING_TIMEOUT, async {
                 let mut channels =
@@ -195,11 +204,30 @@ impl Host {
         timeout: Duration,
         authenticated: impl Future<Output = Result<T>>,
     ) -> Result<(T, tokio::sync::SemaphorePermit<'_>)> {
+        let pending = self
+            .pending
+            .try_acquire()
+            .context("too many pending handshakes")?;
         let peer = tokio::time::timeout(timeout, authenticated)
             .await
             .context("client authentication timed out")??;
+        drop(pending);
         let active = self.active.try_acquire().context("host already in use")?;
         Ok((peer, active))
+    }
+
+    fn limit_approval(&self, approval: Approval) -> Approval {
+        let approvals = self.approvals.clone();
+        Arc::new(move |request| {
+            let approved = approvals.clone().try_acquire_owned();
+            let approval = approval.clone();
+            Box::pin(async move {
+                let Ok(_permit) = approved else {
+                    return false;
+                };
+                approval(request).await
+            })
+        })
     }
 
     fn open(&self, peer: DeviceId, request: Body) -> Result<(SessionId, BTreeMap<u64, Launched>)> {
@@ -803,5 +831,29 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "client authentication timed out");
         assert_eq!(host.active.available_permits(), 1);
+        assert_eq!(host.pending.available_permits(), MAX_PENDING_HANDSHAKES);
+    }
+
+    #[tokio::test]
+    async fn handshake_overflow_is_rejected_before_authentication() -> Result<()> {
+        let host = host();
+        let queued = host
+            .pending
+            .try_acquire_many(MAX_PENDING_HANDSHAKES as u32)?;
+        let denied = host
+            .admit::<DeviceId>(PAIRING_TIMEOUT, async {
+                panic!("overflow entered authentication");
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(denied.to_string(), "too many pending handshakes");
+        assert_eq!(host.active.available_permits(), 1);
+        drop(queued);
+        assert!(
+            host.admit(PAIRING_TIMEOUT, ready(Ok([2; 32])))
+                .await
+                .is_ok()
+        );
+        Ok(())
     }
 }

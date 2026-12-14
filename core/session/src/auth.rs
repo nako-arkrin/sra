@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use sra_protocol::{Body, DeviceId, DevicePair};
 use sra_security::{Identity, Nonce, device_id, proof, random, sas, verify};
 
-use crate::{Approval, ApprovalRequest, PRE_AUTH_TIMEOUT, Trust};
+use crate::{Approval, ApprovalRequest, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, Trust};
 
 pub(crate) async fn authenticate(
     stream: &mut sra_transport::Stream,
@@ -119,13 +119,18 @@ pub(crate) async fn authenticate(
             ..Default::default()
         }))
         .await?;
-    let Body::DevicePair(peer) = stream.rx.receive().await? else {
+    ensure!(approved, "pairing was not approved");
+    let approval_timeout = if both_trusted {
+        PRE_AUTH_TIMEOUT
+    } else {
+        PAIRING_TIMEOUT
+    };
+    let Body::DevicePair(peer) =
+        tokio::time::timeout(approval_timeout, stream.rx.receive()).await??
+    else {
         anyhow::bail!("expected pairing approval")
     };
-    ensure!(
-        approved && peer.approved == Some(true),
-        "pairing was not approved"
-    );
+    ensure!(peer.approved == Some(true), "pairing was not approved");
     if !trusted {
         trust.approve(peer_key)?;
     }
