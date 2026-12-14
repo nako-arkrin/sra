@@ -21,7 +21,7 @@ if [[ "$configuration" == release ]]; then
 fi
 cargo build --manifest-path ../../Cargo.toml --locked -p sra-bindings "$rust_flag"
 rust_dir="$CARGO_TARGET_DIR/$rust_profile"
-header="$(find "$rust_dir/build" -path '*/sra-bindings-*/out/sra.h' -print -quit)"
+header="$(ls -t "$rust_dir"/build/sra-bindings-*/out/sra.h 2>/dev/null | head -n 1)"
 test -n "$header"
 swift_flags=(-Xcc -I -Xcc "$(dirname "$header")" -Xlinker "$rust_dir/libsra_bindings.a")
 if [[ "$configuration" == test ]]; then

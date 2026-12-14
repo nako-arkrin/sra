@@ -8,7 +8,7 @@
 | `sra-discovery` | DNS-SD advertise and browse; records are hints, not authentication |
 | `sra-session` | Pairing, session admission/resume, app and window routing, permissions and frame delivery |
 | `sra-platform-api` | Native capture/rendering, windows, app lifecycle, input, clipboard and other platform contracts; in-memory backend |
-| `sra-graphics` | 64×64 RGBA tiles, QOI with optional LZ4/Zstd, frame validity and recovery |
+| `sra-graphics` | Adaptive window graphics: lossless 64×64 QOI tiles, scroll pixel reuse, on-demand hardware video with lossless recovery |
 | `sra-input` | HID event validation, shortcut and DPI mapping, pressed-state tracking |
 | `sra-bindings` | C ABI with callbacks for the native host and client |
 
@@ -22,4 +22,4 @@ The native UI retains client windows in a reconnecting state for 30 seconds, as 
 
 ## Current limits
 
-The portable core has no native capture, rendering, signing, onboarding or permissions UI. Native backends supply stable window and app-instance IDs, capabilities, capture and input handling. Wire types exist for audio/file-related capabilities and file transfer, but this version does not enable audio, file transfer, adaptive video, or virtual displays. The capture scheduler is a bounded, on-change lossless stream; it does not guarantee the brief's performance targets. Trust persistence is optional; the shell owns secret storage and policy persistence.
+The portable core has no native capture, rendering, signing, onboarding or permissions UI. Native backends supply stable window and app-instance IDs, capabilities, capture, optional hardware video codecs and input handling. Wire types exist for audio/file-related capabilities and file transfer, but this version does not enable audio, file transfer, or virtual displays. Adaptive graphics keeps text and UI lossless, reuses cached client pixels on scroll via `ScrollRect`, and switches sustained video/animation to hardware encoding when `HARDWARE_VIDEO` is negotiated, recovering to a full lossless frame once motion settles. Trust persistence is optional; the shell owns secret storage and policy persistence.

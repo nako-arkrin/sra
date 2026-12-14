@@ -67,7 +67,10 @@ final class MacHostBackend {
             }
         }
         switch operation {
-        case "capabilities": return Data(#"["Qoi","Lz4","Input"]"#.utf8)
+        case "capabilities":
+            return Data((VideoToolboxCodec.isAvailable
+                ? #"["Qoi","Lz4","Input","HardwareVideo"]"#
+                : #"["Qoi","Lz4","Input"]"#).utf8)
         case "remote_input_allowed":
             return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
         case "local_input_active": return Data((HostLocalInput.isActive() ? "true" : "false").utf8)

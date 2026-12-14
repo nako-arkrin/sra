@@ -60,6 +60,14 @@ enum ConnectionMode {
     Trusted(Option<SessionId>),
 }
 
+const DEFAULT_CLIENT_CAPABILITIES: &[Capability] = &[
+    Capability::Qoi,
+    Capability::Lz4,
+    Capability::Zstd,
+    Capability::Input,
+    Capability::Clipboard,
+];
+
 impl Client {
     pub async fn connect(
         endpoint: &quinn::Endpoint,
@@ -70,8 +78,41 @@ impl Client {
         approval: Approval,
         resume: Option<SessionId>,
     ) -> Result<Self> {
+        Self::connect_with_capabilities(
+            endpoint,
+            address,
+            host,
+            identity,
+            trust,
+            approval,
+            resume,
+            DEFAULT_CLIENT_CAPABILITIES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_with_capabilities(
+        endpoint: &quinn::Endpoint,
+        address: SocketAddr,
+        host: DeviceId,
+        identity: &Identity,
+        trust: &Trust,
+        approval: Approval,
+        resume: Option<SessionId>,
+        capabilities: &[Capability],
+    ) -> Result<Self> {
         if resume.is_some() {
-            Self::connect_trusted(endpoint, address, host, identity, trust, resume).await
+            Self::connect_trusted_with_capabilities(
+                endpoint,
+                address,
+                host,
+                identity,
+                trust,
+                resume,
+                capabilities,
+            )
+            .await
         } else {
             Self::connect_inner(
                 endpoint,
@@ -80,6 +121,7 @@ impl Client {
                 identity,
                 trust,
                 ConnectionMode::Pair(approval),
+                capabilities,
             )
             .await
         }
@@ -94,6 +136,27 @@ impl Client {
         trust: &Trust,
         resume: Option<SessionId>,
     ) -> Result<Self> {
+        Self::connect_trusted_with_capabilities(
+            endpoint,
+            address,
+            host,
+            identity,
+            trust,
+            resume,
+            DEFAULT_CLIENT_CAPABILITIES,
+        )
+        .await
+    }
+
+    pub async fn connect_trusted_with_capabilities(
+        endpoint: &quinn::Endpoint,
+        address: SocketAddr,
+        host: DeviceId,
+        identity: &Identity,
+        trust: &Trust,
+        resume: Option<SessionId>,
+        capabilities: &[Capability],
+    ) -> Result<Self> {
         if !trust.knows(&host) {
             return Err(NotPaired.into());
         }
@@ -104,6 +167,7 @@ impl Client {
             identity,
             trust,
             ConnectionMode::Trusted(resume),
+            capabilities,
         )
         .await
     }
@@ -115,6 +179,7 @@ impl Client {
         identity: &Identity,
         trust: &Trust,
         mode: ConnectionMode,
+        capabilities: &[Capability],
     ) -> Result<Self> {
         let epoch = trust.epoch();
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
@@ -145,17 +210,7 @@ impl Client {
                 return Err(NotPaired.into());
             }
             auth?;
-            let negotiated = exchange(
-                &mut channels,
-                &[
-                    Capability::Qoi,
-                    Capability::Lz4,
-                    Capability::Zstd,
-                    Capability::Input,
-                    Capability::Clipboard,
-                ],
-            )
-            .await?;
+            let negotiated = exchange(&mut channels, capabilities).await?;
             let request = if let Some(session) = resume {
                 Body::SessionResume(SessionResume {
                     session: Some(session),
