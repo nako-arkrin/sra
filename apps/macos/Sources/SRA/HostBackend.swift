@@ -16,6 +16,7 @@ final class MacHostBackend {
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
     private var windows: [UInt64: Surface] = [:]
     private var inputTarget: pid_t?
+    private var inputWindow: AXUIElement?
     private var buttons: UInt32 = 0
     private var keys: Set<CGKeyCode> = []
     private var pointer = CGPoint.zero
@@ -53,9 +54,7 @@ final class MacHostBackend {
         case "windows": return await listWindows()
         case "launch": return await launch(body)
         case "capture": return await capture(body)
-        case "input":
-            inject(body)
-            return Data()
+        case "input": return inject(body)
         case "reset_input":
             releaseInput()
             return Data()
@@ -214,28 +213,35 @@ final class MacHostBackend {
         return header
     }
 
-    private func inject(_ body: Data) {
+    private func inject(_ body: Data) -> Data {
         guard AXIsProcessTrusted(), screenRecordingAllowed(),
               let input = try? JSONDecoder().decode(RemoteInput.self, from: body),
               let surface = windows[input.window.value], model.policy.shares(surface.app.id),
               surface.app.launchURL != nil,
               let process = NSRunningApplication(processIdentifier: surface.pid),
-              process.launchDate == processes[surface.pid]?.launchDate else { return }
+              process.launchDate == processes[surface.pid]?.launchDate else { return Data() }
         let pid = surface.pid
         let app = AXUIElementCreateApplication(pid)
-        guard let target = accessibilityWindow(surface, in: app) else { return }
+        let unresolved = Data(#""input_target_unavailable""#.utf8)
+        let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
+        guard let target = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved }
+        let sameTarget = inputTarget == pid && inputWindow.map { CFEqual($0, target) } == true
         if !isFocused(target, in: app) {
-            let previous = inputTarget == pid ? buttons : 0
-            guard let point = input.event.pointer, point.beginsPress(previous: previous),
-                  AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return }
+            let previous = sameTarget ? buttons : 0
+            guard let point = input.event.pointer, point.beginsPress(previous: previous) else {
+                return hover ? Data() : unresolved
+            }
+            if !sameTarget { releaseInput() }
+            guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return unresolved }
             _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
             _ = process.activate(options: [])
-            guard isFocused(target, in: app) else { return }
         }
-        if inputTarget != pid {
+        if !sameTarget {
             releaseInput()
             inputTarget = pid
+            inputWindow = target
         }
+        guard isFocused(target, in: app) else { return unresolved }
         let flags = RemoteInput.flags(input.modifiers)
         if let key = input.event.key, let code = RemoteInput.keyCode(for: key.usage),
            !(flags.contains(.maskCommand) && [UInt32(0x2b), 0x14, 0x0b].contains(key.usage)) {
@@ -273,12 +279,14 @@ final class MacHostBackend {
             event?.flags = flags
             event?.postToPid(pid)
         }
+        return Data()
     }
 
     private func releaseInput() {
-        defer { keys.removeAll(); buttons = 0; inputTarget = nil }
-        guard let pid = inputTarget, AXIsProcessTrusted(),
-              NSRunningApplication(processIdentifier: pid)?.launchDate == processes[pid]?.launchDate else { return }
+        defer { keys.removeAll(); buttons = 0; inputTarget = nil; inputWindow = nil }
+        guard let pid = inputTarget, let inputWindow, AXIsProcessTrusted(),
+              NSRunningApplication(processIdentifier: pid)?.launchDate == processes[pid]?.launchDate,
+              isFocused(inputWindow, in: AXUIElementCreateApplication(pid)) else { return }
         for key in keys { CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)?.postToPid(pid) }
         if buttons & 1 != 0 {
             CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pointer, mouseButton: .left)?.postToPid(pid)
@@ -309,10 +317,10 @@ final class MacHostBackend {
             let window = candidates[index]
             var title: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title)
-            return (window, title as? String, accessibilityBounds(window), isFocused(window, in: app))
+            return (window, title as? String, accessibilityBounds(window))
         }
         guard let index = Self.fallbackAXWindowIndex(title: surface.window.title, frame: surface.window.frame,
-                                                    candidates: matches.map { ($0.1, $0.2, $0.3) }) else { return nil }
+                                                    candidates: matches.map { ($0.1, $0.2) }) else { return nil }
         return matches[index].0
     }
 
@@ -322,7 +330,7 @@ final class MacHostBackend {
         return unsafeBitCast(symbol, to: AXWindowIDLookup.self)
     }()
 
-    static func fallbackAXWindowIndex(title: String?, frame: CGRect, candidates: [(title: String?, bounds: CGRect?, focused: Bool)]) -> Int? {
+    static func fallbackAXWindowIndex(title: String?, frame: CGRect, candidates: [(title: String?, bounds: CGRect?)]) -> Int? {
         let matches = candidates.indices.filter { index in
             guard let bounds = candidates[index].bounds else { return false }
             return abs(bounds.minX - frame.minX) < 3 && abs(bounds.minY - frame.minY) < 3 &&
@@ -332,10 +340,7 @@ final class MacHostBackend {
             guard let title, !title.isEmpty else { return false }
             return candidates[index].title == title
         }
-        if titled.count == 1 { return titled.first }
-        if !titled.isEmpty { return titled.first { candidates[$0].focused } }
-        if matches.count == 1 { return matches.first }
-        return matches.first { candidates[$0].focused }
+        return titled.count == 1 ? titled.first : nil
     }
 
     private func accessibilityBounds(_ window: AXUIElement) -> CGRect? {

@@ -31,6 +31,17 @@ impl std::fmt::Display for ScreenRecordingDenied {
 
 impl std::error::Error for ScreenRecordingDenied {}
 
+#[derive(Debug)]
+pub struct InputTargetUnavailable;
+
+impl std::fmt::Display for InputTargetUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("remote input target could not be verified")
+    }
+}
+
+impl std::error::Error for InputTargetUnavailable {}
+
 pub trait WindowCapture: Send + Sync {
     fn capture(&self, window: u64) -> Result<Option<Image>>;
 }
@@ -133,6 +144,7 @@ struct Memory {
     resets: Vec<InputState>,
     local_input: bool,
     screen_recording_denied: bool,
+    input_target_unavailable: bool,
     next: u64,
 }
 
@@ -154,6 +166,10 @@ impl MockPlatform {
 
     pub fn set_local_input(&self, active: bool) {
         self.0.lock().unwrap().local_input = active;
+    }
+
+    pub fn set_input_target_unavailable(&self, unavailable: bool) {
+        self.0.lock().unwrap().input_target_unavailable = unavailable;
     }
 
     pub fn set_image(&self, window: u64, image: Image) {
@@ -288,6 +304,9 @@ impl WindowCapture for MockPlatform {
 impl InputInjector for MockPlatform {
     fn inject(&self, event: &InputEvent) -> Result<()> {
         let mut state = self.0.lock().unwrap();
+        if state.input_target_unavailable {
+            return Err(InputTargetUnavailable.into());
+        }
         if !state.local_input {
             state.input.push(event.clone());
         }

@@ -6,8 +6,9 @@ use serde::de::DeserializeOwned;
 use sra_graphics::Image;
 use sra_input::InputState;
 use sra_platform_api::{
-    AppDiscovery, AppLauncher, ClipboardProvider, InputInjector, LaunchResult, ManagedWindow,
-    PermissionManager, ScreenRecordingDenied, WindowCapture, WindowManager,
+    AppDiscovery, AppLauncher, ClipboardProvider, InputInjector, InputTargetUnavailable,
+    LaunchResult, ManagedWindow, PermissionManager, ScreenRecordingDenied, WindowCapture,
+    WindowManager,
 };
 use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent};
 
@@ -122,7 +123,11 @@ impl AppLauncher for NativePlatform {
 
 impl InputInjector for NativePlatform {
     fn inject(&self, event: &InputEvent) -> Result<()> {
-        self.request("input", event).map(|_| ())
+        let response = self.request("input", event)?;
+        if response == br#""input_target_unavailable""# {
+            return Err(InputTargetUnavailable.into());
+        }
+        Ok(())
     }
 
     fn reset(&self, pressed: InputState) {

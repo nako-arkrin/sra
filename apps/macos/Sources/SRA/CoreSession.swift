@@ -366,7 +366,12 @@ final class CoreSession: ObservableObject {
     }
 
     static func windowRejection(_ reason: String) -> String {
-        reason == "screen_recording_denied" ? String(localized: "Host has not authorized Screen Recording.") : reason
+        switch reason {
+        case "screen_recording_denied": return String(localized: "Host has not authorized Screen Recording.")
+        case "input_target_unavailable":
+            return String(localized: "Input was not sent because the Host could not verify the target window.")
+        default: return reason
+        }
     }
 
     private func displayRemoteFrame(_ frame: RemoteFrameInbox.Frame, window: UInt64) {
