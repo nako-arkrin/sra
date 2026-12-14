@@ -32,10 +32,12 @@ protocol HostBackend {
 @MainActor
 final class MacHostBackend: HostBackend {
     private unowned let model: AppModel
+    private let scan: () -> [InstalledApp]
     private var cachedIcons: [String: Data] = [:]
 
-    init(model: AppModel) {
+    init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() }) {
         self.model = model
+        self.scan = scan
     }
 
     func request(_ operation: String, body: Data) async -> Data? {
@@ -44,10 +46,10 @@ final class MacHostBackend: HostBackend {
         case "remote_input_allowed": return Data("false".utf8)
         case "reset_input": return Data()
         case "apps":
-            let snapshot = model.installed
+            let scan = self.scan
             let existingIcons = cachedIcons
             let (catalog, icons) = await Task.detached {
-                Self.catalog(from: snapshot, existingIcons: existingIcons)
+                Self.catalog(from: scan(), existingIcons: existingIcons)
             }.value
             cachedIcons = icons
             return catalog
@@ -56,10 +58,10 @@ final class MacHostBackend: HostBackend {
     }
 
     private nonisolated static func catalog(from snapshot: [InstalledApp], existingIcons: [String: Data]) -> (Data?, [String: Data]) {
-        let apps = snapshot.filter { $0.launchURL != nil }
         var icons: [String: Data] = [:]
         var iconBudget = 512 * 1024
-        let catalog: [[String: Any]] = apps.map { app in
+        let catalog: [[String: Any]] = snapshot.compactMap { app in
+            guard app.launchURL != nil else { return nil }
             var value: [String: Any] = ["app": ["value": app.id], "name": app.name]
             if let icon = existingIcons[app.id] ?? iconData(app.icon), icon.count <= 8192 {
                 icons[app.id] = icon

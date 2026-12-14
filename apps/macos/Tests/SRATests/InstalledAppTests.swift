@@ -55,11 +55,34 @@ final class InstalledAppTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testRequestedHostCatalogIncludesNewInstallWithoutPickerReload() async throws {
+        let root = try makeCatalog()
+        defer { try? files.removeItem(at: root) }
+        let model = AppModel()
+        let host = MacHostBackend(model: model, scan: { InstalledApp.scan(directories: [root]) })
+        let before = await host.request("apps", body: Data())
+        XCTAssertEqual(before, Data("[]".utf8))
+        let bundle = try makeApp("New App", at: root)
+        let expected = try XCTUnwrap(InstalledApp.scan(directories: [root]).first)
+        XCTAssertEqual(expected.url, bundle)
+        let response = await host.request("apps", body: Data())
+        let data = try XCTUnwrap(response)
+        let apps = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        XCTAssertEqual(apps.compactMap { ($0["app"] as? [String: String])?["value"] }, [expected.id])
+        XCTAssertTrue(model.installed.isEmpty)
+    }
+
     private func withCatalog(_ test: (URL) throws -> Void) throws {
-        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
-        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        let root = try makeCatalog()
         defer { try? files.removeItem(at: root) }
         try test(root)
+    }
+
+    private func makeCatalog() throws -> URL {
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        return root
     }
 
     private func makeApp(_ name: String, at root: URL, version: String = "1.0", agent: Bool = false) throws -> URL {
