@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -7,12 +10,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sra_graphics::{Decoder, FrameStatus};
 use sra_protocol::{
-    AppId, AppLaunch, AppList, AudioSubscription, Body, Capability, ClipboardSync, FrameUpdate,
+    AppId, AppLaunch, AppList, AudioSubscription, Body, Capability, ClipboardSync, FileTransfer, FileTransferAction, FileTransferResult, FrameUpdate,
     InputEvent, SessionId, Stream, WindowId, WindowRef,
 };
 use sra_relay::Relay;
 use sra_security::{DeviceId, Identity};
-use sra_session::{Approval, Client, NotPaired, RECONNECT_GRACE, Trust};
+use sra_session::{
+    Approval, Client, MAX_FILE_CHUNK, MAX_FILE_SIZE, NotPaired, RECONNECT_GRACE, Trust,
+    sanitize_filename,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -45,6 +51,21 @@ pub(crate) enum Command {
         text: String,
     },
     Audio { enabled: bool },
+    SendFile {
+        transfer_id: u64,
+        path: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        app: Option<String>,
+        #[serde(default)]
+        window: Option<u64>,
+        #[serde(default)]
+        drop_x: Option<f64>,
+        #[serde(default)]
+        drop_y: Option<f64>,
+        action: String,
+    },
     Disconnect,
 }
 
@@ -208,6 +229,7 @@ impl Node {
         let mut audio_enabled = false;
         let mut window_instances = BTreeMap::new();
         let mut audio_sequences = BTreeMap::new();
+        let mut files_allowed = false;
         let channels = &mut client.channels;
         loop {
             tokio::select! {
@@ -242,6 +264,7 @@ impl Node {
                             }
                         }
                         Body::ClipboardPermission(permission) => clipboard_allowed = permission.allowed,
+                        Body::FilePermission(permission) => files_allowed = permission.allowed,
                         _ => {}
                     }
                 }
@@ -310,6 +333,35 @@ impl Node {
                                 control.send(Body::AudioSubscription(AudioSubscription { enabled })).await?;
                             }
                         }
+                        Command::SendFile {
+                            transfer_id,
+                            path,
+                            name,
+                            app,
+                            window,
+                            drop_x,
+                            drop_y,
+                            action,
+                        } => {
+                            if !files_allowed {
+                                self.file_error(transfer_id, "file_sharing_disabled");
+                            } else if let Err(error) = self
+                                .send_file(
+                                    &mut channels.file.tx,
+                                    transfer_id,
+                                    &path,
+                                    name.as_deref(),
+                                    app,
+                                    window,
+                                    drop_x,
+                                    drop_y,
+                                    &action,
+                                )
+                                .await
+                            {
+                                self.file_error(transfer_id, &error.to_string());
+                            }
+                        }
                         Command::Disconnect => return Ok(()),
                     }
                 }
@@ -327,6 +379,104 @@ impl Node {
                 }
             }
         }
+    }
+
+    fn file_error(&self, transfer_id: u64, error: &str) {
+        let body = Body::FileTransferResult(FileTransferResult {
+            transfer_id,
+            ok: false,
+            error: error.into(),
+            instance: None,
+        });
+        if let Ok(value) = serde_json::to_value(&body) {
+            self.callbacks.event("protocol", value);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_file(
+        &self,
+        tx: &mut sra_transport::Sender,
+        transfer_id: u64,
+        path: &str,
+        name: Option<&str>,
+        app: Option<String>,
+        window: Option<u64>,
+        drop_x: Option<f64>,
+        drop_y: Option<f64>,
+        action: &str,
+    ) -> Result<()> {
+        ensure!(transfer_id != 0, "missing transfer_id");
+        let action = match action {
+            "drop_on_window" => FileTransferAction::DropOnWindow,
+            "open_with_app" => FileTransferAction::OpenWithApp,
+            _ => anyhow::bail!("invalid_file_action"),
+        };
+        let path_ref = Path::new(path);
+        let metadata =
+            std::fs::metadata(path_ref).map_err(|_| anyhow::anyhow!("file_not_readable"))?;
+        ensure!(metadata.is_file(), "not_a_regular_file");
+        let total_size = metadata.len();
+        ensure!(total_size <= MAX_FILE_SIZE, "file_too_large");
+
+        let raw_name = match name {
+            Some(value) if !value.is_empty() => value.to_string(),
+            _ => path_ref
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or_else(|| anyhow::anyhow!("invalid_filename"))?
+                .to_string(),
+        };
+        let filename = sanitize_filename(&raw_name)?;
+
+        let mut file = File::open(path_ref).map_err(|_| anyhow::anyhow!("file_not_readable"))?;
+        let app_id = app.map(|value| AppId { value });
+        let window_id = window.map(|value| WindowId { value });
+
+        if total_size == 0 {
+            tx.send(Body::FileTransfer(FileTransfer {
+                name: filename,
+                offset: 0,
+                data: Vec::new(),
+                complete: true,
+                transfer_id,
+                total_size: 0,
+                app: app_id,
+                window: window_id,
+                drop_x,
+                drop_y,
+                action: action as i32,
+            }))
+            .await?;
+            return Ok(());
+        }
+
+        let mut offset = 0u64;
+        let mut buffer = vec![0u8; MAX_FILE_CHUNK];
+        while offset < total_size {
+            let remaining = (total_size - offset) as usize;
+            let to_read = remaining.min(buffer.len());
+            let read = file.read(&mut buffer[..to_read])?;
+            ensure!(read > 0, "file_changed_during_read");
+            let next_offset = offset + read as u64;
+            let complete = next_offset >= total_size;
+            tx.send(Body::FileTransfer(FileTransfer {
+                name: filename.clone(),
+                offset,
+                data: buffer[..read].to_vec(),
+                complete,
+                transfer_id,
+                total_size,
+                app: app_id.clone(),
+                window: window_id,
+                drop_x,
+                drop_y,
+                action: action as i32,
+            }))
+            .await?;
+            offset = next_offset;
+        }
+        Ok(())
     }
 
     async fn frame(

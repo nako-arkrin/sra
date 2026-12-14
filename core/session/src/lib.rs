@@ -1,4 +1,5 @@
 mod auth;
+mod files;
 mod host;
 mod trust;
 
@@ -15,6 +16,7 @@ use sra_protocol::{
 use sra_security::{DeviceId, Identity};
 use sra_transport::Channels;
 
+pub use files::{MAX_FILE_CHUNK, MAX_FILE_SIZE, sanitize_filename};
 pub use host::Host;
 pub use trust::Trust;
 
@@ -189,6 +191,7 @@ impl Client {
                     Capability::Clipboard,
                     Capability::WindowContext,
                     Capability::Audio,
+                    Capability::Files,
                 ],
             )
             .await?;

@@ -106,6 +106,30 @@ struct RemoteInput: Codable, Equatable {
 
 extension WireID: Equatable where Value: Equatable {}
 
+struct RemoteFileDrop: Codable, Equatable {
+    let window: WireID<UInt64>
+    let paths: [String]
+    let x: Double
+    let y: Double
+
+    static func normalizedPoint(_ point: CGPoint, in rect: CGRect) -> (x: Double, y: Double) {
+        guard rect.width > 0, rect.height > 0 else { return (0.5, 0.5) }
+        let x = min(1.0, max(0.0, Double((point.x - rect.minX) / rect.width)))
+        let y = min(1.0, max(0.0, Double((rect.maxY - point.y) / rect.height)))
+        return (x, y)
+    }
+
+    static func regularFilePaths(from urls: [URL]) -> [String] {
+        urls.compactMap { url in
+            guard url.isFileURL else { return nil }
+            let standardized = url.standardizedFileURL
+            let values = try? standardized.resourceValues(forKeys: [.isRegularFileKey])
+            guard values?.isRegularFile == true else { return nil }
+            return standardized.path
+        }
+    }
+}
+
 struct RemoteSurface: Codable, Identifiable {
     struct Bounds: Codable { let width: Int; let height: Int }
     let window: WireID<UInt64>
@@ -139,9 +163,14 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         didSet { canvas.requestTextContext = requestTextContext }
     }
 
-    init(surface: RemoteSurface, localIME: Bool = false, deliver: @escaping (RemoteInput) -> Void) {
+    init(
+        surface: RemoteSurface,
+        deliver: @escaping (RemoteInput) -> Void,
+        onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
+        localIME: Bool = false
+    ) {
         let size = Self.contentSize(surface.bounds)
-        canvas = RemoteCanvas(id: surface.id, localIME: localIME, deliver: deliver)
+        canvas = RemoteCanvas(id: surface.id, localIME: localIME, onDropFiles: onDropFiles, deliver: deliver)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -231,6 +260,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var caret: RemoteWindowContext.Caret? {
         didSet { if oldValue != caret { updateCaretAnchor() } }
     }
+    let onDropFiles: ((RemoteFileDrop) -> Void)?
     private var buttons: UInt32 = 0
     private var lastClick: TimeInterval = 0
     var imageRect: CGRect {
@@ -242,10 +272,12 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
-    init(id: UInt64, localIME: Bool, deliver: @escaping (RemoteInput) -> Void) {
+    init(id: UInt64, localIME: Bool = false, onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
+         deliver: @escaping (RemoteInput) -> Void) {
         self.id = id
         self.deliver = deliver
         self.localIME = localIME
+        self.onDropFiles = onDropFiles
         super.init(frame: .zero)
         wantsLayer = true
         layer?.contentsGravity = .resizeAspect
@@ -254,6 +286,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         composition.backgroundColor = .textBackgroundColor
         composition.isHidden = true
         addSubview(composition)
+        registerForDraggedTypes([.fileURL])
     }
 
     required init?(coder: NSCoder) { nil }
@@ -451,5 +484,48 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func scrollWheel(with event: NSEvent) {
         move(event)
         send(.init(scroll: .init(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY)), source: event)
+    }
+
+    private func droppedFilePaths(from sender: NSDraggingInfo) -> [String] {
+        let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] ?? []
+        return RemoteFileDrop.regularFilePaths(from: urls)
+    }
+
+    private func setDropHighlight(_ highlighted: Bool) {
+        layer?.borderWidth = highlighted ? 3 : 0
+        layer?.borderColor = highlighted ? NSColor.controlAccentColor.cgColor : nil
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard onDropFiles != nil, !droppedFilePaths(from: sender).isEmpty else { return [] }
+        setDropHighlight(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard onDropFiles != nil, !droppedFilePaths(from: sender).isEmpty else { return [] }
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        setDropHighlight(false)
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        setDropHighlight(false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        setDropHighlight(false)
+        guard let onDropFiles else { return false }
+        let paths = droppedFilePaths(from: sender)
+        guard !paths.isEmpty else { return false }
+        let point = convert(sender.draggingLocation, from: nil)
+        let normalized = RemoteFileDrop.normalizedPoint(point, in: imageRect)
+        onDropFiles(RemoteFileDrop(window: WireID(value: id), paths: paths, x: normalized.x, y: normalized.y))
+        return true
     }
 }
