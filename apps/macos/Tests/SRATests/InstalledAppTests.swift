@@ -56,6 +56,27 @@ final class InstalledAppTests: XCTestCase {
     }
 
     @MainActor
+    func testUnavailableSelectionCanBeIdentifiedAndRemovedAfterRestart() throws {
+        try withCatalog { root in
+            let bundle = try makeApp("Original", at: root)
+            let suite = "SRA-InstalledAppTests-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let original = try XCTUnwrap(InstalledApp.scan(directories: [root]).first)
+            let model = AppModel(defaults: defaults)
+            model.installed = [original]
+            model.selected.insert(original.id)
+            try files.removeItem(at: bundle)
+            let reopened = AppModel(defaults: defaults)
+            XCTAssertEqual(reopened.unavailableSelections.first?.id, original.id)
+            XCTAssertEqual(reopened.unavailableSelections.first?.name, "\(original.name) · \(original.url.path)")
+            reopened.selected.remove(original.id)
+            XCTAssertTrue(reopened.unavailableSelections.isEmpty)
+            XCTAssertTrue(AppModel(defaults: defaults).selected.isEmpty)
+        }
+    }
+
+    @MainActor
     func testRequestedHostCatalogIncludesNewInstallWithoutPickerReload() async throws {
         let root = try makeCatalog()
         defer { try? files.removeItem(at: root) }

@@ -218,6 +218,7 @@ struct SharingPicker: View {
     @Binding var sharing: SharingMode
     @State private var query = ""
     @State private var keyboardRow: String?
+    @State private var showUnavailable = false
     @FocusState private var checklistFocused: Bool
 
     private var filtered: [InstalledApp] {
@@ -271,10 +272,14 @@ struct SharingPicker: View {
                     .frame(height: 181)
                     .background(.background, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
-                    let unavailableCount = InstalledApp.unavailableSelection(model.selected, in: model.installed).count
-                    if unavailableCount > 0 {
-                        Text("\(selectedCount) selected · \(unavailableCount) unavailable")
-                            .font(.caption).foregroundStyle(.secondary)
+                    if !model.unavailableSelections.isEmpty {
+                        HStack {
+                            Text("\(selectedCount) selected · \(model.unavailableSelections.count) unavailable")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Manage Unavailable Apps") { showUnavailable = true }
+                                .buttonStyle(.link)
+                                .popover(isPresented: $showUnavailable) { unavailableList }
+                        }
                     } else if selectedCount == 0 {
                         Text("No apps selected. Paired Macs won’t see any apps.").font(.caption)
                             .foregroundStyle(.secondary)
@@ -290,6 +295,33 @@ struct SharingPicker: View {
             .frame(maxWidth: .infinity, minHeight: 250, maxHeight: 250, alignment: .topLeading)
         }
         .onAppear { model.reloadApps() }
+    }
+
+    private var unavailableList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Unavailable Apps").font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            ScrollView {
+                VStack(alignment: .leading) {
+                    ForEach(model.unavailableSelections, id: \.id) { app in
+                        Toggle(isOn: Binding(get: { model.selected.contains(app.id) }, set: { enabled in
+                            if !enabled {
+                                model.selected.remove(app.id)
+                                if model.unavailableSelections.isEmpty { showUnavailable = false }
+                            }
+                        })) {
+                            Text(app.name)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding()
+        .frame(width: 350, height: 190)
     }
 
     private var appList: some View {
