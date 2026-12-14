@@ -30,6 +30,18 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testLocalTakeoverDragsHeldButtonOffControlBeforeReleasing() throws {
+        let source = try XCTUnwrap(HostLocalInput.makeRemoteSource())
+        let bounds = CGRect(x: 40, y: 70, width: 600, height: 400)
+        let control = CGRect(x: 50, y: 80, width: 90, height: 30)
+        let events = MacHostBackend.mouseCancellationEvents(source: source, buttons: 1,
+                                                            bounds: bounds, windowID: 29)
+        XCTAssertEqual(events.map(\.type), [.leftMouseDragged, .leftMouseUp])
+        XCTAssertTrue(events.allSatisfy { !bounds.contains($0.location) && !control.contains($0.location) })
+        XCTAssertEqual(events.last?.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent), 29)
+    }
+
+    @MainActor
     func testOverlappingAccessibilityWindowsRequireUniqueTitle() {
         let frame = CGRect(x: 20, y: 30, width: 600, height: 400)
         let windows = [("One", frame), ("Two", frame)]
