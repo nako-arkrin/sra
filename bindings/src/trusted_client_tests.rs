@@ -291,7 +291,13 @@ fn saved_session_resumes_on_a_later_connection() -> anyhow::Result<()> {
         let resume = |session: &str| {
             let session = CString::new(session).unwrap();
             let start = || unsafe {
-                sra_start_client_resume(handle, address.as_ptr(), peer.as_ptr(), session.as_ptr())
+                sra_start_client_resume(
+                    handle,
+                    address.as_ptr(),
+                    peer.as_ptr(),
+                    session.as_ptr(),
+                    false,
+                )
             };
             // The previous client task may still be winding down after `disconnected`.
             for _ in 0..100 {
