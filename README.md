@@ -6,10 +6,11 @@ Seamless Remote Applications. Run authorized apps on a remote device in native l
 
 ## macOS developer preview
 
-Requires macOS 14 or later and Swift 5.10 or later. From the repository root:
+Requires macOS 14 or later, Swift 5.10 or later, and a stable Rust toolchain
+that supports edition 2024. From the repository root:
 
 ```sh
-swift test --package-path apps/macos
+bash apps/macos/build-app.sh test
 bash apps/macos/build-app.sh
 open "apps/macos/dist/Seamless Remote Applications.app"
 ```
@@ -26,7 +27,19 @@ The app picker scans system Applications, `/Applications`, and
 already-open window is a separate opt-in per paired device and applies only to
 shared apps. It does not change display, sleep, login, or system security settings.
 
-This preview includes the native launcher, Bonjour browsing, and permission UI.
-The Swift Host and session interfaces are not yet connected to shared-core
-pairing, LAN app listing, or an interactive remote window. It does not yet meet
-Phase 0 acceptance.
+Select a nearby Mac in the Client launcher and click **Pair**. Compare the
+six-digit codes on both Macs, then click **Codes Match** on the Client and
+**Approve Pairing** on the Host. The shared core uses QUIC with pinned TLS 1.3;
+device seeds and trusted peer keys persist in Keychain. Already-paired devices
+reconnect automatically. **Forget Device** in Settings revokes trust.
+
+To test on one Mac, open distinct developer profiles, then choose a Host role
+in one instance and a Client role in the other:
+
+```sh
+app="apps/macos/dist/Seamless Remote Applications.app"
+open -n "$app" --args --sra-profile Demo-Host
+open -n "$app" --args --sra-profile Demo-Client
+```
+
+The preview does not yet deliver LAN app catalogs or interactive remote windows.

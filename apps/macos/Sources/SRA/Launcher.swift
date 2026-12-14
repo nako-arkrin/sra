@@ -3,6 +3,7 @@ import SwiftUI
 
 struct Launcher: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var core: CoreSession
     let role: DeviceRole
     @State private var selection: String? = ""
     @State private var query = ""
@@ -21,11 +22,11 @@ struct Launcher: View {
                     Label("All Applications", systemImage: "square.grid.2x2").tag("")
                 }
                 Section("Nearby Macs") {
-                    ForEach(model.devices) { device in
-                        Label(device.name, systemImage: "desktopcomputer")
+                    ForEach(core.devices) { device in
+                        Label(device.name, systemImage: core.connected == device.id ? "desktopcomputer.and.arrow.down" : "desktopcomputer")
                             .tag(device.id)
                     }
-                    if model.devices.isEmpty {
+                    if core.devices.isEmpty {
                         Text("No Macs found").foregroundStyle(.secondary)
                     }
                 }
@@ -56,6 +57,16 @@ struct Launcher: View {
                 if !role.connects {
                     empty("This Mac is a Host", icon: "macmini",
                           detail: "To open apps from another Mac, change this Mac’s role in Settings.")
+                } else if let device = core.devices.first(where: { $0.id == selection }),
+                          !core.paired.contains(where: { $0.id == device.id }) {
+                    ContentUnavailableView {
+                        Label(device.name, systemImage: "desktopcomputer")
+                    } description: {
+                        Text("Compare the six-digit code on both Macs to pair them.")
+                    } actions: {
+                        Button("Pair") { core.pair(device) }
+                            .buttonStyle(.borderedProminent)
+                    }
                 } else if apps.isEmpty {
                     if !query.isEmpty {
                         ContentUnavailableView.search(text: query)
@@ -89,6 +100,39 @@ struct Launcher: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .searchable(text: $query, placement: .toolbar, prompt: "Search Applications")
+        }
+        .sheet(item: Binding(get: { core.prompt }, set: { value in
+            if value == nil { core.answer(false) }
+        })) { prompt in
+            VStack(spacing: 15) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 36, weight: .light))
+                    .foregroundStyle(Color.accentColor)
+                Text("Pair with \(prompt.device)").font(.title2.bold())
+                Text("Verify that the same code appears on both Macs before continuing.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Text(prompt.code)
+                    .font(.system(size: 40, weight: .medium, design: .monospaced))
+                    .tracking(5)
+                    .privacySensitive()
+                HStack {
+                    Button("Cancel", role: .cancel) { core.answer(false) }
+                        .keyboardShortcut(.cancelAction)
+                    Button(prompt.host ? "Approve Pairing" : "Codes Match") { core.answer(true) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            .frame(width: 390)
+            .padding(30)
+            .interactiveDismissDisabled()
+        }
+        .alert("Connection Issue", isPresented: Binding(get: { core.error != nil }, set: { presented in
+            if !presented { core.error = nil }
+        })) {
+            Button("OK") { core.error = nil }
+        } message: {
+            Text(core.error ?? "")
         }
     }
 

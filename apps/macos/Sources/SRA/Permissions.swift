@@ -5,7 +5,7 @@ import SwiftUI
 
 @MainActor
 final class Permissions: ObservableObject {
-    static let serviceType = "_sra._tcp"
+    static let serviceType = "_sra._udp"
 
     enum NetworkStatus {
         case unchecked, checking, available, blocked, unavailable
@@ -25,7 +25,7 @@ final class Permissions: ObservableObject {
         browser?.stateUpdateHandler = nil
         browser?.cancel()
         network = .checking
-        let browser = NWBrowser(for: .bonjour(type: Self.serviceType, domain: nil), using: .tcp)
+        let browser = NWBrowser(for: .bonjour(type: Self.serviceType, domain: nil), using: .udp)
         self.browser = browser
         browser.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
