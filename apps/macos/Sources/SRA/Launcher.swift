@@ -139,7 +139,7 @@ struct Launcher: View {
                 }
                 .padding(24)
                 .toolbar {
-                    if core.connected != nil && !core.applications.isEmpty {
+                    if CoreSession.experimentalRemoteWindows && core.connected != nil && !core.applications.isEmpty {
                         ToolbarItem {
                             Button { pickFileForRemoteApp() } label: {
                                 Label("Open File…", systemImage: "doc.badge.arrow.up")
@@ -214,22 +214,20 @@ struct Launcher: View {
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14)], spacing: 14) {
                             ForEach(apps) { app in
-                                Group {
-                                    if CoreSession.experimentalRemoteWindows {
-                                        Button { core.launch(app) } label: { applicationCard(app) }
-                                            .buttonStyle(.plain)
-                                    } else {
-                                        applicationCard(app)
-                                    }
-                                }
-                                .contextMenu {
-                                    Button("Open File with \(app.name)…") {
-                                        pickFile(for: app)
-                                    }
-                                    .disabled(!core.filesAllowed)
-                                }
-                                .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                                    handleDrop(providers: providers, onto: app)
+                                if CoreSession.experimentalRemoteWindows {
+                                    Button { core.launch(app) } label: { applicationCard(app) }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            Button("Open File with \(app.name)…") {
+                                                pickFile(for: app)
+                                            }
+                                            .disabled(!core.filesAllowed)
+                                        }
+                                        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                                            handleDrop(providers: providers, onto: app)
+                                        }
+                                } else {
+                                    applicationCard(app)
                                 }
                             }
                         }
