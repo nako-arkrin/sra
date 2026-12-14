@@ -73,6 +73,7 @@ final class CoreSession: ObservableObject {
     private var role: DeviceRole?
     private var timer: Task<Void, Never>?
     private var promptQueue: [PairingPrompt] = []
+    private var approvedHostPeers: [String: ContinuousClock.Instant] = [:]
 
     init(profile: String, name: String, defaults: UserDefaults) {
         self.profile = profile
@@ -181,7 +182,10 @@ final class CoreSession: ObservableObject {
 
     func answer(_ approved: Bool) {
         guard let handle, let prompt else { return }
-        if approved && prompt.host { updateHostPolicy(for: prompt.peer) }
+        if approved && prompt.host {
+            approvedHostPeers[prompt.peer] = .now.advanced(by: .seconds(30))
+            updateHostPolicy(for: prompt.peer)
+        }
         self.prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
         if sra_pair_approve(handle, prompt.id, approved) != 0 {
             error = CoreError.failed.localizedDescription
@@ -189,7 +193,10 @@ final class CoreSession: ObservableObject {
     }
 
     func updateHostPolicies() {
-        for peer in paired { updateHostPolicy(for: peer.id) }
+        approvedHostPeers = approvedHostPeers.filter { $0.value > .now }
+        for peer in Set(paired.map(\.id)).union(approvedHostPeers.keys) {
+            updateHostPolicy(for: peer)
+        }
     }
 
     private func updateHostPolicy(for peer: String) {
@@ -209,6 +216,7 @@ final class CoreSession: ObservableObject {
             return
         }
         automaticHosts.forget(device.id)
+        approvedHostPeers.removeValue(forKey: device.id)
         if connected == device.id || connecting == device.id {
             disconnect(pauseAutomaticConnections: false)
         }
@@ -327,6 +335,8 @@ final class CoreSession: ObservableObject {
     private func publishPaired() {
         paired = (trust?.trustedIDs ?? []).map { RemoteDevice(id: $0, name: displayName($0)) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        updateHostPolicies()
+        for peer in paired { approvedHostPeers.removeValue(forKey: peer.id) }
     }
 
     private func stop() {
@@ -349,6 +359,7 @@ final class CoreSession: ObservableObject {
         trust = nil
         prompt = nil
         promptQueue = []
+        approvedHostPeers = [:]
         applications = []
         hostBackend = nil
         connected = nil
