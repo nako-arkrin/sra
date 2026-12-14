@@ -68,6 +68,7 @@ final class CoreSession: ObservableObject {
     @Published private(set) var connected: String?
     @Published private(set) var disconnecting = false
     @Published private(set) var applications: [RemoteApp] = []
+    @Published private(set) var remoteInputPaused = false
     @Published var error: String?
 
     private let profile: String
@@ -360,7 +361,11 @@ final class CoreSession: ObservableObject {
             }
         } else if let rejection = payload["RequestRejected"] as? [String: Any],
                   let reason = rejection["reason"] as? String, !reason.isEmpty {
-            error = Self.windowRejection(reason)
+            switch reason {
+            case "local_input_active": remoteInputPaused = true
+            case "local_input_resumed": remoteInputPaused = false
+            default: error = Self.windowRejection(reason)
+            }
         }
         #endif
     }
@@ -449,6 +454,7 @@ final class CoreSession: ObservableObject {
     #endif
 
     private func closeRemoteWindows() {
+        remoteInputPaused = false
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         pendingWindows.removeAll()
         windowSurfaces.removeAll()

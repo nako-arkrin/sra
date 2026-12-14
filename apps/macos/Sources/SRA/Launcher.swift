@@ -152,6 +152,13 @@ struct Launcher: View {
                     .padding(.bottom, 12)
                 }
 
+                if core.remoteInputPaused {
+                    Label("The Host is in use locally. Remote input is paused.", systemImage: "pause.circle")
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 12)
+                }
+
                 if permissions.network == .blocked {
                     discoveryState("Local Network Access Is Blocked", icon: "network.slash",
                                    detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")

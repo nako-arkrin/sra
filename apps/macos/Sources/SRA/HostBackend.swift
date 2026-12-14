@@ -3,6 +3,23 @@ import ApplicationServices
 import Darwin
 import ScreenCaptureKit
 
+enum HostLocalInput {
+    static let eventTypes: [CGEventType] = [
+        .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
+        .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+        .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+        .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+    ]
+
+    static func isActive(secondsSince: (CGEventSourceStateID, CGEventType) -> TimeInterval = {
+        CGEventSource.secondsSinceLastEventType($0, eventType: $1)
+    }) -> Bool {
+        eventTypes.contains { secondsSince(.hidSystemState, $0) < 3 }
+    }
+
+    static func makeRemoteSource() -> CGEventSource? { CGEventSource(stateID: .privateState) }
+}
+
 @MainActor
 final class MacHostBackend {
     private unowned let model: AppModel
@@ -20,6 +37,7 @@ final class MacHostBackend {
     private var buttons: UInt32 = 0
     private var keys: Set<CGKeyCode> = []
     private var pointer = CGPoint.zero
+    private let remoteEventSource = HostLocalInput.makeRemoteSource()
 
     private struct Surface {
         let id: UInt64
@@ -50,7 +68,9 @@ final class MacHostBackend {
         }
         switch operation {
         case "capabilities": return Data(#"["Qoi","Lz4","Input"]"#.utf8)
-        case "remote_input_allowed": return Data((AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
+        case "remote_input_allowed":
+            return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
+        case "local_input_active": return Data((HostLocalInput.isActive() ? "true" : "false").utf8)
         case "windows": return await listWindows()
         case "launch": return await launch(body)
         case "capture": return await capture(body)
@@ -214,7 +234,7 @@ final class MacHostBackend {
     }
 
     private func inject(_ body: Data) -> Data {
-        guard AXIsProcessTrusted(), screenRecordingAllowed(),
+        guard !stopped, let remoteEventSource, AXIsProcessTrusted(), screenRecordingAllowed(),
               let input = try? JSONDecoder().decode(RemoteInput.self, from: body),
               let surface = windows[input.window.value], model.policy.shares(surface.app.id),
               surface.app.launchURL != nil,
@@ -223,6 +243,8 @@ final class MacHostBackend {
               launchDate == processes[surface.pid]?.launchDate else { return Data() }
         let pid = surface.pid
         let app = AXUIElementCreateApplication(pid)
+        let localActivity = Data(#""local_input_active""#.utf8)
+        guard !HostLocalInput.isActive() else { return localActivity }
         let unresolved = Data(#""input_target_unavailable""#.utf8)
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
         guard let target = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved }
@@ -235,6 +257,7 @@ final class MacHostBackend {
             guard let point = input.event.pointer, point.beginsPress(previous: previous) else {
                 return hover ? Data() : unresolved
             }
+            guard !HostLocalInput.isActive() else { return localActivity }
             guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return unresolved }
             _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
             _ = process.activate(options: [])
@@ -245,10 +268,11 @@ final class MacHostBackend {
             inputWindow = target
         }
         guard isFocused(target, in: app) else { return unresolved }
+        guard !HostLocalInput.isActive() else { return localActivity }
         let flags = RemoteInput.flags(input.modifiers)
         if let key = input.event.key, let code = RemoteInput.keyCode(for: key.usage),
            !(flags.contains(.maskCommand) && [UInt32(0x2b), 0x14, 0x0b].contains(key.usage)) {
-            let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: key.pressed)
+            let event = CGEvent(keyboardEventSource: remoteEventSource, virtualKey: code, keyDown: key.pressed)
             event?.flags = flags
             event?.postToPid(pid)
             if key.pressed { keys.insert(code) } else { keys.remove(code) }
@@ -260,7 +284,7 @@ final class MacHostBackend {
                 (UInt32(1), CGMouseButton.left, CGEventType.leftMouseDown, CGEventType.leftMouseUp),
                 (UInt32(2), .right, .rightMouseDown, .rightMouseUp)
             ] where (buttons ^ point.buttons) & bit != 0 {
-                let event = CGEvent(mouseEventSource: nil, mouseType: (point.buttons & bit != 0) ? down : up,
+                let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: (point.buttons & bit != 0) ? down : up,
                                     mouseCursorPosition: pointer, mouseButton: button)
                 event?.flags = flags
                 event?.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, point.clickCount ?? 1)))
@@ -268,14 +292,14 @@ final class MacHostBackend {
             }
             if buttons == point.buttons {
                 let type: CGEventType = buttons & 1 != 0 ? .leftMouseDragged : buttons & 2 != 0 ? .rightMouseDragged : .mouseMoved
-                let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pointer,
+                let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: type, mouseCursorPosition: pointer,
                                     mouseButton: buttons & 2 != 0 ? .right : .left)
                 event?.flags = flags
                 event?.postToPid(pid)
             }
             buttons = point.buttons
         } else if let scroll = input.event.scroll {
-            let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+            let event = CGEvent(scrollWheelEvent2Source: remoteEventSource, units: .pixel, wheelCount: 2,
                                 wheel1: Int32(max(-120, min(120, scroll.dy))),
                                 wheel2: Int32(max(-120, min(120, scroll.dx))), wheel3: 0)
             event?.location = pointer
@@ -287,10 +311,10 @@ final class MacHostBackend {
 
     private func releaseInput() {
         defer { keys.removeAll(); buttons = 0; inputTarget = nil; inputWindow = nil }
-        guard let target = inputTarget, AXIsProcessTrusted(),
+        guard let target = inputTarget, let remoteEventSource, AXIsProcessTrusted(),
               NSRunningApplication(processIdentifier: target.pid)?.launchDate == target.launchDate else { return }
         for key in keys {
-            CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)?.postToPid(target.pid)
+            CGEvent(keyboardEventSource: remoteEventSource, virtualKey: key, keyDown: false)?.postToPid(target.pid)
         }
         if buttons & 1 != 0 {
             postMouseRelease(.leftMouseUp, button: .left, pid: target.pid, windowID: target.windowID)
@@ -301,7 +325,8 @@ final class MacHostBackend {
     }
 
     private func postMouseRelease(_ type: CGEventType, button: CGMouseButton, pid: pid_t, windowID: CGWindowID) {
-        let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pointer, mouseButton: button)
+        guard let remoteEventSource else { return }
+        let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: type, mouseCursorPosition: pointer, mouseButton: button)
         event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
         event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
         event?.postToPid(pid)

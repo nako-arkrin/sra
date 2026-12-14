@@ -288,16 +288,72 @@ async fn scenario() -> Result<()> {
     assert_eq!(rejected.reason, "input_target_unavailable");
     assert!(platform.inputs().is_empty());
     platform.set_input_target_unavailable(false);
-    platform.set_local_input(true);
+    let held = InputEvent {
+        event: Some(input_event::Event::Key(Key {
+            usage: 5,
+            pressed: true,
+        })),
+        ..event.clone()
+    };
     client
         .channels
         .input
         .tx
-        .send(Body::InputEvent(event.clone()))
+        .send(Body::InputEvent(held.clone()))
+        .await?;
+    tokio::time::timeout(WAIT, async {
+        while platform.inputs().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    platform.take_resets();
+    platform.set_local_input(true);
+    let Body::RequestRejected(paused) =
+        until(&mut client, |body| matches!(body, Body::RequestRejected(_))).await?
+    else {
+        unreachable!()
+    };
+    assert_eq!(paused.reason, "local_input_active");
+    assert!(
+        platform
+            .take_resets()
+            .iter()
+            .any(|reset| reset.keys.contains(&5))
+    );
+    client
+        .channels
+        .input
+        .tx
+        .send(Body::InputEvent(held.clone()))
         .await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(platform.inputs().is_empty());
+    assert_eq!(platform.inputs(), [held.clone()]);
     platform.set_local_input(false);
+    let Body::RequestRejected(resumed) =
+        until(&mut client, |body| matches!(body, Body::RequestRejected(_))).await?
+    else {
+        unreachable!()
+    };
+    assert_eq!(resumed.reason, "local_input_resumed");
+    client
+        .channels
+        .input
+        .tx
+        .send(Body::InputEvent(held.clone()))
+        .await?;
+    client
+        .channels
+        .input
+        .tx
+        .send(Body::InputEvent(InputEvent {
+            event: Some(input_event::Event::Key(Key {
+                usage: 5,
+                pressed: false,
+            })),
+            ..held.clone()
+        }))
+        .await?;
     client
         .channels
         .input
@@ -311,12 +367,12 @@ async fn scenario() -> Result<()> {
         .send(Body::InputEvent(event.clone()))
         .await?;
     tokio::time::timeout(WAIT, async {
-        while platform.inputs().is_empty() {
+        while platform.inputs().len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await?;
-    assert_eq!(platform.inputs(), [event]);
+    assert_eq!(platform.inputs(), [held, event]);
 
     let clip = ClipboardSync {
         mime: "text/plain".into(),

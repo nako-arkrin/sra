@@ -191,6 +191,8 @@ impl Host {
             input: InputState::default(),
             pointer_buttons: BTreeMap::new(),
             interrupted_buttons: 0,
+            local_input_paused: false,
+            suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
             clipboard_enabled: false,
             frames,
@@ -307,6 +309,8 @@ struct Runtime<'a> {
     input: InputState,
     pointer_buttons: BTreeMap<u64, u32>,
     interrupted_buttons: u32,
+    local_input_paused: bool,
+    suppressed_keys: BTreeSet<u32>,
     last_clipboard: Option<ClipboardSync>,
     clipboard_enabled: bool,
     frames: mpsc::Sender<PendingFrame>,
@@ -352,17 +356,36 @@ impl Runtime<'_> {
                     let policy = self.policy()?;
                     let Body::InputEvent(event) = message? else { anyhow::bail!("not an input event"); };
                     sra_input::validate(&event)?;
+                    let allowed = self.input_cap && self.host.platform.remote_input_allowed();
+                    let local = allowed && self.host.platform.local_input_active();
+                    self.set_local_input_pause(local, &mut control.tx).await?;
+                    if local {
+                        self.drop_paused_input(&event);
+                        continue;
+                    }
+                    if let Some(input_event::Event::Key(key)) = &event.event
+                        && self.suppressed_keys.contains(&key.usage)
+                    {
+                        if !key.pressed {
+                            self.suppressed_keys.remove(&key.usage);
+                        }
+                        continue;
+                    }
                     if self.ignore_interrupted_drag(&event) {
                         continue;
                     }
                     if self.handle_blocked_pointer(&event) {
                         continue;
                     }
-                    if self.input_cap && self.host.platform.remote_input_allowed()
+                    if allowed
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
                         match self.host.platform.inject(&event) {
                             Ok(()) => self.record_input(&event),
+                            Err(error) if error.is::<sra_platform_api::LocalInputActive>() => {
+                                self.set_local_input_pause(true, &mut control.tx).await?;
+                                self.drop_paused_input(&event);
+                            }
                             Err(error) if error.is::<sra_platform_api::InputTargetUnavailable>() => {
                                 self.release_input();
                                 if let Some(input_event::Event::Pointer(pointer)) = &event.event {
@@ -391,7 +414,9 @@ impl Runtime<'_> {
                 }
                 _ = ticks.tick() => {
                     let policy = self.policy()?;
-                    if !self.host.platform.remote_input_allowed() {
+                    let allowed = self.input_cap && self.host.platform.remote_input_allowed();
+                    self.set_local_input_pause(allowed && self.host.platform.local_input_active(), &mut control.tx).await?;
+                    if !allowed {
                         self.release_input();
                     }
                     self.sync_windows(&policy, &mut control.tx).await?;
@@ -400,6 +425,41 @@ impl Runtime<'_> {
                     self.sync_clipboard(&mut clipboard.tx).await?;
                 }
             }
+        }
+    }
+
+    async fn set_local_input_pause(&mut self, paused: bool, tx: &mut Sender) -> Result<()> {
+        if self.local_input_paused != paused {
+            if paused {
+                self.suppressed_keys.extend(&self.input.keys);
+                self.release_input();
+            }
+            self.local_input_paused = paused;
+            reject(
+                tx,
+                if paused {
+                    "local_input_active"
+                } else {
+                    "local_input_resumed"
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn drop_paused_input(&mut self, event: &sra_protocol::InputEvent) {
+        match &event.event {
+            Some(input_event::Event::Key(key)) if key.pressed => {
+                self.suppressed_keys.insert(key.usage);
+            }
+            Some(input_event::Event::Key(key)) => {
+                self.suppressed_keys.remove(&key.usage);
+            }
+            Some(input_event::Event::Pointer(pointer)) => {
+                self.interrupted_buttons = pointer.buttons
+            }
+            _ => {}
         }
     }
 
@@ -913,6 +973,8 @@ mod tests {
             input: InputState::default(),
             pointer_buttons: BTreeMap::new(),
             interrupted_buttons: 0,
+            local_input_paused: false,
+            suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
             clipboard_enabled: false,
             frames,

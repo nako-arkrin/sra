@@ -30,6 +30,7 @@
 "Screen Recording" = "屏幕录制";
 "Host has not authorized Screen Recording." = "Host 未授权屏幕录制";
 "Input was not sent because the Host could not verify the target window." = "主机无法确认目标窗口，未发送输入。";
+"The Host is in use locally. Remote input is paused." = "主机正在本地使用，远程输入已暂停。";
 "Experimental remote windows" = "实验性远程窗口";
 "Try opening a shared app after pairing. Remote windows are not yet verified end to end." = "配对后可尝试打开共享应用。远程窗口尚未通过端到端实测。";
 "Advanced" = "高级";

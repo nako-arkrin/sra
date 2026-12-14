@@ -7,8 +7,8 @@ use sra_graphics::Image;
 use sra_input::InputState;
 use sra_platform_api::{
     AppDiscovery, AppLauncher, ClipboardProvider, InputInjector, InputTargetUnavailable,
-    LaunchResult, ManagedWindow, PermissionManager, ScreenRecordingDenied, WindowCapture,
-    WindowManager,
+    LaunchResult, LocalInputActive, ManagedWindow, PermissionManager, ScreenRecordingDenied,
+    WindowCapture, WindowManager,
 };
 use sra_protocol::{App, AppId, Capability, ClipboardSync, InputEvent};
 
@@ -127,6 +127,9 @@ impl InputInjector for NativePlatform {
         if response == br#""input_target_unavailable""# {
             return Err(InputTargetUnavailable.into());
         }
+        if response == br#""local_input_active""# {
+            return Err(LocalInputActive.into());
+        }
         Ok(())
     }
 
@@ -152,5 +155,9 @@ impl PermissionManager for NativePlatform {
 
     fn remote_input_allowed(&self) -> bool {
         self.json("remote_input_allowed", &()).unwrap_or(false)
+    }
+
+    fn local_input_active(&self) -> bool {
+        self.json("local_input_active", &()).unwrap_or(false)
     }
 }
