@@ -14,5 +14,15 @@
     <string>Discover and connect to Macs running Seamless Remote Applications on your local network.</string>
     <key>NSBonjourServices</key>
     <array><string>_sra._udp</string></array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Remote File</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array><string>public.data</string></array>
+        </dict>
+    </array>
 </dict>
 </plist>

@@ -90,7 +90,7 @@ impl ServerCertVerifier for PinnedServer {
 fn transport() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config
-        .max_concurrent_bidi_streams(4u32.into())
+        .max_concurrent_bidi_streams(5u32.into())
         .max_concurrent_uni_streams(0u32.into())
         .datagram_receive_buffer_size(Some(16 * 1024))
         .datagram_send_buffer_size(16 * 1024)
@@ -153,13 +153,15 @@ pub enum Channel {
     Input = 1,
     Graphics = 2,
     Clipboard = 3,
+    File = 4,
 }
 
-const CHANNELS: [Channel; 4] = [
+const CHANNELS: [Channel; 5] = [
     Channel::Control,
     Channel::Input,
     Channel::Graphics,
     Channel::Clipboard,
+    Channel::File,
 ];
 
 pub struct Sender {
@@ -234,6 +236,7 @@ impl Stream {
             Channel::Clipboard => (10, 2 * 1024 * 1024),
             Channel::Graphics if host => (0, 0),
             Channel::Graphics => (0, sra_protocol::MAX_MESSAGE),
+            Channel::File => (-10, 2 * 1024 * 1024),
         };
         tx.set_priority(priority)?;
         Ok(Self {
@@ -259,11 +262,12 @@ pub struct Channels {
     pub input: Stream,
     pub graphics: Stream,
     pub clipboard: Stream,
+    pub file: Stream,
 }
 
 impl Channels {
     pub async fn establish(connection: &Connection, host: bool) -> Result<Self> {
-        let mut streams = [None, None, None, None];
+        let mut streams = [None, None, None, None, None];
         for channel in CHANNELS {
             if host {
                 let (tx, mut rx) = connection.accept_bi().await?;
@@ -281,7 +285,14 @@ impl Channels {
                 streams[channel as usize] = Some(Stream::new(tx, rx, channel, false)?);
             }
         }
-        let [Some(control), Some(input), Some(graphics), Some(clipboard)] = streams else {
+        let [
+            Some(control),
+            Some(input),
+            Some(graphics),
+            Some(clipboard),
+            Some(file),
+        ] = streams
+        else {
             unreachable!("all channels established")
         };
         Ok(Self {
@@ -289,6 +300,7 @@ impl Channels {
             input,
             graphics,
             clipboard,
+            file,
         })
     }
 }

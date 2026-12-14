@@ -23,6 +23,8 @@ enum HostLocalInput {
 
 @MainActor
 final class MacHostBackend {
+    typealias FileOpener = (URL, URL, Bool) async -> NSRunningApplication?
+
     private unowned let model: AppModel
     private let scan: () -> [InstalledApp]
     private let screenRecordingAllowed: () -> Bool
@@ -30,6 +32,7 @@ final class MacHostBackend {
     private let audioEnabled: () -> Bool
     private var audioDisplays: [SCDisplay] = []
     private var audioStreams: [UInt64: AppAudioCapture] = [:]
+    private let fileOpener: FileOpener?
     private var stopped = false
     private var cachedIcons: [String: Data] = [:]
     private var catalogApps: [InstalledApp]?
@@ -54,12 +57,14 @@ final class MacHostBackend {
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
          screenRecordingAllowed: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
          audioEnabled: @escaping () -> Bool = { false },
-         peerIsTrusted: @escaping (String) -> Bool = { _ in false }) {
+         peerIsTrusted: @escaping (String) -> Bool = { _ in false },
+         fileOpener: FileOpener? = nil) {
         self.model = model
         self.scan = scan
         self.screenRecordingAllowed = screenRecordingAllowed
         self.peerIsTrusted = peerIsTrusted
         self.audioEnabled = audioEnabled
+        self.fileOpener = fileOpener
     }
 
     func request(_ operation: String, body: Data) async -> Data? {
@@ -74,13 +79,14 @@ final class MacHostBackend {
         }
         switch operation {
         case "capabilities":
-            return Data((screenRecordingAllowed() ? #"["Qoi","Lz4","Input","WindowContext","Audio"]"# : #"["Qoi","Lz4","Input","WindowContext"]"#).utf8)
+            return Data((screenRecordingAllowed() ? #"["Qoi","Lz4","Input","WindowContext","Files","Audio"]"# : #"["Qoi","Lz4","Input","WindowContext","Files"]"#).utf8)
         case "audio": return audioBlocks(body)
         case "remote_input_allowed":
             return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
         case "local_input_active": return Data((HostLocalInput.isActive() ? "true" : "false").utf8)
         case "windows": return await listWindows()
         case "launch": return await launch(body)
+        case "open_file": return await openFile(body)
         case "capture": return await capture(body)
         case "input": return inject(body)
         case "window_context": return windowContext(body)
@@ -173,6 +179,12 @@ final class MacHostBackend {
         let catalog: [[String: Any]] = snapshot.compactMap { app in
             guard app.launchURL != nil else { return nil }
             var value: [String: Any] = ["app": ["value": app.id], "name": app.name]
+            if !app.fileExtensions.isEmpty {
+                value["file_extensions"] = app.fileExtensions
+            }
+            if !app.contentTypes.isEmpty {
+                value["content_types"] = app.contentTypes
+            }
             if let icon = existingIcons[app.id] ?? iconData(app.icon), icon.count <= 8192 {
                 icons[app.id] = icon
                 if icon.count <= iconBudget {
@@ -209,8 +221,86 @@ final class MacHostBackend {
         return try? JSONSerialization.data(withJSONObject: ["instance": instance, "new_instance": true, "created_windows": []])
     }
 
+    func openFile(_ body: Data) async -> Data? {
+        struct OpenFile: Decodable {
+            let transfer_id: UInt64
+            let name: String
+            let path: String
+            let app: String
+            let window: UInt64?
+            let drop_x: Double?
+            let drop_y: Double?
+            let action: String
+            let peer: String
+        }
+        guard let payload = try? JSONDecoder().decode(OpenFile.self, from: body),
+              canOpenFile(payload.app, for: payload.peer) else { return nil }
+        guard screenRecordingAllowed() else { return Data(#""screen_recording_denied""#.utf8) }
+        guard let fileURL = validatedStagedFileURL(payload.path),
+              let app = catalogApp(id: payload.app),
+              let appURL = app.launchURL else { return nil }
+
+        let targetSurface = payload.action == "drop_on_window"
+            ? payload.window.flatMap { windows[$0] }.flatMap { $0.app.id == app.id ? $0 : nil }
+            : nil
+        let createsNewInstance = targetSurface == nil
+
+        let process: NSRunningApplication?
+        if let fileOpener {
+            process = await fileOpener(fileURL, appURL, createsNewInstance)
+        } else {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = false
+            configuration.createsNewApplicationInstance = createsNewInstance
+            configuration.promptsUserIfNeeded = false
+            process = try? await NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: configuration)
+        }
+
+        if let targetSurface {
+            guard canOpenFile(app.id, for: payload.peer) else { return nil }
+            return try? JSONSerialization.data(withJSONObject: [
+                "instance": targetSurface.instance,
+                "new_instance": false,
+                "created_windows": [],
+            ])
+        }
+
+        guard let process,
+              process.bundleIdentifier == app.bundleID,
+              process.bundleURL?.resolvingSymlinksInPath() == appURL,
+              let instance = instanceID(for: process) else { return nil }
+        guard canOpenFile(app.id, for: payload.peer) else {
+            process.terminate()
+            return nil
+        }
+        return try? JSONSerialization.data(withJSONObject: [
+            "instance": instance,
+            "new_instance": true,
+            "created_windows": [],
+        ])
+    }
+
+    private func validatedStagedFileURL(_ rawPath: String) -> URL? {
+        let stagingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sra-file-transfers")
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let fileURL = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = stagingRoot.path.hasSuffix("/") ? stagingRoot.path : stagingRoot.path + "/"
+        guard fileURL.path.hasPrefix(rootPrefix),
+              let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else {
+            return nil
+        }
+        return fileURL
+    }
+
     private func canLaunch(_ app: String, for peer: String) -> Bool {
         !stopped && peerIsTrusted(peer) && model.policy.shares(app)
+    }
+
+    private func canOpenFile(_ app: String, for peer: String) -> Bool {
+        canLaunch(app, for: peer) && model.policy.allowsFiles(for: peer)
     }
 
     func catalogApp(id: String) -> InstalledApp? {

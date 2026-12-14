@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use sra_graphics::Image;
 use sra_input::InputState;
 use sra_platform_api::{
-    AppDiscovery, AppLauncher, AudioCapture, ClipboardProvider, InputInjector,
+    AppDiscovery, AppLauncher, AudioCapture, ClipboardProvider, FileHandler, IncomingFile, InputInjector,
     InputTargetUnavailable, LaunchResult, LocalInputActive, ManagedWindow, PermissionManager,
     ScreenRecordingDenied, WindowCapture, WindowManager,
 };
@@ -198,6 +198,28 @@ impl AudioCapture for NativePlatform {
     }
 }
 
+impl FileHandler for NativePlatform {
+    fn open_file(&self, file: &IncomingFile, peer: &[u8; 32]) -> Result<LaunchResult> {
+        let bytes = self.request(
+            "open_file",
+            &serde_json::json!({
+                "transfer_id": file.transfer_id,
+                "name": file.name,
+                "path": file.path,
+                "app": file.app.value,
+                "window": file.window,
+                "drop_x": file.drop_x,
+                "drop_y": file.drop_y,
+                "action": file.action,
+                "peer": hex::encode(peer),
+            }),
+        )?;
+        if bytes == br#""screen_recording_denied""# {
+            return Err(ScreenRecordingDenied.into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
 impl PermissionManager for NativePlatform {
     fn capabilities(&self) -> Vec<Capability> {
         self.json("capabilities", &()).unwrap_or_default()

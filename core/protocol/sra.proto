@@ -32,7 +32,13 @@ enum Capability {
   AUDIO = 6; FILES = 7; VIRTUAL_DISPLAY = 8; HARDWARE_VIDEO = 9;
   WINDOW_CONTEXT = 10;
 }
-message App { AppId app = 1; string name = 2; bytes icon_png = 3; }
+message App {
+  AppId app = 1;
+  string name = 2;
+  bytes icon_png = 3;
+  repeated string file_extensions = 4;
+  repeated string content_types = 5;
+}
 message AppList { bool response = 1; repeated App apps = 2; }
 message AppLaunch { AppId app = 1; }
 message AppInstance { AppInstanceId instance = 1; }
@@ -88,8 +94,30 @@ message AudioBlock {
   uint64 sequence = 2;
   bytes pcm = 3;
 }
+message FilePermission { bool allowed = 1; }
+enum FileTransferAction {
+  FILE_TRANSFER_ACTION_UNSPECIFIED = 0;
+  DROP_ON_WINDOW = 1;
+  OPEN_WITH_APP = 2;
+}
 message FileTransfer {
-  string name = 1; uint64 offset = 2; bytes data = 3; bool complete = 4;
+  string name = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool complete = 4;
+  uint64 transfer_id = 5;
+  uint64 total_size = 6;
+  AppId app = 7;
+  WindowId window = 8;
+  optional double drop_x = 9;
+  optional double drop_y = 10;
+  FileTransferAction action = 11;
+}
+message FileTransferResult {
+  uint64 transfer_id = 1;
+  bool ok = 2;
+  string error = 3;
+  AppInstanceId instance = 4;
 }
 message RequestRejected { string reason = 1; }
 
@@ -128,10 +156,12 @@ message Envelope {
     ClipboardSync clipboard_sync = 52;
     FileTransfer file_transfer = 53;
     ClipboardPermission clipboard_permission = 54;
-    AudioSubscription audio_subscription = 55;
-    AudioBlock audio_block = 56;
+    AudioSubscription audio_subscription = 58;
+    AudioBlock audio_block = 59;
     WindowRef window_context_request = 60;
     WindowContext window_context = 61;
     WindowContextRefresh window_context_refresh = 62;
+    FilePermission file_permission = 55;
+    FileTransferResult file_transfer_result = 56;
   }
 }
