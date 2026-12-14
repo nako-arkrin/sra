@@ -186,6 +186,10 @@ impl FileStaging {
             pending.cleanup();
         }
     }
+
+    pub(crate) fn remove_completed(&self, transfer_id: u64) {
+        let _ = fs::remove_dir_all(self.root.join(transfer_id.to_string()));
+    }
 }
 
 impl Drop for FileStaging {
@@ -193,6 +197,7 @@ impl Drop for FileStaging {
         for (_, pending) in std::mem::take(&mut self.in_progress) {
             pending.cleanup();
         }
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
