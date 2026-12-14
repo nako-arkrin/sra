@@ -410,6 +410,7 @@ struct SettingsView: View {
     @ObservedObject var permissions: Permissions
     @Binding var role: DeviceRole
     @Binding var sharing: SharingMode
+    @AppStorage("SRAEnablePersistentContentCapture") private var persistentCapture = false
 
     var body: some View {
         TabView {
@@ -466,6 +467,16 @@ struct SettingsView: View {
                 PermissionSteps(permissions: permissions, host: role.hosts).padding()
             }
             .tabItem { Label("Permissions", systemImage: "checkmark.shield") }
+
+            if role.hosts && PersistentCaptureAvailability.showsEntry(enabled: persistentCapture) {
+                Form {
+                    Section("Persistent Content Capture") {
+                        Text("This build has Apple’s Persistent Content Capture entitlement. Screen Recording permission and other macOS requirements still apply.")
+                    }
+                }
+                .formStyle(.grouped)
+                .tabItem { Label("Advanced", systemImage: "gearshape.2") }
+            }
         }
         .frame(width: 610, height: 480)
     }
