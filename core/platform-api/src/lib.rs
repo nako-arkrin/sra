@@ -121,7 +121,7 @@ pub trait ClipboardProvider: Send + Sync {
 }
 
 pub trait AudioCapture: Send + Sync {
-    fn next_block(&self) -> Result<Option<Vec<f32>>>;
+    fn audio_blocks(&self, peer: &[u8; 32], windows: &[u64]) -> Result<Vec<(u64, Vec<u8>)>>;
 }
 
 pub trait PermissionManager: Send + Sync {
@@ -139,6 +139,7 @@ pub trait HostPlatform:
     + AppLauncher
     + InputInjector
     + ClipboardProvider
+    + AudioCapture
     + PermissionManager
 {
 }
@@ -150,6 +151,7 @@ impl<T> HostPlatform for T where
         + AppLauncher
         + InputInjector
         + ClipboardProvider
+        + AudioCapture
         + PermissionManager
 {
 }
@@ -162,6 +164,8 @@ struct Memory {
     active_window: Option<u64>,
     images: BTreeMap<u64, Image>,
     clipboard: Option<ClipboardSync>,
+    audio: Option<(u64, Vec<u8>)>,
+    audio_supported: bool,
     input: Vec<InputEvent>,
     resets: Vec<InputState>,
     local_input: bool,
@@ -174,6 +178,14 @@ struct Memory {
 pub struct MockPlatform(Mutex<Memory>);
 
 impl MockPlatform {
+    pub fn enable_audio(&self) {
+        self.0.lock().unwrap().audio_supported = true;
+    }
+
+    pub fn set_audio(&self, instance: u64, pcm: Vec<u8>) {
+        self.0.lock().unwrap().audio = Some((instance, pcm));
+    }
+
     pub fn add_app(&self, id: &str, name: &str) {
         self.0.lock().unwrap().apps.insert(id.into(), name.into());
     }
@@ -352,15 +364,39 @@ impl ClipboardProvider for MockPlatform {
     }
 }
 
+impl AudioCapture for MockPlatform {
+    fn audio_blocks(&self, _peer: &[u8; 32], windows: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
+        let mut state = self.0.lock().unwrap();
+        Ok(state
+            .audio
+            .take()
+            .filter(|(instance, _)| {
+                windows.iter().any(|id| {
+                    state
+                        .windows
+                        .get(id)
+                        .and_then(|window| window.window.instance)
+                        .is_some_and(|id| id.value == *instance)
+                })
+            })
+            .into_iter()
+            .collect())
+    }
+}
+
 impl PermissionManager for MockPlatform {
     fn capabilities(&self) -> Vec<Capability> {
-        vec![
+        let mut capabilities = vec![
             Capability::Qoi,
             Capability::Lz4,
             Capability::Zstd,
             Capability::Input,
             Capability::Clipboard,
-        ]
+        ];
+        if self.0.lock().unwrap().audio_supported {
+            capabilities.push(Capability::Audio);
+        }
+        capabilities
     }
 
     fn remote_input_allowed(&self) -> bool {

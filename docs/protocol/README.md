@@ -18,4 +18,8 @@ For relay fallback, each endpoint establishes a separate pinned QUIC/TLS connect
 
 The Host signals current clipboard permission on control. The Client must not send clipboard data before receiving an enable signal. Enabling sharing does not send pre-existing clipboard contents.
 
+When both peers negotiate `AUDIO`, the Client can subscribe or unsubscribe with `AudioSubscription` on control. The Host sends only while subscribed and only for allowed app instances with a shared window. Audio is process-wide: a window created by the session in a previously running app is not enough to authorize its sound unless the Host also allows access to open windows. The native Host may withhold audio if sharing is disabled or capture is unavailable.
+
+The audio channel uses bounded QUIC DATAGRAMs, not the reliable streams above. Each datagram contains one protobuf envelope (no length prefix, envelope sequence zero) with an `AudioBlock`: app instance ID, nonzero session-local sequence, and exactly 480 little-endian signed 16-bit mono samples at 48 kHz (10 ms). Earlier or duplicate blocks for the same app instance are dropped; lost blocks are not retransmitted. A new connection or resumed session starts a fresh subscription and sequence.
+
 Host-to-Client `STREAM_RESYNC` on the graphics channel reports a capture failure. It is ordered with the affected stream's frames. Keep the window but indicate that its image is stale until the next full frame. Until the Host sends that frame, it blocks pointer motion, new button presses, and scroll deltas to that window, but still releases held buttons without moving the pointer.

@@ -8,8 +8,8 @@ use sra_discovery::Discovery;
 use sra_graphics::{Decoder, FrameStatus, Image};
 use sra_platform_api::{AppLauncher, ClipboardProvider, MockPlatform, WindowManager};
 use sra_protocol::{
-    AppId, AppLaunch, AppList, Body, Capability, ClipboardSync, InputEvent, Key, WindowId,
-    WindowRef, input_event,
+    AUDIO_PCM_BYTES, AppId, AppLaunch, AppList, AudioSubscription, Body, Capability, ClipboardSync,
+    InputEvent, Key, WindowId, WindowRef, input_event,
 };
 use sra_security::{AppAccessPolicy, Identity, PeerPolicy};
 use sra_session::{Approval, Client, Host, Trust};
@@ -280,6 +280,7 @@ async fn scenario() -> Result<()> {
     assert_eq!(peer.address, endpoint.local_addr()?);
 
     let platform = Arc::new(MockPlatform::default());
+    platform.enable_audio();
     platform.add_app("editor", "Editor");
     platform.add_app("notes", "Notes");
     let existing = platform
@@ -387,8 +388,49 @@ async fn scenario() -> Result<()> {
     else {
         unreachable!()
     };
+    let instance = window.instance.unwrap().value;
     let window = window.window.unwrap();
     assert_ne!(window.value, existing);
+    assert!(
+        client
+            .negotiated
+            .capabilities
+            .contains(&(Capability::Audio as i32))
+    );
+    let audio = client.audio_receiver();
+    let pcm = vec![23; AUDIO_PCM_BYTES];
+    platform.set_audio(instance, pcm.clone());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), audio.receive())
+            .await
+            .is_err()
+    );
+    client
+        .channels
+        .control
+        .tx
+        .send(Body::AudioSubscription(AudioSubscription { enabled: true }))
+        .await?;
+    let block = tokio::time::timeout(WAIT, audio.receive())
+        .await??
+        .expect("audio datagram");
+    assert_eq!(block.instance.unwrap().value, instance);
+    assert_eq!(block.pcm, pcm);
+    client
+        .channels
+        .control
+        .tx
+        .send(Body::AudioSubscription(AudioSubscription {
+            enabled: false,
+        }))
+        .await?;
+    assert_eq!(apps(&mut client).await?, ["editor"]);
+    platform.set_audio(instance, pcm);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), audio.receive())
+            .await
+            .is_err()
+    );
     let Body::FrameUpdate(frame) =
         tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
     else {

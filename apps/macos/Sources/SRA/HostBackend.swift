@@ -27,6 +27,9 @@ final class MacHostBackend {
     private let scan: () -> [InstalledApp]
     private let screenRecordingAllowed: () -> Bool
     private let peerIsTrusted: (String) -> Bool
+    private let audioEnabled: () -> Bool
+    private var audioDisplays: [SCDisplay] = []
+    private var audioStreams: [UInt64: AppAudioCapture] = [:]
     private var stopped = false
     private var cachedIcons: [String: Data] = [:]
     private var catalogApps: [InstalledApp]?
@@ -50,11 +53,13 @@ final class MacHostBackend {
 
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
          screenRecordingAllowed: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
+         audioEnabled: @escaping () -> Bool = { false },
          peerIsTrusted: @escaping (String) -> Bool = { _ in false }) {
         self.model = model
         self.scan = scan
         self.screenRecordingAllowed = screenRecordingAllowed
         self.peerIsTrusted = peerIsTrusted
+        self.audioEnabled = audioEnabled
     }
 
     func request(_ operation: String, body: Data) async -> Data? {
@@ -68,7 +73,9 @@ final class MacHostBackend {
             }
         }
         switch operation {
-        case "capabilities": return Data(#"["Qoi","Lz4","Input","WindowContext"]"#.utf8)
+        case "capabilities":
+            return Data((screenRecordingAllowed() ? #"["Qoi","Lz4","Input","WindowContext","Audio"]"# : #"["Qoi","Lz4","Input","WindowContext"]"#).utf8)
+        case "audio": return audioBlocks(body)
         case "remote_input_allowed":
             return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
         case "local_input_active": return Data((HostLocalInput.isActive() ? "true" : "false").utf8)
@@ -109,8 +116,55 @@ final class MacHostBackend {
 
     func stop() {
         stopped = true
+        stopAudio()
         releaseInput()
         windows.removeAll()
+    }
+
+    func stopAudio() {
+        for stream in audioStreams.values { stream.stop() }
+        audioStreams.removeAll()
+    }
+
+    private func audioBlocks(_ body: Data) -> Data {
+        struct Request: Decodable { let peer: String; let windows: [UInt64] }
+        guard let request = try? JSONDecoder().decode(Request.self, from: body),
+              !stopped, !request.windows.isEmpty, request.windows.count <= 8,
+              audioEnabled(), screenRecordingAllowed(), peerIsTrusted(request.peer) else {
+            stopAudio()
+            return Data()
+        }
+        var targets: [UInt64: (SCRunningApplication, SCDisplay)] = [:]
+        for id in request.windows {
+            guard let surface = windows[id], model.policy.shares(surface.app.id),
+                  let owner = surface.window.owningApplication, owner.processID == surface.pid,
+                  let recorded = processes[surface.pid], recorded.id == surface.instance,
+                  let process = NSRunningApplication(processIdentifier: surface.pid),
+                  process.launchDate == recorded.launchDate,
+                  let display = audioDisplays.first(where: { $0.frame.intersects(surface.window.frame) })
+            else { continue }
+            targets[surface.instance] = (owner, display)
+        }
+        for id in Array(audioStreams.keys) {
+            if targets[id] == nil || audioStreams[id]?.retryAfter.map({ $0 <= .now }) == true {
+                audioStreams.removeValue(forKey: id)?.stop()
+            }
+        }
+        var bytes = Data()
+        for (id, target) in targets {
+            guard let capture = audioStreams[id] else {
+                let capture = AppAudioCapture(application: target.0, display: target.1)
+                audioStreams[id] = capture
+                Task { await capture.start() }
+                continue
+            }
+            for block in capture.take() {
+                var instance = id.littleEndian
+                withUnsafeBytes(of: &instance) { bytes.append(contentsOf: $0) }
+                bytes.append(block)
+            }
+        }
+        return bytes
     }
 
     private nonisolated static func catalog(from snapshot: [InstalledApp], existingIcons: [String: Data]) -> (Data?, [String: Data]) {
@@ -177,8 +231,11 @@ final class MacHostBackend {
               let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         else {
             windows.removeAll()
+            audioDisplays.removeAll()
+            stopAudio()
             return Data("[]".utf8)
         }
+        audioDisplays = content.displays
         let catalog = Dictionary(grouping: (catalogApps ?? model.installed).filter { model.policy.shares($0.id) }, by: \.bundleID)
         let previous = Dictionary(uniqueKeysWithValues: windows.values.map { ($0.window.windowID, $0) })
         var next: [UInt64: Surface] = [:]

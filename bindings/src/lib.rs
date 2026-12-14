@@ -33,6 +33,8 @@ pub type SraFrameCallback = Option<
         length: usize,
     ),
 >;
+pub type SraAudioCallback =
+    Option<extern "C" fn(context: *mut c_void, instance: u64, pcm: *const u8, length: usize)>;
 pub type SraReply = extern "C" fn(context: *mut c_void, bytes: *const u8, length: usize) -> i32;
 pub type SraPlatformCallback = Option<
     extern "C" fn(
@@ -51,6 +53,7 @@ pub struct SraHandle {
     identity: Identity,
     trust: Trust,
     callbacks: Callbacks,
+    audio: Mutex<SraAudioCallback>,
     host: Mutex<Option<HostService>>,
     next_host: AtomicU64,
     client: Mutex<Option<client::Commands>>,
@@ -77,6 +80,7 @@ struct Callbacks {
     context: usize,
     event: SraEventCallback,
     frame: SraFrameCallback,
+    audio: SraAudioCallback,
 }
 
 impl Callbacks {
@@ -102,6 +106,17 @@ impl Callbacks {
 
     fn error(self, error: impl std::fmt::Display) {
         self.event("error", json!(error.to_string()));
+    }
+
+    fn audio(self, instance: u64, pcm: &[u8]) {
+        if let Some(callback) = self.audio {
+            callback(
+                self.context as *mut c_void,
+                instance,
+                pcm.as_ptr(),
+                pcm.len(),
+            );
+        }
     }
 }
 
@@ -210,14 +225,27 @@ pub unsafe extern "C" fn sra_create(
         callbacks: Callbacks {
             event,
             frame,
+            audio: None,
             context: context as usize,
         },
+        audio: Mutex::default(),
         host: Mutex::default(),
         next_host: AtomicU64::new(1),
         client: Mutex::default(),
         approval: Arc::default(),
         relay: Mutex::default(),
     }))
+}
+
+/// Set the audio callback for future client connections, using the existing callback context.
+///
+/// # Safety
+/// Handle must be live. The callback may only read the supplied bytes during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_set_audio_callback(handle: *const SraHandle, audio: SraAudioCallback) {
+    if let Some(handle) = unsafe { handle.as_ref() } {
+        *handle.audio.lock().unwrap() = audio;
+    }
 }
 
 /// # Safety
@@ -694,7 +722,10 @@ fn start_client(
         identity: handle.identity.clone(),
         trust: handle.trust.clone(),
         approval: (!trusted_only).then(|| handle.approval("client", 0)),
-        callbacks: handle.callbacks,
+        callbacks: Callbacks {
+            audio: *handle.audio.lock().unwrap(),
+            ..handle.callbacks
+        },
         addresses,
         relay,
         host,
