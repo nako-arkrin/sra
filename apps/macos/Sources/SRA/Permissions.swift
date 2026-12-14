@@ -112,11 +112,23 @@ struct PermissionSteps: View {
                     .foregroundStyle(allowed ? Color.green : Color.secondary)
             }
             Spacer()
-            Button("Open System Settings") {
-                prepare()
-                permissions.open(pane)
+            if pane != "LocalNetwork" {
+                settingsButton(pane: pane, prepare: prepare)
+            } else if #available(macOS 15, *) {
+                settingsButton(pane: pane, prepare: prepare)
+            } else {
+                Text("No separate setting on macOS 14")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(12)
+    }
+
+    private func settingsButton(pane: String, prepare: @escaping () -> Void) -> some View {
+        Button("Open System Settings") {
+            prepare()
+            permissions.open(pane)
+        }
     }
 }

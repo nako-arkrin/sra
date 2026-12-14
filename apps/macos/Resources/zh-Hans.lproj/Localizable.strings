@@ -37,6 +37,7 @@
 "Blocked" = "已阻止";
 "Unavailable" = "不可用";
 "Open System Settings" = "打开系统设置";
+"No separate setting on macOS 14" = "macOS 14 上没有单独的设置";
 "Setup progress" = "设置进度";
 "Back" = "返回";
 "Continue" = "继续";
