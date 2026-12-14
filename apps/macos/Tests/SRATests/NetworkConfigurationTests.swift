@@ -2,12 +2,14 @@ import XCTest
 @testable import SRA
 
 final class NetworkConfigurationTests: XCTestCase {
-    func testOnlyADirectConnectionConfirmsAPendingDirectAddress() {
+    func testOnlyAConnectionToTheEnteredAddressConfirmsIt() {
         let pending = "192.0.2.20:4242"
-        XCTAssertEqual(ConnectionRoute.confirmedDirectAddress(pending, via: .direct), pending)
-        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, via: .lan))
-        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, via: .relay))
-        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, via: nil))
+        XCTAssertEqual(ConnectionRoute.confirmedDirectAddress(pending, lan: nil, via: .direct), pending)
+        XCTAssertEqual(ConnectionRoute.confirmedDirectAddress(pending, lan: pending, via: .lan), pending)
+        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, lan: "192.0.2.20:4243", via: .lan))
+        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, lan: nil, via: .lan))
+        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, lan: pending, via: .relay))
+        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, lan: pending, via: nil))
     }
 
     func testNumericEndpointsMatchCoreAddressFormat() {

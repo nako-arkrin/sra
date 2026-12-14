@@ -107,7 +107,7 @@ final class CoreSession: ObservableObject {
     }
     private var manualConnection = false
     private var allowsPairing = false
-    private var pendingDirectAddress: String?
+    private var pendingDirectAddress: (address: String, lan: String?)?
     private var lastDisconnectedHost: String?
     private var role: DeviceRole?
     private var timer: Task<Void, Never>?
@@ -561,7 +561,7 @@ final class CoreSession: ObservableObject {
             lastDisconnectedHost = nil
             manualConnection = manual
             allowsPairing = !trustedOnly
-            pendingDirectAddress = directAddress
+            pendingDirectAddress = directAddress.map { ($0, routes.lan) }
             names[device.id] = device.name
             defaults.set(names, forKey: "pairedDeviceNames")
         } else {
@@ -627,7 +627,8 @@ final class CoreSession: ObservableObject {
             connectionRoute = route
             if let connected {
                 automaticHosts.manualHosts.remove(connected)
-                if let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pendingDirectAddress, via: route) {
+                if let pending = pendingDirectAddress,
+                   let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pending.address, lan: pending.lan, via: route) {
                     directAddresses[connected] = confirmedAddress
                     defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
                 }

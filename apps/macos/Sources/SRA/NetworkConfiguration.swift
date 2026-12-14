@@ -4,8 +4,11 @@ import Foundation
 enum ConnectionRoute: String {
     case lan, direct, relay
 
-    static func confirmedDirectAddress(_ pending: String?, via route: Self?) -> String? {
-        route == .direct ? pending : nil
+    static func confirmedDirectAddress(_ pending: String, lan: String?, via route: Self?) -> String? {
+        if route == .direct || (route == .lan && lan.flatMap(NetworkAddresses.numericEndpoint) == pending) {
+            return pending
+        }
+        return nil
     }
 }
 
