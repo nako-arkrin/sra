@@ -6,6 +6,10 @@ extension FocusedValues {
 }
 
 struct Launcher: View {
+    private struct ConnectionTarget: Identifiable {
+        var id = ""
+    }
+
     @ObservedObject var model: AppModel
     @ObservedObject var core: CoreSession
     @ObservedObject var permissions: Permissions
@@ -15,6 +19,13 @@ struct Launcher: View {
     @State private var selection: String? = ""
     @State private var query = ""
     @State private var searchVisible = false
+    @State private var connectionTarget: ConnectionTarget?
+
+    private var pairedAway: [RemoteDevice] {
+        core.paired.filter { paired in !core.devices.contains { $0.id == paired.id } }
+    }
+
+    private var canConnect: Bool { core.connected == nil && core.connecting == nil && !core.disconnecting }
 
     private var apps: [RemoteApp] {
         core.applications.filter { app in
@@ -38,6 +49,9 @@ struct Launcher: View {
             Button("OK") { core.error = nil }
         } message: {
             Text(core.error ?? "")
+        }
+        .sheet(item: $connectionTarget) { target in
+            ManualMacConnection(core: core, deviceID: target.id, address: core.directAddresses[target.id] ?? "")
         }
         .sheet(isPresented: $showReadiness) {
             VStack(alignment: .trailing) {
@@ -107,6 +121,14 @@ struct Launcher: View {
                         Text("No Macs found").foregroundStyle(.secondary)
                     }
                 }
+                if !pairedAway.isEmpty {
+                    Section("Paired Devices") {
+                        ForEach(pairedAway) { device in
+                            Label(device.name, systemImage: "desktopcomputer")
+                                .tag(device.id)
+                        }
+                    }
+                }
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 260)
@@ -133,6 +155,12 @@ struct Launcher: View {
                 .padding(24)
                 .toolbar {
                     ToolbarItem {
+                        Button { connectionTarget = ConnectionTarget() } label: {
+                            Label("Connect to Mac…", systemImage: "plus")
+                        }
+                        .disabled(!canConnect)
+                    }
+                    ToolbarItem {
                         Button { showReadiness = true } label: {
                             Label("Setup Summary", systemImage: "checklist")
                         }
@@ -140,9 +168,17 @@ struct Launcher: View {
                 }
 
                 if let active = core.connected ?? core.connecting {
+                    let name = core.displayName(active)
                     HStack {
-                        if let device = (core.devices + core.paired).first(where: { $0.id == active }) {
-                            Text(core.connected == nil ? "Connecting to \(device.name)…" : "Connected to \(device.name)")
+                        if core.reconnecting {
+                            Text("Reconnecting to \(name)…")
+                        } else {
+                            Text(core.connected == nil ? "Connecting to \(name)…" : "Connected to \(name)")
+                        }
+                        if let route = core.connectionRoute {
+                            Label(route.title, systemImage: route.icon)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button("Disconnect") { core.disconnect() }
@@ -159,30 +195,38 @@ struct Launcher: View {
                         .padding(.bottom, 12)
                 }
 
-                if permissions.network == .blocked {
-                    discoveryState("Local Network Access Is Blocked", icon: "network.slash",
-                                   detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
-                } else if let device = core.devices.first(where: { $0.id == selection }),
+                if let device = (core.devices + pairedAway).first(where: { $0.id == selection }),
                           core.connected != device.id {
-                    let trusted = core.paired.contains(device)
+                    let trusted = core.paired.contains { $0.id == device.id }
+                    let nearby = core.devices.contains { $0.id == device.id }
                     ContentUnavailableView {
                         Text(device.name).accessibilityAddTraits(.isHeader)
                     } description: {
                         if !trusted { Text("Compare the six-digit code on both Macs to pair them.") }
                     } actions: {
-                        Button(trusted ? "Connect" : "Pair") { core.pair(device) }
-                            .buttonStyle(.borderedProminent)
+                        if nearby || core.directAddresses[device.id] != nil || core.relay != nil {
+                            Button(trusted ? "Connect" : "Pair") { core.connectManually(to: device) }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!canConnect)
+                        }
+                        if trusted {
+                            Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: device.id) }
+                                .disabled(!canConnect)
+                        }
                     }
+                } else if permissions.network == .blocked && core.connected == nil && core.connecting == nil {
+                    discoveryState("Local Network Access Is Blocked", icon: "network.slash",
+                                   detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
                 } else if apps.isEmpty {
                     if core.connected != nil && !core.applications.isEmpty {
                         empty("No matching applications", icon: "magnifyingglass",
                               detail: "Try another search.")
-                    } else if core.devices.isEmpty && core.connected == nil {
+                    } else if core.devices.isEmpty && pairedAway.isEmpty && core.connected == nil {
                         discoveryState("No Macs found", icon: "desktopcomputer",
-                                       detail: "Make sure the other Mac is online, is set up as a Host, and is on the same local network.")
+                                       detail: "Make sure the other Mac is sharing. To connect across networks, choose Connect to Mac in the toolbar.")
                     } else if core.connected == nil {
                         empty("Choose a Mac", icon: "desktopcomputer",
-                              detail: "Select a nearby Mac to connect and browse its shared apps.")
+                              detail: "Select a Mac to connect and browse its shared apps.")
                     } else {
                         empty("No Shared Applications", icon: "macwindow.on.rectangle",
                               detail: "No apps are available from the connected Mac.")
