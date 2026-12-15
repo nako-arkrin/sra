@@ -4,8 +4,13 @@ struct StageLatency: Codable, Equatable {
     enum Stage: String, CaseIterable {
         case capture, encode, rtt, decode
 
-        var title: String {
-            self == .rtt ? "RTT" : rawValue.capitalized
+        func title(in bundle: Bundle = .main) -> String {
+            switch self {
+            case .capture: String(localized: "Capture", bundle: bundle)
+            case .encode: String(localized: "Encode", bundle: bundle)
+            case .rtt: String(localized: "Network RTT", bundle: bundle)
+            case .decode: String(localized: "Decode", bundle: bundle)
+            }
         }
     }
 
@@ -34,19 +39,33 @@ struct StageLatency: Codable, Equatable {
         microseconds(stage).map { Double($0) / 1_000 }
     }
 
-    func label(_ stage: Stage) -> String {
-        let value = milliseconds(stage).map { "\($0.formatted(.number.precision(.fractionLength(1)))) ms" } ?? "—"
-        return "\(stage.title) \(value)"
+    func label(_ stage: Stage, in bundle: Bundle = .main) -> String {
+        let value = milliseconds(stage).map {
+            String(localized: "\($0.formatted(.number.precision(.fractionLength(1)))) ms", bundle: bundle)
+        } ?? "—"
+        return "\(stage.title(in: bundle)) \(value)"
     }
 
-    var summary: String {
-        Stage.allCases.map(label).joined(separator: " · ")
+    func summary(in bundle: Bundle = .main) -> String {
+        Stage.allCases.map { label($0, in: bundle) }.joined(separator: " · ")
     }
 
-    var bottleneck: Stage? {
-        let measured = Stage.allCases.compactMap { stage in microseconds(stage).map { (stage, $0) } }
+    var slowestProcessingStage: Stage? {
+        let measured: [(Stage, UInt32)] = [Stage.capture, .encode, .decode].compactMap { stage in
+            microseconds(stage).map { (stage, $0) }
+        }
         guard let (stage, duration) = measured.max(by: { $0.1 < $1.1 }), duration > 0,
               measured.filter({ $0.1 == duration }).count == 1 else { return nil }
         return stage
+    }
+}
+
+struct LatencyThrottle {
+    private var lastUpdate: ContinuousClock.Instant?
+
+    mutating func allowsUpdate(at now: ContinuousClock.Instant) -> Bool {
+        if let lastUpdate, now - lastUpdate < .milliseconds(250) { return false }
+        lastUpdate = now
+        return true
     }
 }
