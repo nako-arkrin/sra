@@ -13,6 +13,50 @@ final class PairedHostRefreshTests: XCTestCase {
         XCTAssertEqual(NetworkAddresses(lan: nil, direct: [endpoint], remembered: endpoint).direct, [endpoint])
     }
 
+    func testRefreshRoutesExcludeDiscoveredAndPrivateAddressesWhenLocalNetworkIsDenied() {
+        let routes = NetworkAddresses(lan: "198.51.100.10:4242",
+                                      direct: ["10.2.3.4:4242", "172.31.2.3:4242", "169.254.1.2:4242",
+                                               "[fd00::1]:4242", "[fe80::1]:4242", "[::ffff:c0a8:101]:4242",
+                                               "198.51.100.20:4242"],
+                                      tailscale: "100.64.0.1:4242", remembered: "192.168.1.10:4242",
+                                      allowsLocalNetwork: false)
+        XCTAssertNil(routes.lan)
+        XCTAssertEqual(routes.direct, ["198.51.100.20:4242"])
+        XCTAssertEqual(routes.tailscale, "100.64.0.1:4242")
+    }
+
+    @MainActor
+    func testDeniedLocalNetworkBlocksPrivateOnlyRefreshButAllowsTailscaleAndRelay() throws {
+        try XCTSkipUnless(SecureEnclave.isAvailable)
+        let profile = "SRAPrivateRefresh-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: profile))
+        let trust = try CoreTrust(profile: profile)
+        defer {
+            defaults.removePersistentDomain(forName: profile)
+            try? FileManager.default.removeItem(at: trust.directory)
+        }
+        let publicKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        try trust.savePeers(Data((publicKey.map { String(format: "%02x", $0) }.joined() + "\n").utf8))
+        let host = try XCTUnwrap(trust.trustedIDs.first)
+        try trust.saveEndpoint("192.168.1.10:4242", for: host, authenticatedPeer: host)
+        defaults.set([host: "100.64.0.1:4242"], forKey: "pairedTailscaleAddresses")
+        var localTailscaleIPv4: String?
+        let client = CoreSession(profile: profile, name: "Client", defaults: defaults,
+                                 localTailscaleIPv4: { localTailscaleIPv4 })
+        defer { client.start(role: nil, keepTrustWhenInactive: false) }
+        client.start(role: .client, keepTrustWhenInactive: false)
+        XCTAssertTrue(client.canRefreshConnection(to: host))
+        XCTAssertFalse(client.canRefreshConnection(to: host, allowsLocalNetwork: false))
+        client.refreshConnection(to: RemoteDevice(id: host, name: "Test Host"), allowsLocalNetwork: false)
+        XCTAssertNil(client.connecting)
+        localTailscaleIPv4 = "100.64.0.2"
+        XCTAssertTrue(client.canRefreshConnection(to: host, allowsLocalNetwork: false))
+        localTailscaleIPv4 = nil
+        let relay = try XCTUnwrap(RelayConfiguration(address: "192.0.2.10:4242", id: String(repeating: "a", count: 64)))
+        XCTAssertTrue(client.applyRelay(relay))
+        XCTAssertTrue(client.canRefreshConnection(to: host, allowsLocalNetwork: false))
+    }
+
     @MainActor
     func testOfflinePairedHostCanRefreshUsingOnlyARelay() throws {
         try XCTSkipUnless(SecureEnclave.isAvailable)
@@ -94,7 +138,8 @@ final class PairedHostRefreshTests: XCTestCase {
         let observer = reloaded.$connected.dropFirst().sink { transitions.append($0) }
         defer { observer.cancel() }
         XCTAssertTrue(reloaded.canRefreshConnection(to: hostID))
-        reloaded.refreshConnection(to: device)
+        XCTAssertTrue(reloaded.canRefreshConnection(to: hostID, allowsLocalNetwork: false))
+        reloaded.refreshConnection(to: device, allowsLocalNetwork: false)
         try await eventually("Online refresh receives the updated authenticated catalog") {
             reloaded.tailscaleAddresses.endpoints[hostID] == "100.64.0.42:\(port)"
         }

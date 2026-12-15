@@ -253,6 +253,7 @@ struct Launcher: View {
                 }
 
                 if let peer = selectedPeer, let device = core.paired.first(where: { $0.id == peer }) {
+                    let allowsLocalNetwork = permissions.network != .blocked
                     HStack {
                         if let address = core.lastEndpoints[peer] {
                             LabeledContent("Last Connected Address") {
@@ -260,10 +261,10 @@ struct Launcher: View {
                             }
                         }
                         Spacer()
-                        Button { core.refreshConnection(to: device) } label: {
+                        Button { core.refreshConnection(to: device, allowsLocalNetwork: allowsLocalNetwork) } label: {
                             Label("Refresh Connection", systemImage: "arrow.clockwise")
                         }
-                        .disabled(!core.canRefreshConnection(to: peer))
+                        .disabled(!core.canRefreshConnection(to: peer, allowsLocalNetwork: allowsLocalNetwork))
                     }
                     .padding(.horizontal, 24)
                     .padding(.bottom, 12)
