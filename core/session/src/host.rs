@@ -1100,6 +1100,7 @@ impl Runtime<'_> {
         tx.send(Body::WindowResize(WindowGeometry {
             window: Some(window),
             bounds,
+            request_id: request.request_id.filter(|id| *id != 0),
         }))
         .await
     }
@@ -1263,6 +1264,7 @@ impl Runtime<'_> {
                         tx.send(Body::WindowMove(WindowGeometry {
                             window: new.window,
                             bounds: new.bounds,
+                            request_id: None,
                         }))
                         .await?;
                     }
@@ -1272,6 +1274,7 @@ impl Runtime<'_> {
                         tx.send(Body::WindowResize(WindowGeometry {
                             window: new.window,
                             bounds: new.bounds,
+                            request_id: None,
                         }))
                         .await?;
                     }
@@ -1844,7 +1847,13 @@ mod tests {
     }
 
     impl CaptureHarness {
-        async fn resize(&mut self, window: u64, width: u32, height: u32) -> Result<(u32, u32)> {
+        async fn resize(
+            &mut self,
+            window: u64,
+            width: u32,
+            height: u32,
+            request_id: Option<u64>,
+        ) -> Result<(u32, u32)> {
             self.channels
                 .control
                 .tx
@@ -1853,6 +1862,7 @@ mod tests {
                         window: Some(WindowId { value: window }),
                         width,
                         height,
+                        request_id,
                     },
                 ))
                 .await?;
@@ -1860,6 +1870,7 @@ mod tests {
                 loop {
                     if let Body::WindowResize(update) = self.channels.control.rx.receive().await? {
                         assert_eq!(update.window, Some(WindowId { value: window }));
+                        assert_eq!(update.request_id, request_id.filter(|id| *id != 0));
                         let bounds = update.bounds.context("missing resize bounds")?;
                         return Ok((bounds.width, bounds.height));
                     }
@@ -1962,11 +1973,14 @@ mod tests {
             CaptureHarness::start(platform.clone(), None, Image::new(1, 1, vec![0; 4])?).await?;
         let window = harness.window;
         platform.set_local_input(true);
-        assert_eq!(harness.resize(window, 800, 600).await?, (64, 64));
+        assert_eq!(harness.resize(window, 800, 600, Some(1)).await?, (64, 64));
         platform.set_local_input(false);
         assert_eq!(platform.windows()?[0].window.bounds.unwrap().width, 64);
-        assert_eq!(harness.resize(window, 800, 600).await?, (800, 600));
-        assert_eq!(harness.resize(window, u32::MAX, 600).await?, (800, 600));
+        assert_eq!(harness.resize(window, 800, 600, Some(2)).await?, (800, 600));
+        assert_eq!(
+            harness.resize(window, u32::MAX, 600, Some(3)).await?,
+            (800, 600)
+        );
         harness
             .channels
             .control
@@ -1976,10 +1990,11 @@ mod tests {
                     window: Some(WindowId { value: window + 1 }),
                     width: 100,
                     height: 100,
+                    request_id: Some(4),
                 },
             ))
             .await?;
-        assert_eq!(harness.resize(window, 640, 480).await?, (640, 480));
+        assert_eq!(harness.resize(window, 640, 480, None).await?, (640, 480));
         let windows = platform.windows()?;
         assert_eq!(windows.len(), 1);
         let bounds = windows[0]

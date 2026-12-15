@@ -57,7 +57,7 @@ final class LaunchStageWatchTests: XCTestCase {
         var resize: [RemoteSurface.Bounds] = []
         let controller = RemoteWindow(surface: surface, deliver: { input.append($0) },
                                       onDropFiles: { _ in XCTFail("Unexpected drop") },
-                                      requestResize: { resize.append($0) })
+                                      requestResize: { bounds, _ in resize.append(bounds) })
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
         let badge = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteReconnectBadge }.first)
