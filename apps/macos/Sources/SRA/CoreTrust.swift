@@ -30,7 +30,10 @@ final class CoreTrust: @unchecked Sendable {
     private struct PairingState: Codable {
         let seed: Data
         let peers: Data
+        let directionalPeers: Data?
         let endpoints: [String: String]?
+
+        var snapshot: Data { directionalPeers ?? peers }
     }
 
     private struct Wrapping: Codable {
@@ -84,8 +87,8 @@ final class CoreTrust: @unchecked Sendable {
             self.key = key
             wrapping = envelope.wrapping
             seed = state.seed
-            snapshot = state.peers
-            let trusted = try Self.peerIDs(state.peers)
+            snapshot = state.snapshot
+            let trusted = try Self.peerIDs(state.snapshot, direction: .outbound)
             endpoints = (state.endpoints ?? [:]).filter { trusted.contains($0.key) }
                 .compactMapValues(NetworkAddresses.numericEndpoint)
             createdIdentity = false
@@ -117,13 +120,19 @@ final class CoreTrust: @unchecked Sendable {
         }
         guard let clear = try? AES.GCM.open(cipher, using: key),
               let state = try? JSONDecoder().decode(PairingState.self, from: clear),
-              state.seed.count == 32, (try? peerIDs(state.peers)) != nil else { return nil }
+              state.seed.count == 32, (try? peerIDs(state.snapshot)) != nil else { return nil }
         return (envelope, key, state)
     }
 
     var peers: Data { lock.withLock { snapshot } }
     var trustedIDs: Set<String> { (try? Self.peerIDs(peers)) ?? [] }
     var lastEndpoints: [String: String] { lock.withLock { endpoints } }
+
+    enum Direction: String { case inbound = "in:", outbound = "out:" }
+
+    func trustedIDs(for direction: Direction) -> Set<String> {
+        (try? Self.peerIDs(peers, direction: direction)) ?? []
+    }
 
     func stopSaving() {
         lock.withLock { active = false }
@@ -133,7 +142,7 @@ final class CoreTrust: @unchecked Sendable {
         try lock.withLock {
             guard active else { throw CoreError.failed }
             guard snapshot != peers else { return }
-            let trusted = try Self.peerIDs(peers)
+            let trusted = try Self.peerIDs(peers, direction: .outbound)
             let retained = endpoints.filter { trusted.contains($0.key) }
             try persist(peers: peers, endpoints: retained)
             endpoints = retained
@@ -145,7 +154,8 @@ final class CoreTrust: @unchecked Sendable {
         guard authenticatedPeer == peer, let address = address.flatMap(NetworkAddresses.numericEndpoint) else { return }
         try lock.withLock {
             guard active else { throw CoreError.failed }
-            guard (try Self.peerIDs(snapshot)).contains(peer), endpoints[peer] != address else { return }
+            guard (try Self.peerIDs(snapshot, direction: .outbound)).contains(peer),
+                  endpoints[peer] != address else { return }
             var updated = endpoints
             updated[peer] = address
             try persist(peers: snapshot, endpoints: updated)
@@ -154,7 +164,8 @@ final class CoreTrust: @unchecked Sendable {
     }
 
     private func persist(peers: Data, endpoints: [String: String]) throws {
-        try Self.save(.init(seed: seed, peers: peers, endpoints: endpoints.isEmpty ? nil : endpoints),
+        try Self.save(.init(seed: seed, peers: Data(), directionalPeers: peers,
+                            endpoints: endpoints.isEmpty ? nil : endpoints),
                       wrapping: wrapping, key: key, to: file)
     }
 
@@ -173,16 +184,18 @@ final class CoreTrust: @unchecked Sendable {
         guard rename(template, file.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
-    static func peerIDs(_ data: Data) throws -> Set<String> {
+    static func peerIDs(_ data: Data, direction: Direction? = nil) throws -> Set<String> {
         guard let text = String(data: data, encoding: .utf8) else { throw CoreError.invalidTrust }
-        return try Set(text.split(separator: "\n").map { line in
-            let bytes = Array(line.utf8)
+        return try Set(text.split(separator: "\n").compactMap { line in
+            let marker = [Direction.inbound, .outbound].first { line.hasPrefix($0.rawValue) }
+            let bytes = Array(line.dropFirst(marker?.rawValue.count ?? 0).utf8)
             guard bytes.count == 64 else { throw CoreError.invalidTrust }
             let key = try Data(stride(from: 0, to: bytes.count, by: 2).map {
                 guard let value = UInt8(String(decoding: bytes[$0..<$0 + 2], as: UTF8.self), radix: 16)
                 else { throw CoreError.invalidTrust }
                 return value
             })
+            if let direction, direction != (marker ?? .outbound) { return nil }
             return SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
         })
     }

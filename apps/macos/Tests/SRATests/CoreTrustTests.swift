@@ -12,6 +12,19 @@ final class CoreTrustTests: XCTestCase {
         XCTAssertThrowsError(try CoreTrust.peerIDs(Data("not a public key".utf8)))
     }
 
+    func testTrustDirectionFiltersPeerIDsAndPreservesLegacyEntries() throws {
+        let key = String(repeating: "00", count: 32)
+        let legacy = Data("\(key)\n".utf8)
+        let ids = try CoreTrust.peerIDs(legacy)
+        let directions: [(CoreTrust.Direction, CoreTrust.Direction)] = [(.inbound, .outbound), (.outbound, .inbound)]
+        for (direction, opposite) in directions {
+            let peers = Data("\(direction.rawValue)\(key)\n".utf8)
+            XCTAssertEqual(try CoreTrust.peerIDs(legacy, direction: direction), direction == .outbound ? ids : [])
+            XCTAssertEqual(try CoreTrust.peerIDs(peers, direction: direction), ids)
+            XCTAssertTrue(try CoreTrust.peerIDs(peers, direction: opposite).isEmpty)
+        }
+    }
+
     func testSeedAndPeersPersistEncryptedWithPrivatePermissions() throws {
         try XCTSkipUnless(SecureEnclave.isAvailable)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -36,6 +49,42 @@ final class CoreTrustTests: XCTestCase {
         XCTAssertFalse(reopened.createdIdentity)
         XCTAssertTrue(reopened.seed == trust.seed)
         XCTAssertTrue(reopened.peers == peers)
+    }
+
+    func testDirectionalSnapshotCanBeOpenedByLegacyDecoderWithoutGrantingTrust() throws {
+        struct LegacyEnvelope: Decodable {
+            struct Wrapping: Decodable {
+                let enclave: Data
+                let publicKey: Data
+            }
+            let wrapping: Wrapping
+            let sealed: Data
+        }
+        struct LegacyState: Decodable {
+            let seed: Data
+            let peers: Data
+        }
+
+        try XCTSkipUnless(SecureEnclave.isAvailable)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trust = try CoreTrust(profile: "legacy-decoder-test", root: root)
+        let key = String(repeating: "ab", count: 32)
+        let peers = Data("out:\(key)\n".utf8)
+        try trust.savePeers(peers)
+        let bytes = try Data(contentsOf: trust.directory.appendingPathComponent("pairing.sealed"))
+        let envelope = try JSONDecoder().decode(LegacyEnvelope.self, from: bytes)
+        let privateKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: envelope.wrapping.enclave)
+        let publicKey = try P256.KeyAgreement.PublicKey(x963Representation: envelope.wrapping.publicKey)
+        let wrappingKey = try privateKey.sharedSecretFromKeyAgreement(with: publicKey).hkdfDerivedSymmetricKey(
+            using: SHA256.self, salt: Data(), sharedInfo: Data("SRA local trust v1".utf8), outputByteCount: 32)
+        let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: envelope.sealed), using: wrappingKey)
+        let legacy = try JSONDecoder().decode(LegacyState.self, from: clear)
+        XCTAssertEqual(legacy.seed, trust.seed)
+        XCTAssertTrue(legacy.peers.isEmpty)
+        let reopened = try CoreTrust(profile: "legacy-decoder-test", root: root)
+        XCTAssertFalse(reopened.createdIdentity)
+        XCTAssertEqual(reopened.peers, peers)
     }
 
     func testMissingAndCorruptStateBothRestartUnpaired() throws {
@@ -85,5 +134,9 @@ final class CoreTrustTests: XCTestCase {
         try reopened.savePeers(second)
         try reopened.saveEndpoint("192.0.2.20:4242", for: firstID, authenticatedPeer: firstID)
         XCTAssertEqual(try CoreTrust(profile: profile, root: root).lastEndpoints, [secondID: "192.0.2.30:4242"])
+        try reopened.savePeers(Data("in:".utf8) + second)
+        try reopened.saveEndpoint("192.0.2.30:4242", for: secondID, authenticatedPeer: secondID)
+        XCTAssertTrue(reopened.lastEndpoints.isEmpty)
+        XCTAssertTrue(try CoreTrust(profile: profile, root: root).lastEndpoints.isEmpty)
     }
 }

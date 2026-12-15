@@ -18,7 +18,7 @@ use sra_graphics::VideoDecoder;
 use sra_platform_api::{HostPlatform, MockPlatform};
 use sra_protocol::{ProtocolError, SessionId};
 use sra_relay::{Bridges, Relay};
-use sra_security::{DeviceId, Identity, PeerPolicy, SecurityError};
+use sra_security::{DeviceId, Direction, Identity, PeerPolicy, SecurityError};
 use sra_session::{
     Approval, ApprovalRequest, Host, HostBusy, HostSessionPhase, NotPaired, PairingFailure, Trust,
     WindowSnapshotFailed,
@@ -669,7 +669,7 @@ pub unsafe extern "C" fn sra_fetch_catalog(
     else {
         return -1;
     };
-    if !handle.trust.knows(&host) {
+    if !handle.trust.knows_for(&host, Direction::Outbound) {
         return SRA_ERR_NOT_PAIRED;
     }
     let identity = handle.identity.clone();
@@ -871,7 +871,7 @@ unsafe fn start_client_address(
 fn start_client(
     handle: &SraHandle,
     host: DeviceId,
-    addresses: network::Addresses,
+    mut addresses: network::Addresses,
     trusted_only: bool,
     resume: Option<SessionId>,
 ) -> i32 {
@@ -879,13 +879,13 @@ fn start_client(
     if current.as_ref().is_some_and(|sender| !sender.is_closed()) {
         return -1;
     }
-    if trusted_only && !handle.trust.knows(&host) {
+    if trusted_only && !handle.trust.knows_for(&host, Direction::Outbound) {
         return SRA_ERR_NOT_PAIRED;
     }
-    if let Some(tailscale) = addresses.tailscale
-        && (!trusted_only
-            || !matches!(tailscale.ip().octets(), [100, 64..=127, _, _])
-            || tailscale.port() == 0)
+    if !trusted_only {
+        addresses.tailscale = None;
+    } else if let Some(tailscale) = addresses.tailscale
+        && (!matches!(tailscale.ip().octets(), [100, 64..=127, _, _]) || tailscale.port() == 0)
     {
         return -1;
     }
@@ -1025,6 +1025,29 @@ pub unsafe extern "C" fn sra_peer_is_trusted(
     (unsafe { string(peer_hex) })
         .and_then(parse_id)
         .is_some_and(|peer| handle.trust.knows(&peer))
+}
+
+/// Check trust for this Mac receiving a connection (`inbound`) or initiating one.
+///
+/// # Safety
+/// Handle must be live and peer_hex a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_peer_is_trusted_for(
+    handle: *const SraHandle,
+    peer_hex: *const c_char,
+    inbound: bool,
+) -> bool {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    let direction = if inbound {
+        Direction::Inbound
+    } else {
+        Direction::Outbound
+    };
+    (unsafe { string(peer_hex) })
+        .and_then(parse_id)
+        .is_some_and(|peer| handle.trust.knows_for(&peer, direction))
 }
 
 /// # Safety

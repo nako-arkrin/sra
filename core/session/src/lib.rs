@@ -14,7 +14,7 @@ use sra_protocol::{
     AppList, AudioBlock, Body, CapabilitiesExchange, Capability, SessionId, SessionOpen,
     SessionResume,
 };
-use sra_security::{DeviceId, Identity};
+use sra_security::{DeviceId, Direction, Identity};
 use sra_transport::Channels;
 
 pub use files::{MAX_FILE_CHUNK, MAX_FILE_SIZE, sanitize_filename};
@@ -140,7 +140,7 @@ impl Client {
         identity: &Identity,
         trust: &Trust,
     ) -> Result<AppList> {
-        if !trust.knows(&host) {
+        if !trust.knows_for(&host, Direction::Outbound) {
             return Err(NotPaired.into());
         }
         tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
@@ -155,7 +155,10 @@ impl Client {
             let response = channels.control.rx.receive().await;
             let revoked = remote_revoked_trust(&connection);
             connection.close(0u32.into(), b"catalog complete");
-            ensure!(!revoked && trust.knows(&host), NotPaired);
+            ensure!(
+                !revoked && trust.knows_for(&host, Direction::Outbound),
+                NotPaired
+            );
             let Body::AppList(list) = response? else {
                 anyhow::bail!("expected catalog response");
             };
@@ -286,7 +289,7 @@ impl Client {
         let epoch = trust.epoch();
         let show_code = if resume.is_some() { None } else { show_code };
         let known_only = show_code.is_none();
-        if known_only && !trust.knows(&host) {
+        if known_only && !trust.knows_for(&host, Direction::Outbound) {
             return Err(NotPaired.into());
         }
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
