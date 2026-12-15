@@ -7,17 +7,31 @@ final class HostVirtualDisplayTests: XCTestCase {
         let bounds = CGRect(x: 1920, y: 0, width: 1920, height: 1080)
         let frame = CGRect(x: 50, y: 50, width: 800, height: 600)
         let display = HostVirtualDisplay(enabled: true, makeScreen: { .init(bounds: { bounds }) })
+        let epoch = display.placementEpoch
 
-        XCTAssertTrue(display.placeWindow(frame, ownerConnected: false, allowed: false) { _ in
+        XCTAssertTrue(display.placeWindow(frame, launchedIn: epoch, ownerConnected: false, allowed: false) { _ in
             XCTFail("An existing window must not move while its owner is disconnected")
         })
         XCTAssertTrue(display.prepare())
-        XCTAssertTrue(display.placeWindow(frame, ownerConnected: false, allowed: true) { _ in
+        XCTAssertTrue(display.placeWindow(frame, launchedIn: epoch, ownerConnected: false, allowed: true) { _ in
             XCTFail("A display created for another peer must not move this window")
         })
         var destination: CGPoint?
-        XCTAssertFalse(display.placeWindow(frame, ownerConnected: true, allowed: true) { destination = $0 })
+        XCTAssertFalse(display.placeWindow(frame, launchedIn: epoch, ownerConnected: true, allowed: true) { destination = $0 })
         XCTAssertEqual(destination, CGPoint(x: 2480, y: 240))
+    }
+
+    @MainActor
+    func testEnablingVirtualDisplayDoesNotMoveExistingLaunches() {
+        let bounds = CGRect(x: 1920, y: 0, width: 1920, height: 1080)
+        let frame = CGRect(x: 50, y: 50, width: 800, height: 600)
+        let display = HostVirtualDisplay(enabled: false, makeScreen: { .init(bounds: { bounds }) })
+        let existing = display.placementEpoch
+        display.setEnabled(true)
+        XCTAssertTrue(display.prepare())
+        XCTAssertTrue(display.placeWindow(frame, launchedIn: existing, ownerConnected: true, allowed: true) { _ in
+            XCTFail("Virtual display must not move a launch from before opt-in")
+        })
     }
 
     @MainActor

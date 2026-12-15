@@ -261,6 +261,26 @@ final class RemoteProxyTests: XCTestCase {
         XCTAssertEqual(detached.take(appID: "b").map(\.id), [2])
     }
 
+    func testReconnectKeepsDetachedWindowsOnlyForMatchingSurfaces() {
+        var detached = DetachedProxyWindows()
+        let original = RemoteSurface(window: .init(value: 8), app: .init(value: "editor"),
+                                     title: "Before", bounds: nil, instance: .init(value: 10))
+        detached.insert(original)
+        detached.insert(.init(window: .init(value: 9), app: original.app,
+                              title: "", bounds: nil, instance: original.instance))
+        let replayed = RemoteSurface(window: original.window, app: original.app, title: "After",
+                                     bounds: nil, instance: original.instance)
+        XCTAssertTrue(detached.refreshIfMatching(replayed))
+        detached.retain(ids: [replayed.id])
+        XCTAssertEqual(detached.take(appID: "editor").map(\.title), ["After"])
+
+        detached.insert(original)
+        let reused = RemoteSurface(window: original.window, app: original.app, title: "",
+                                    bounds: nil, instance: .init(value: 11))
+        XCTAssertFalse(detached.refreshIfMatching(reused))
+        XCTAssertTrue(detached.take(appID: "editor").isEmpty)
+    }
+
     func testOnlyNewMouseDownCanRequestFocus() {
         let move = RemoteInput.Pointer(x: 0.5, y: 0.5, buttons: 0)
         let press = RemoteInput.Pointer(x: 0.5, y: 0.5, buttons: 1)

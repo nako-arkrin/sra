@@ -9,17 +9,20 @@ final class HostVirtualDisplay {
     }
 
     private(set) var enabled: Bool
+    private(set) var placementEpoch: UUID?
     private let makeScreen: () -> Screen?
     private var screen: Screen?
 
     init(enabled: Bool, makeScreen: (() -> Screen?)? = nil) {
         self.enabled = enabled
+        placementEpoch = enabled ? UUID() : nil
         self.makeScreen = makeScreen ?? Self.createScreen
     }
 
     var bounds: CGRect? { screen?.bounds() }
 
     func setEnabled(_ enabled: Bool) {
+        if self.enabled != enabled { placementEpoch = enabled ? UUID() : nil }
         self.enabled = enabled
         if !enabled { stop() }
     }
@@ -35,9 +38,13 @@ final class HostVirtualDisplay {
 
     func stop() { screen = nil }
 
-    func placeWindow(_ frame: CGRect, ownerConnected: Bool, allowed: @autoclosure () -> Bool,
+    func mayPlaceWindows(launchedIn epoch: UUID?) -> Bool {
+        epoch != nil && epoch == placementEpoch
+    }
+
+    func placeWindow(_ frame: CGRect, launchedIn epoch: UUID?, ownerConnected: Bool, allowed: @autoclosure () -> Bool,
                      move: (CGPoint) -> Void) -> Bool {
-        guard enabled, ownerConnected else { return true }
+        guard mayPlaceWindows(launchedIn: epoch), ownerConnected else { return true }
         guard allowed(), let bounds else { return false }
         guard let origin = Self.destination(for: frame, on: bounds) else { return true }
         move(origin)

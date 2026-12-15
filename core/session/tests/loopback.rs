@@ -63,6 +63,7 @@ fn launch(id: &str) -> Body {
 }
 
 struct CatalogLoopback {
+    host_runtime: Arc<Host>,
     endpoint: quinn::Endpoint,
     address: SocketAddr,
     host: sra_security::DeviceId,
@@ -99,6 +100,7 @@ impl CatalogLoopback {
         let (completed, finished) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn({
             let approval = approval.clone();
+            let host = host.clone();
             async move {
                 while let Some(incoming) = listener.accept().await {
                     if let Ok(connection) = incoming.await {
@@ -112,6 +114,7 @@ impl CatalogLoopback {
             }
         });
         let mut fixture = Self {
+            host_runtime: host,
             endpoint: sra_transport::client(local)?,
             address,
             host: host_id,
@@ -188,6 +191,52 @@ async fn paired_catalog_does_not_take_busy_hosts_interactive_slot() -> Result<()
         Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn access_to_another_devices_window_requires_its_own_permission() -> Result<()> {
+    let (fixture, mut owner) = CatalogLoopback::start().await?;
+    owner.channels.control.tx.send(launch("editor")).await?;
+    let Body::WindowCreate(original) =
+        until(&mut owner, |body| matches!(body, Body::WindowCreate(_))).await?
+    else {
+        unreachable!()
+    };
+    let mut other = Client::connect_trusted(
+        &fixture.endpoint,
+        fixture.address,
+        fixture.host,
+        &fixture.catalog_key,
+        &fixture.catalog_trust,
+        None,
+    )
+    .await?;
+    assert!(matches!(
+        until(&mut other, |body| matches!(
+            body,
+            Body::WindowCreate(_) | Body::SessionReady(_)
+        ))
+        .await?,
+        Body::SessionReady(_)
+    ));
+    fixture.host_runtime.set_policy(
+        fixture.catalog_key.id(),
+        PeerPolicy {
+            apps: AppAccessPolicy::Selected(["editor".into()].into()),
+            allow_existing_windows: true,
+            ..Default::default()
+        },
+    );
+    let Body::WindowCreate(shared) =
+        until(&mut other, |body| matches!(body, Body::WindowCreate(_))).await?
+    else {
+        unreachable!()
+    };
+    assert_eq!(shared.window, original.window);
+    assert!(!shared.can_quit);
+    other.close();
+    owner.close();
+    Ok(())
 }
 
 #[tokio::test]
