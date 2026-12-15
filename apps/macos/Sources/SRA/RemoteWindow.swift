@@ -198,13 +198,17 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         self.requestResize = requestResize
         hostContentSize = size
         canvas = RemoteCanvas(id: surface.id, localIME: localIME, onDropFiles: onDropFiles, deliver: deliver)
-        if requestResize != nil {
-            canvas.layer?.contentsGravity = .topLeft
-            canvas.layer?.masksToBounds = true
+        let style: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
+        let screen = requestResize == nil ? nil : NSScreen.main ?? NSScreen.screens.first
+        let initialSize: NSSize
+        if let screen {
+            let available = NSWindow.contentRect(forFrameRect: screen.visibleFrame, styleMask: style).size
+            initialSize = Self.fittedSize(size, within: available)
+        } else {
+            initialSize = size
         }
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
+                              styleMask: style, backing: .buffered, defer: false, screen: screen)
         super.init(window: window)
         window.delegate = self
         window.title = surface.title
@@ -233,6 +237,10 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         ])
         window.acceptsMouseMovedEvents = true
         window.center()
+        if requestResize != nil {
+            canvas.layer?.masksToBounds = true
+            applyHostSize()
+        }
         window.makeFirstResponder(canvas)
     }
 
@@ -249,7 +257,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     func resize(_ bounds: RemoteSurface.Bounds) {
         surface.bounds = bounds
         hostContentSize = Self.contentSize(bounds, synchronized: requestResize != nil)
-        if liveResizeStart == nil { window?.setContentSize(hostContentSize) }
+        applyHostSize()
         if let pendingImage { display(pendingImage) }
     }
 
@@ -269,13 +277,41 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             liveResizeStart = nil
             lastResizeRequest = nil
             pendingImage = nil
-            if requestResize != nil { window?.setContentSize(hostContentSize) }
+            if requestResize != nil { applyHostSize() }
             updateLatency(nil)
             canvas.caret = nil
             canvas.editableText = false
         }
         canvas.reconnecting = reconnecting
         if !reconnecting, window?.isKeyWindow == true { canvas.refreshTextContext() }
+    }
+
+    private static func fittedSize(_ size: NSSize, within available: NSSize) -> NSSize {
+        let scale = min(1, available.width / size.width, available.height / size.height)
+        return NSSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
+    }
+
+    private func applyHostSize() {
+        guard liveResizeStart == nil, let window else { return }
+        guard requestResize != nil else {
+            window.setContentSize(hostContentSize)
+            return
+        }
+        guard let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            canvas.layer?.contentsGravity = .topLeft
+            window.setContentSize(hostContentSize)
+            return
+        }
+        let visible = screen.visibleFrame
+        let size = Self.fittedSize(hostContentSize, within: window.contentRect(forFrameRect: visible).size)
+        let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
+        let previous = window.frame
+        let frame = NSRect(x: max(visible.minX, min(previous.minX, visible.maxX - frameSize.width)),
+                           y: max(visible.minY, min(previous.maxY, visible.maxY) - frameSize.height),
+                           width: frameSize.width, height: frameSize.height)
+        canvas.layer?.contentsGravity = size == hostContentSize ? .topLeft : .resizeAspect
+        if frame != previous { window.setFrame(frame, display: true) }
+        canvas.updateCaretAnchor()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -299,6 +335,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         canvas.cancelComposition()
     }
     func windowDidMove(_ notification: Notification) { canvas.updateCaretAnchor() }
+    func windowDidChangeScreen(_ notification: Notification) {
+        if requestResize != nil { applyHostSize() }
+    }
     func windowWillStartLiveResize(_ notification: Notification) {
         guard requestResize != nil, !canvas.reconnecting else { return }
         liveResizeStart = canvas.bounds.size
@@ -318,7 +357,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if canvas.bounds.size != start || lastResizeRequest != nil {
             sendResize()
         } else {
-            window?.setContentSize(hostContentSize)
+            applyHostSize()
         }
         lastResizeRequest = nil
     }
