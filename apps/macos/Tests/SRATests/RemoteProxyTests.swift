@@ -628,6 +628,7 @@ final class RemoteProxyTests: XCTestCase {
         let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: { bounds, id in
             requests.append((bounds, id))
         })
+        controller.display(Data(count: 300 * 400 * 4), width: 300, height: 400)
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
         let initial = canvas.bounds.size
