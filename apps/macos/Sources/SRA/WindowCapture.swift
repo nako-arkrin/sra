@@ -1,5 +1,6 @@
 import Accelerate
 import CoreMedia
+import OSLog
 import ScreenCaptureKit
 
 struct WindowCaptureRequest: Decodable {
@@ -80,7 +81,7 @@ final class WindowCapturePool {
         if let existing = captures[window] {
             capture = existing
         } else {
-            capture = WindowCapture(source: makeSource(), size: size)
+            capture = WindowCapture(source: makeSource(), size: size, window: window)
             captures[window] = capture
         }
         let frame = await capture.frame(size: size, refresh: refresh, screenshot: screenshot)
@@ -101,15 +102,17 @@ final class WindowCapturePool {
 @MainActor
 private final class WindowCapture {
     private let source: any WindowFrameSource
+    private let window: UInt64
     private var size: WindowCaptureSize
     private var started = false
     private var stopped = false
     private var fallback = false
     private var transition: Task<Void, Never>?
 
-    init(source: any WindowFrameSource, size: WindowCaptureSize) {
+    init(source: any WindowFrameSource, size: WindowCaptureSize, window: UInt64) {
         self.source = source
         self.size = size
+        self.window = window
     }
 
     func frame(size: WindowCaptureSize, refresh: Bool, screenshot: () async -> Data?) async -> WindowCaptureFrame {
@@ -126,8 +129,11 @@ private final class WindowCapture {
                         } else {
                             try await source.start(size: size)
                             started = true
+                            StageDiagnostics.log.notice("host scstream_start_ok window=\(self.window, privacy: .public)")
                         }
                     } catch {
+                        let operation = started ? "resize" : "start"
+                        StageDiagnostics.log.error("host scstream_failed window=\(self.window, privacy: .public) operation=\(operation, privacy: .public) error=\(StageDiagnostics.captureError(error), privacy: .public)")
                         fallback = true
                         if started {
                             await source.stop()
@@ -139,6 +145,7 @@ private final class WindowCapture {
             }
             let frame = source.frame(refresh: refresh)
             if frame != .failed { return frame }
+            StageDiagnostics.log.notice("host scstream_fallback window=\(self.window, privacy: .public) reason=stream_stopped_or_first_frame_timeout")
             fallback = true
             started = false
             await source.stop()
@@ -163,10 +170,13 @@ private final class WindowCapture {
 @MainActor
 final class ScreenCaptureFrameSource: WindowFrameSource {
     private let filter: SCContentFilter
-    private let output = WindowStreamOutput()
+    private let output: WindowStreamOutput
     private var stream: SCStream?
 
-    init(filter: SCContentFilter) { self.filter = filter }
+    init(filter: SCContentFilter, window: UInt64) {
+        self.filter = filter
+        output = WindowStreamOutput(window: window)
+    }
 
     func start(size: WindowCaptureSize) async throws {
         output.expect(size)
@@ -193,12 +203,15 @@ final class ScreenCaptureFrameSource: WindowFrameSource {
 }
 
 final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let window: UInt64?
     private let lock = NSLock()
     private var size: WindowCaptureSize?
     private var latest: Data?
     private var fresh = false
     private var failed = false
     private var waitingSince: ContinuousClock.Instant?
+
+    init(window: UInt64? = nil) { self.window = window }
 
     func expect(_ size: WindowCaptureSize) {
         lock.withLock {
@@ -238,6 +251,9 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        if let window {
+            StageDiagnostics.log.error("host scstream_stopped window=\(window, privacy: .public) error=\(StageDiagnostics.captureError(error), privacy: .public)")
+        }
         lock.withLock {
             failed = true
             latest = nil

@@ -36,7 +36,7 @@ impl std::fmt::Display for ScreenRecordingDenied {
 impl std::error::Error for ScreenRecordingDenied {}
 
 #[derive(Debug)]
-pub struct InputTargetUnavailable;
+pub struct InputTargetUnavailable(pub Option<&'static str>);
 
 impl std::fmt::Display for InputTargetUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,6 +80,7 @@ pub trait WindowCapture: Send + Sync {
 pub trait WindowManager: Send + Sync {
     fn windows(&self) -> Result<Vec<ManagedWindow>>;
     fn focus(&self, window: u64) -> Result<()>;
+    fn window_stage(&self, _stage: &'static str, _window: u64) {}
 }
 
 pub trait WindowRenderer: Send + Sync {
@@ -412,7 +413,7 @@ impl InputInjector for MockPlatform {
     fn inject(&self, event: &InputEvent) -> Result<()> {
         let mut state = self.0.lock().unwrap();
         if state.input_target_unavailable {
-            return Err(InputTargetUnavailable.into());
+            return Err(InputTargetUnavailable(None).into());
         }
         if state.local_input {
             return Err(LocalInputActive.into());

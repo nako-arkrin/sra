@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CryptoKit
 import Darwin
+import OSLog
 import ScreenCaptureKit
 
 enum HostLocalInput {
@@ -39,6 +40,9 @@ final class MacHostBackend {
     private var catalogApps: [InstalledApp]?
     private var nextID: UInt64 = 0
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
+    private var launchDiagnostics: [pid_t: (until: ContinuousClock.Instant, next: ContinuousClock.Instant)] = [:]
+    private var screenshotFailureAt: [UInt64: ContinuousClock.Instant] = [:]
+    private var sessionPolicyLogged: Set<UInt64> = []
     private var windows: [UInt64: Surface] = [:]
     private let windowCaptures = WindowCapturePool()
     private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date, bounds: CGRect)?
@@ -54,6 +58,17 @@ final class MacHostBackend {
         let app: InstalledApp
         let pid: pid_t
         let window: SCWindow
+    }
+
+    private struct WindowStage: Decodable {
+        let name: String
+        let window: UInt64
+
+        init(from decoder: Decoder) throws {
+            var fields = try decoder.unkeyedContainer()
+            name = try fields.decode(String.self)
+            window = try fields.decode(UInt64.self)
+        }
     }
 
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
@@ -95,6 +110,15 @@ final class MacHostBackend {
             return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
         case "local_input_active": return Data((HostLocalInput.isActive() ? "true" : "false").utf8)
         case "windows": return await listWindows()
+        case "window_stage":
+            if let stage = try? JSONDecoder().decode(WindowStage.self, from: body) {
+                if stage.name == "window_session_policy_rejected" {
+                    guard let surface = windows[stage.window], launchDiagnostics[surface.pid] != nil,
+                          sessionPolicyLogged.insert(stage.window).inserted else { return Data() }
+                }
+                StageDiagnostics.log.notice("host \(stage.name, privacy: .public) window=\(stage.window, privacy: .public)")
+            }
+            return Data()
         case "launch": return await launch(body)
         case "open_file": return await openFile(body)
         case "capture": return await capture(body)
@@ -224,14 +248,22 @@ final class MacHostBackend {
         configuration.createsNewApplicationInstance = true
         configuration.promptsUserIfNeeded = false
         guard canLaunch(app.id, for: payload.peer) else { return nil }
-        guard let process = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration),
-              !existing.contains(process.processIdentifier), process.bundleIdentifier == app.bundleID,
+        guard let process = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration) else { return nil }
+        let pid = process.processIdentifier
+        StageDiagnostics.log.notice("host app_launched pid=\(pid, privacy: .public) bundle=\(app.bundleID, privacy: .public)")
+        guard !existing.contains(pid), process.bundleIdentifier == app.bundleID,
               process.bundleURL?.resolvingSymlinksInPath() == url,
-              let instance = instanceID(for: process) else { return nil }
+              let instance = instanceID(for: process) else {
+            StageDiagnostics.log.notice("host launch_identity_rejected pid=\(pid, privacy: .public)")
+            return nil
+        }
         guard canLaunch(app.id, for: payload.peer) else {
             process.terminate()
             return nil
         }
+        let now = ContinuousClock.now
+        launchDiagnostics[pid] = (now.advanced(by: .seconds(10)), now)
+        StageDiagnostics.log.notice("host launch_bound pid=\(pid, privacy: .public) instance=\(instance, privacy: .public)")
         return try? JSONSerialization.data(withJSONObject: ["instance": instance, "new_instance": true, "created_windows": []])
     }
 
@@ -331,10 +363,27 @@ final class MacHostBackend {
     }
 
     private func listWindows() async -> Data? {
-        guard !stopped, screenRecordingAllowed(),
-              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
-              !stopped
-        else {
+        let now = ContinuousClock.now
+        launchDiagnostics = launchDiagnostics.filter { $0.value.until > now }
+        let report = Set(launchDiagnostics.compactMap { $0.value.next <= now ? $0.key : nil })
+        for pid in report { launchDiagnostics[pid]?.next = now.advanced(by: .seconds(1)) }
+        let content: SCShareableContent?
+        if !stopped, screenRecordingAllowed() {
+            do {
+                content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            } catch {
+                if !report.isEmpty {
+                    StageDiagnostics.log.error("host window_enumeration_error error=\(StageDiagnostics.captureError(error), privacy: .public)")
+                }
+                content = nil
+            }
+        } else {
+            for pid in report {
+                StageDiagnostics.log.notice("host window_enumeration_blocked pid=\(pid, privacy: .public) reason=screen_recording_or_stopped")
+            }
+            content = nil
+        }
+        guard let content, !stopped else {
             windows.removeAll()
             windowCaptures.retain(windows: [])
             audioDisplays.removeAll()
@@ -342,20 +391,30 @@ final class MacHostBackend {
             return Data("[]".utf8)
         }
         audioDisplays = content.displays
-        let catalog = Dictionary(grouping: (catalogApps ?? model.installed).filter { model.policy.shares($0.id) }, by: \.bundleID)
+        let catalog = Dictionary(grouping: catalogApps ?? model.installed, by: \.bundleID)
         let previous = Dictionary(uniqueKeysWithValues: windows.values.map { ($0.window.windowID, $0) })
         var next: [UInt64: Surface] = [:]
         var catalogEntries: [[String: Any]] = []
-        for window in content.windows where window.windowLayer == 0 && window.frame.width >= 100 && window.frame.height >= 60 {
+        for window in content.windows {
+            let pid = window.owningApplication?.processID
+            func reportCandidate(_ reason: String) {
+                guard let pid, report.contains(pid) else { return }
+                StageDiagnostics.log.notice("host window_candidate pid=\(pid, privacy: .public) cg_window=\(window.windowID, privacy: .public) result=\(reason, privacy: .public)")
+            }
+            guard window.windowLayer == 0 else { reportCandidate("layer"); continue }
+            guard window.frame.width >= 100, window.frame.height >= 60 else { reportCandidate("size"); continue }
             guard let owner = window.owningApplication, let candidates = catalog[owner.bundleIdentifier],
                   let process = NSRunningApplication(processIdentifier: owner.processID),
                   let url = process.bundleURL?.resolvingSymlinksInPath(),
-                  let app = candidates.first(where: { $0.url == url }), app.launchURL != nil,
-                  let instance = instanceID(for: process) else { continue }
+                  candidates.contains(where: { $0.url == url }) else { reportCandidate("other_app"); continue }
+            guard let app = candidates.first(where: { $0.url == url && model.policy.shares($0.id) }),
+                  app.launchURL != nil else { reportCandidate("sharing_policy"); continue }
+            guard let instance = instanceID(for: process) else { reportCandidate("process_identity"); continue }
             let id: UInt64
             if let entry = previous[window.windowID], entry.instance == instance { id = entry.id }
             else { nextID += 1; id = nextID }
             next[id] = Surface(id: id, instance: instance, app: app, pid: owner.processID, window: window)
+            reportCandidate("eligible_window_\(id)")
             let rect = window.frame
             catalogEntries.append(["app": ["value": app.id], "window": [
                 "window": ["value": id], "instance": ["value": instance], "parent": NSNull(),
@@ -364,7 +423,21 @@ final class MacHostBackend {
                 ]
             ]])
         }
+        if !report.isEmpty {
+            let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+            for entry in all {
+                guard let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, report.contains(pid),
+                      let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                      (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue != true else { continue }
+                StageDiagnostics.log.notice("host window_candidate pid=\(pid, privacy: .public) cg_window=\(id, privacy: .public) result=offscreen")
+            }
+            for pid in report {
+                StageDiagnostics.log.notice("host window_enumeration pid=\(pid, privacy: .public) on_screen=\(content.windows.filter { $0.owningApplication?.processID == pid }.count, privacy: .public) eligible=\(next.values.filter { $0.pid == pid }.count, privacy: .public)")
+            }
+        }
         windows = next
+        sessionPolicyLogged.formIntersection(next.keys)
+        screenshotFailureAt = screenshotFailureAt.filter { next[$0.key] != nil }
         windowCaptures.retain(windows: Set(next.keys))
         processes = processes.filter { pid, value in
             NSRunningApplication(processIdentifier: pid)?.launchDate == value.launchDate
@@ -383,12 +456,17 @@ final class MacHostBackend {
         let filter = SCContentFilter(desktopIndependentWindow: surface.window)
         let size = WindowCaptureSize(filter: filter)
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {
-            ScreenCaptureFrameSource(filter: filter)
+            ScreenCaptureFrameSource(filter: filter, window: id)
         }, screenshot: {
-            guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter,
-                                                                          configuration: size.configuration())
-            else { return nil }
-            return await Task.detached { Self.encode(image) }.value
+            do {
+                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: size.configuration())
+                let data = await Task.detached { Self.encode(image) }.value
+                if data == nil { self.reportScreenshotFailure(window: id, reason: "rgba_conversion") }
+                return data
+            } catch {
+                self.reportScreenshotFailure(window: id, reason: StageDiagnostics.captureError(error))
+                return nil
+            }
         })
         guard !stopped, screenRecordingAllowed(), model.policy.shares(surface.app.id),
               windows[id]?.instance == surface.instance else { return Data() }
@@ -397,6 +475,13 @@ final class MacHostBackend {
         case .unchanged: return request.legacy ? Data() : Data([0])
         case .unavailable, .failed: return Data()
         }
+    }
+
+    private func reportScreenshotFailure(window: UInt64, reason: String) {
+        let now = ContinuousClock.now
+        guard screenshotFailureAt[window].map({ $0.duration(to: now) >= .seconds(2) }) ?? true else { return }
+        screenshotFailureAt[window] = now
+        StageDiagnostics.log.error("host fallback_screenshot_error window=\(window, privacy: .public) error=\(reason, privacy: .public)")
     }
 
     private nonisolated static func encode(_ image: CGImage) -> Data? {
@@ -428,21 +513,24 @@ final class MacHostBackend {
         let app = AXUIElementCreateApplication(pid)
         let localActivity = Data(#""local_input_active""#.utf8)
         guard !HostLocalInput.isActive() else { return localActivity }
-        let unresolved = Data(#""input_target_unavailable""#.utf8)
+        func unresolved(_ reason: String) -> Data {
+            StageDiagnostics.log.notice("host input_rejected window=\(surface.id, privacy: .public) pid=\(pid, privacy: .public) reason=\(reason, privacy: .public)")
+            return Data("\"input_target_unavailable:\(reason)\"".utf8)
+        }
         let menuAction = input.event.menuAction
         if menuAction != nil {
-            guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved }
+            guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved("menu_recheck") }
         }
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
-        guard let target = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved }
+        guard let target = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved("no_ax_window") }
         let sameTarget = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID &&
             inputTarget?.launchDate == launchDate && inputWindow.map { CFEqual($0, target) } == true
-        if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved }
+        if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved("held_input") }
         if !isFocused(target, in: app) {
-            guard buttons == 0, keys.isEmpty else { return unresolved }
+            guard buttons == 0, keys.isEmpty else { return unresolved("held_input") }
             let previous = sameTarget ? buttons : 0
             guard Self.canRaiseForInput(input.event, previousButtons: previous) else {
-                return hover ? Data() : unresolved
+                return hover ? Data() : unresolved("not_focused")
             }
             guard !HostLocalInput.isActive() else { return localActivity }
             guard Self.raiseAndConfirmFocus(raise: {
@@ -450,29 +538,29 @@ final class MacHostBackend {
                 _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
                 _ = process.activate(options: [])
                 return true
-            }, focused: { isFocused(target, in: app) }) else { return unresolved }
+            }, focused: { isFocused(target, in: app) }) else { return unresolved("focus_not_confirmed") }
         }
         if !sameTarget {
             releaseInput()
             inputTarget = (pid, surface.window.windowID, launchDate, surface.window.frame)
             inputWindow = target
         }
-        guard isFocused(target, in: app) else { return unresolved }
+        guard isFocused(target, in: app) else { return unresolved("not_focused") }
         guard !HostLocalInput.isActive() else { return localActivity }
         let flags = RemoteInput.flags(input.modifiers)
         if let text = input.event.textInsert?.text ?? input.event.text {
             guard let peer, canLaunch(surface.app.id, for: peer),
                   editableSelection(in: app, target: target) != nil,
-                  isFocused(target, in: app), canLaunch(surface.app.id, for: peer) else { return unresolved }
+                  isFocused(target, in: app), canLaunch(surface.app.id, for: peer) else { return unresolved("text_recheck") }
             guard !HostLocalInput.isActive() else { return localActivity }
             Self.postText(text, keyCode: input.event.textInsert?.macKeyCode, source: remoteEventSource, pid: pid)
         } else if let action = menuAction {
             guard let peer, canLaunch(surface.app.id, for: peer),
                   let item = menuTree(in: app).actions[action],
                   axAttribute(item, kAXEnabledAttribute) as? Bool == true,
-                  isFocused(target, in: app), canLaunch(surface.app.id, for: peer) else { return unresolved }
+                  isFocused(target, in: app), canLaunch(surface.app.id, for: peer) else { return unresolved("menu_recheck") }
             guard !HostLocalInput.isActive() else { return localActivity }
-            guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { return unresolved }
+            guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { return unresolved("menu_recheck") }
         } else if let key = input.event.key, let code = RemoteInput.keyCode(for: key.usage),
            !(flags.contains(.maskCommand) && [UInt32(0x2b), 0x14, 0x0b].contains(key.usage)) {
             let event = CGEvent(keyboardEventSource: remoteEventSource, virtualKey: code, keyDown: key.pressed)

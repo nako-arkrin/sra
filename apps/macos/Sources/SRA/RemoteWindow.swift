@@ -136,6 +136,7 @@ struct RemoteSurface: Codable, Identifiable {
     let app: WireID<String>?
     let title: String
     var bounds: Bounds?
+    var instance: WireID<UInt64>? = nil
     var id: UInt64 { window.value }
 }
 

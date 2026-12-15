@@ -171,6 +171,10 @@ impl WindowManager for NativePlatform {
     fn focus(&self, window: u64) -> Result<()> {
         self.request("focus", &window).map(|_| ())
     }
+
+    fn window_stage(&self, stage: &'static str, window: u64) {
+        let _ = self.request("window_stage", &(stage, window));
+    }
 }
 
 impl AppDiscovery for NativePlatform {
@@ -249,7 +253,23 @@ impl InputInjector for NativePlatform {
 
 fn translate_input_response(response: Vec<u8>) -> Result<()> {
     if response == br#""input_target_unavailable""# {
-        return Err(InputTargetUnavailable.into());
+        return Err(InputTargetUnavailable(None).into());
+    }
+    for (encoded, reason) in [
+        (b"no_ax_window".as_slice(), "no_ax_window"),
+        (b"held_input", "held_input"),
+        (b"not_focused", "not_focused"),
+        (b"focus_not_confirmed", "focus_not_confirmed"),
+        (b"menu_recheck", "menu_recheck"),
+        (b"text_recheck", "text_recheck"),
+    ] {
+        if response
+            .strip_prefix(b"\"input_target_unavailable:")
+            .and_then(|rest| rest.strip_suffix(b"\""))
+            == Some(encoded)
+        {
+            return Err(InputTargetUnavailable(Some(reason)).into());
+        }
     }
     if response == br#""local_input_active""# {
         return Err(LocalInputActive.into());
@@ -326,5 +346,27 @@ impl PermissionManager for NativePlatform {
 
     fn local_input_active(&self) -> bool {
         self.json("local_input_active", &()).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_only_known_input_rejection_categories() {
+        let error =
+            translate_input_response(br#""input_target_unavailable:no_ax_window""#.to_vec())
+                .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<InputTargetUnavailable>().unwrap().0,
+            Some("no_ax_window")
+        );
+        let legacy =
+            translate_input_response(br#""input_target_unavailable""#.to_vec()).unwrap_err();
+        assert_eq!(
+            legacy.downcast_ref::<InputTargetUnavailable>().unwrap().0,
+            None
+        );
     }
 }
