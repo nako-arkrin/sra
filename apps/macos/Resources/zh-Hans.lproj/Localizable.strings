@@ -96,7 +96,7 @@
 "Connecting to %@…" = "正在连接 %@…";
 "Connected to %@" = "已连接到 %@";
 "Show Window Latency Overlay" = "显示窗口延迟浮层";
-"Capture" = "抓屏";
+"Frame Read" = "取帧";
 "Encode" = "编码";
 "Network RTT" = "网络往返";
 "Decode" = "解码";
