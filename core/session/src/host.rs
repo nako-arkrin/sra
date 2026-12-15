@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use sra_graphics::{Encoder, VideoEncoder};
 use sra_input::InputState;
-use sra_platform_api::{FileAction, HostPlatform, ManagedWindow};
+use sra_platform_api::{CaptureUpdate, FileAction, HostPlatform, ManagedWindow};
 use sra_protocol::{
     AUDIO_PCM_BYTES, AppId, AppInstanceId, AppList, AppStateChanged, AudioBlock, Body, Capability,
     ClipboardPermission, ClipboardSync, Compression, Envelope, FilePermission, FileTransfer,
@@ -224,6 +224,7 @@ impl Host {
             capture_job: None,
             capture_live: Arc::new(Mutex::new(true)),
             retired_video: BTreeSet::new(),
+            capture_refresh: BTreeSet::new(),
             stale: BTreeMap::new(),
             paused,
             input: InputState::default(),
@@ -398,6 +399,7 @@ struct Runtime<'a> {
     capture_job: Option<CaptureJob>,
     capture_live: Arc<Mutex<bool>>,
     retired_video: BTreeSet<u64>,
+    capture_refresh: BTreeSet<u64>,
     paused: BTreeSet<u64>,
     input: InputState,
     pointer_buttons: BTreeMap<u64, u32>,
@@ -434,6 +436,7 @@ struct CaptureWork {
     window: u64,
     encoder: Encoder,
     slot: mpsc::OwnedPermit<PendingFrame>,
+    refresh: bool,
 }
 
 impl CaptureWork {
@@ -443,14 +446,16 @@ impl CaptureWork {
         video: Option<&dyn VideoEncoder>,
         compression: Compression,
     ) -> (Self, Result<Option<sra_protocol::FrameUpdate>>) {
-        let result = platform.capture(self.window).and_then(|image| {
-            self.encoder.update_adaptive_at(
+        let result = platform.capture_update(self.window, self.refresh).and_then(|update| match update {
+            CaptureUpdate::Frame(image) => self.encoder.update_adaptive_at(
                 self.window,
-                image.context("no captured image")?,
+                image,
                 compression,
                 video,
                 Instant::now(),
-            )
+            ),
+            CaptureUpdate::Unchanged => Ok(None),
+            CaptureUpdate::Unavailable => anyhow::bail!("no captured image"),
         });
         if result.is_err() {
             self.encoder.resync();
@@ -488,6 +493,9 @@ impl Drop for Runtime<'_> {
             .capture_live
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = false;
+        for window in self.encoders.keys().copied().chain(self.capture_job.as_ref().map(|job| job.window)) {
+            self.host.platform.stop_capture(window);
+        }
         if let Some(video) = &self.video_encoder {
             let running = self.capture_job.iter().map(|job| job.window);
             for window in self
@@ -936,6 +944,7 @@ impl Runtime<'_> {
                     && self.windows.contains_key(&window.value)
                 {
                     self.paused.insert(window.value);
+                    self.host.platform.stop_capture(window.value);
                     self.deactivate_input_window(window.value);
                     self.release_input();
                 }
@@ -1191,9 +1200,11 @@ impl Runtime<'_> {
 
     fn capture_work(&mut self, window: u64, slot: mpsc::OwnedPermit<PendingFrame>) -> CaptureWork {
         self.capture_cursor = Some(window);
+        let encoder = self.encoders.remove(&window).unwrap();
         CaptureWork {
             window,
-            encoder: self.encoders.remove(&window).unwrap(),
+            refresh: self.capture_refresh.contains(&window) || encoder.needs_lossless_recovery(),
+            encoder,
             slot,
         }
     }
@@ -1219,8 +1230,10 @@ impl Runtime<'_> {
             window,
             mut encoder,
             slot,
+            ..
         } = work;
         if disposition == CaptureDisposition::Remove {
+            self.host.platform.stop_capture(window);
             return;
         }
         let visible = !self.paused.contains(&window)
@@ -1230,13 +1243,18 @@ impl Runtime<'_> {
                 .get(&window)
                 .is_some_and(|entry| self.visible(entry, &self.host.policy(&self.peer)));
         if disposition == CaptureDisposition::Resync || !visible {
+            if !visible {
+                self.host.platform.stop_capture(window);
+            }
             encoder.resync();
+            self.capture_refresh.insert(window);
             self.encoders.insert(window, encoder);
             return;
         }
         self.encoders.insert(window, encoder);
         match frame {
             Ok(Some(mut frame)) => {
+                self.capture_refresh.remove(&window);
                 frame.window = Some(WindowId { value: window });
                 frame.stream = Some(StreamId { value: window });
                 let refreshed = self.stale.get_mut(&window).and_then(|pending| {
@@ -1254,6 +1272,7 @@ impl Runtime<'_> {
             }
             Ok(None) => {}
             Err(_) => {
+                self.capture_refresh.insert(window);
                 if !matches!(self.stale.insert(window, None), Some(None)) {
                     slot.send(PendingFrame {
                         body: Body::StreamResync(stream_for(window)),
@@ -1268,6 +1287,7 @@ impl Runtime<'_> {
     fn resync_capture(&mut self, window: u64) {
         if let Some(encoder) = self.encoders.get_mut(&window) {
             encoder.resync();
+            self.capture_refresh.insert(window);
         }
         if let Some(job) = &mut self.capture_job
             && job.window == window
@@ -1278,7 +1298,10 @@ impl Runtime<'_> {
     }
 
     fn remove_capture(&mut self, window: u64) {
-        self.encoders.remove(&window);
+        if self.encoders.remove(&window).is_some() {
+            self.host.platform.stop_capture(window);
+        }
+        self.capture_refresh.remove(&window);
         if let Some(job) = &mut self.capture_job
             && job.window == window
         {
@@ -1587,6 +1610,7 @@ mod tests {
             capture_job: None,
             capture_live: Arc::new(Mutex::new(true)),
             retired_video: BTreeSet::new(),
+            capture_refresh: BTreeSet::new(),
             stale: BTreeMap::new(),
             paused: BTreeSet::new(),
             input: InputState::default(),

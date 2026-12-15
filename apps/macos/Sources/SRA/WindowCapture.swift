@@ -1,0 +1,278 @@
+import Accelerate
+import CoreMedia
+import ScreenCaptureKit
+
+struct WindowCaptureRequest: Decodable {
+    let window: UInt64
+    let refresh: Bool
+    let legacy: Bool
+
+    private enum CodingKeys: CodingKey { case window, refresh }
+
+    init(from decoder: Decoder) throws {
+        if let window = try? decoder.singleValueContainer().decode(UInt64.self) {
+            self.window = window
+            refresh = true
+            legacy = true
+        } else {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            window = try values.decode(UInt64.self, forKey: .window)
+            refresh = try values.decode(Bool.self, forKey: .refresh)
+            legacy = false
+        }
+    }
+}
+
+struct WindowCaptureSize: Equatable {
+    let width: Int
+    let height: Int
+
+    init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+    }
+
+    init(filter: SCContentFilter) {
+        let size = filter.contentRect.size
+        let scale = min(CGFloat(filter.pointPixelScale), 1920 / max(1, size.width), 1200 / max(1, size.height))
+        self.init(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)))
+    }
+
+    func configuration() -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        config.ignoreGlobalClipSingleWindow = true
+        if #available(macOS 14.2, *) { config.includeChildWindows = true }
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+        config.queueDepth = 3
+        config.scalesToFit = true
+        return config
+    }
+}
+
+enum WindowCaptureFrame: Equatable {
+    case frame(Data)
+    case unchanged
+    case unavailable
+    case failed
+}
+
+@MainActor
+protocol WindowFrameSource: AnyObject {
+    func start(size: WindowCaptureSize) async throws
+    func resize(to size: WindowCaptureSize) async throws
+    func stop() async
+    func frame(refresh: Bool) -> WindowCaptureFrame
+}
+
+@MainActor
+final class WindowCapturePool {
+    private var captures: [UInt64: WindowCapture] = [:]
+
+    func frame(window: UInt64, size: WindowCaptureSize, refresh: Bool,
+               makeSource: () -> any WindowFrameSource, screenshot: () async -> Data?) async -> WindowCaptureFrame {
+        let capture: WindowCapture
+        if let existing = captures[window] {
+            capture = existing
+        } else {
+            capture = WindowCapture(source: makeSource(), size: size)
+            captures[window] = capture
+        }
+        let frame = await capture.frame(size: size, refresh: refresh, screenshot: screenshot)
+        return captures[window] === capture ? frame : .unavailable
+    }
+
+    func stop(window: UInt64) {
+        captures.removeValue(forKey: window)?.stop()
+    }
+
+    func retain(windows: Set<UInt64>) {
+        for window in Array(captures.keys) where !windows.contains(window) {
+            stop(window: window)
+        }
+    }
+}
+
+@MainActor
+private final class WindowCapture {
+    private let source: any WindowFrameSource
+    private var size: WindowCaptureSize
+    private var started = false
+    private var stopped = false
+    private var fallback = false
+    private var transition: Task<Void, Never>?
+
+    init(source: any WindowFrameSource, size: WindowCaptureSize) {
+        self.source = source
+        self.size = size
+    }
+
+    func frame(size: WindowCaptureSize, refresh: Bool, screenshot: () async -> Data?) async -> WindowCaptureFrame {
+        guard !stopped else { return .unavailable }
+        if !fallback {
+            if transition != nil { return .unchanged }
+            if !started || size != self.size {
+                self.size = size
+                transition = Task {
+                    defer { transition = nil }
+                    do {
+                        if started {
+                            try await source.resize(to: size)
+                        } else {
+                            try await source.start(size: size)
+                            started = true
+                        }
+                    } catch {
+                        fallback = true
+                        if started {
+                            await source.stop()
+                            started = false
+                        }
+                    }
+                }
+                return .unchanged
+            }
+            let frame = source.frame(refresh: refresh)
+            if frame != .failed { return frame }
+            fallback = true
+            started = false
+            await source.stop()
+        }
+        guard !stopped, let bytes = await screenshot(), !stopped else { return .unavailable }
+        return .frame(bytes)
+    }
+
+    func stop() {
+        stopped = true
+        let pending = transition
+        Task {
+            await pending?.value
+            if started {
+                started = false
+                await source.stop()
+            }
+        }
+    }
+}
+
+@MainActor
+final class ScreenCaptureFrameSource: WindowFrameSource {
+    private let filter: SCContentFilter
+    private let output = WindowStreamOutput()
+    private var stream: SCStream?
+
+    init(filter: SCContentFilter) { self.filter = filter }
+
+    func start(size: WindowCaptureSize) async throws {
+        output.expect(size)
+        let stream = SCStream(filter: filter, configuration: size.configuration(), delegate: output)
+        try stream.addStreamOutput(output, type: .screen,
+                                   sampleHandlerQueue: DispatchQueue(label: "SRA.WindowCapture", qos: .userInitiated))
+        try await stream.startCapture()
+        self.stream = stream
+    }
+
+    func resize(to size: WindowCaptureSize) async throws {
+        output.expect(size)
+        try await stream?.updateConfiguration(size.configuration())
+    }
+
+    func stop() async {
+        guard let stream else { return }
+        self.stream = nil
+        output.clear()
+        try? await stream.stopCapture()
+    }
+
+    func frame(refresh: Bool) -> WindowCaptureFrame { output.frame(refresh: refresh) }
+}
+
+final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var size: WindowCaptureSize?
+    private var latest: Data?
+    private var fresh = false
+    private var failed = false
+    private var waitingSince: ContinuousClock.Instant?
+
+    func expect(_ size: WindowCaptureSize) {
+        lock.withLock {
+            self.size = size
+            latest = nil
+            fresh = false
+            waitingSince = .now
+        }
+    }
+
+    func clear() {
+        lock.withLock {
+            size = nil
+            latest = nil
+            fresh = false
+            waitingSince = nil
+        }
+    }
+
+    func frame(refresh: Bool) -> WindowCaptureFrame {
+        lock.withLock {
+            if failed || waitingSince.map({ $0.duration(to: .now) >= .seconds(2) }) == true { return .failed }
+            guard let latest, fresh || refresh else { return .unchanged }
+            fresh = false
+            return .frame(latest)
+        }
+    }
+
+    func receive(status: SCFrameStatus, size: WindowCaptureSize, pixels: () -> Data?) {
+        guard status == .complete, lock.withLock({ self.size == size && !failed }), let data = pixels() else { return }
+        lock.withLock {
+            guard self.size == size, !failed else { return }
+            latest = data
+            fresh = true
+            waitingSince = nil
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        lock.withLock {
+            failed = true
+            latest = nil
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+                  as? [[SCStreamFrameInfo: Any]],
+              let raw = attachments.first?[.status] as? Int, let status = SCFrameStatus(rawValue: raw),
+              let buffer = sampleBuffer.imageBuffer else { return }
+        let size = WindowCaptureSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        receive(status: status, size: size) { Self.rgba(buffer, size: size) }
+    }
+
+    static func rgba(_ buffer: CVPixelBuffer, size: WindowCaptureSize) -> Data? {
+        let width = size.width, height = size.height
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              width > 0, height > 0, width <= 1920, height <= 1200,
+              width == CVPixelBufferGetWidth(buffer), height == CVPixelBufferGetHeight(buffer),
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let header = [UInt32(width).bigEndian, UInt32(height).bigEndian]
+        var data = Data(count: 8 + width * height * 4)
+        let result = data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            let output = bytes.baseAddress!
+            header.withUnsafeBytes { output.copyMemory(from: $0.baseAddress!, byteCount: 8) }
+            var source = vImage_Buffer(data: base, height: vImagePixelCount(height), width: vImagePixelCount(width),
+                                       rowBytes: CVPixelBufferGetBytesPerRow(buffer))
+            var destination = vImage_Buffer(data: output.advanced(by: 8), height: source.height, width: source.width,
+                                            rowBytes: width * 4)
+            return vImagePermuteChannels_ARGB8888(&source, &destination, [2, 1, 0, 3], vImage_Flags(kvImageNoFlags))
+        }
+        return result == kvImageNoError ? data : nil
+    }
+}
