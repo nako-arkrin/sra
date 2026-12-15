@@ -77,6 +77,8 @@ message FrameUpdate {
   uint32 width = 4; uint32 height = 5; bool full = 6; repeated Tile tiles = 7;
   repeated ScrollRect copies = 8;
   VideoFrame video = 9;
+  optional uint32 capture_us = 10;
+  optional uint32 encode_us = 11;
 }
 message Stream { WindowId window = 1; StreamId stream = 2; }
 message InputEvent {
