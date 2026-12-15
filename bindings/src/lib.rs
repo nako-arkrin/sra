@@ -9,7 +9,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -69,6 +69,7 @@ pub struct SraHandle {
     callbacks: Callbacks,
     audio: Mutex<SraAudioCallback>,
     host: Mutex<Option<HostService>>,
+    host_release: Mutex<Option<mpsc::Receiver<()>>>,
     next_host: AtomicU64,
     client: Mutex<Option<client::Commands>>,
     video_decoder: Mutex<Option<Arc<dyn VideoDecoder>>>,
@@ -81,6 +82,7 @@ struct HostService {
     host: Arc<Host>,
     endpoint: quinn::Endpoint,
     task: tokio::task::JoinHandle<()>,
+    released: Option<mpsc::Receiver<()>>,
 }
 
 impl Drop for HostService {
@@ -320,6 +322,7 @@ unsafe fn create_node(
         },
         audio: Mutex::default(),
         host: Mutex::default(),
+        host_release: Mutex::default(),
         next_host: AtomicU64::new(1),
         client: Mutex::default(),
         video_decoder: Mutex::default(),
@@ -403,14 +406,15 @@ pub unsafe extern "C" fn sra_start_host(
     if current.is_some() {
         return -1;
     }
-    let endpoint = {
+    let (endpoint, released) = {
         let _entered = handle.runtime.enter();
-        let Ok(endpoint) =
-            sra_transport::listen((Ipv4Addr::UNSPECIFIED, port).into(), &handle.identity)
-        else {
+        let Ok(listener) = sra_transport::listen_with_release(
+            (Ipv4Addr::UNSPECIFIED, port).into(),
+            &handle.identity,
+        ) else {
             return -1;
         };
-        endpoint
+        listener
     };
     let Ok(address) = endpoint.local_addr() else {
         return -1;
@@ -526,6 +530,7 @@ pub unsafe extern "C" fn sra_start_host(
         host,
         endpoint,
         task,
+        released: Some(released),
     });
     0
 }
@@ -539,8 +544,28 @@ pub unsafe extern "C" fn sra_stop_host(handle: *const SraHandle) -> i32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return -1;
     };
-    drop(handle.host.lock().unwrap().take());
+    let mut current = handle.host.lock().unwrap();
+    if let Some(mut host) = current.take() {
+        *handle.host_release.lock().unwrap() = host.released.take();
+        drop(host);
+    }
     0
+}
+
+/// Wait for a stopped Host's UDP socket to be released after QUIC shutdown.
+///
+/// # Safety
+/// Handle must be live. Call after stopping the Host, off the UI and callback
+/// threads; do not race destruction or another Host lifecycle operation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_wait_host_stopped(handle: *const SraHandle) {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return;
+    };
+    let released = handle.host_release.lock().unwrap().take();
+    if let Some(released) = released {
+        let _ = released.recv();
+    }
 }
 
 /// Return the active Host generation, or zero when not hosting.
