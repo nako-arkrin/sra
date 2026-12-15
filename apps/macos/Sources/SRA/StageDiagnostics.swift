@@ -7,6 +7,7 @@ enum StageDiagnostics {
 
     enum Event: String {
         case hostStarted = "host_started", peerConnected = "host_peer_connected", peerDisconnected = "host_peer_disconnected"
+        case hostConnectionError = "host_connection_error"
         case discovered, connectAttempt = "connect_attempt", connectRejected = "connect_rejected"
         case pairingRequested = "pairing_requested", pairingDecision = "pairing_decision"
         case connected, handshake, connectionError = "connection_error", reconnecting, reconnectAttempt = "reconnect_attempt", disconnected
@@ -26,10 +27,12 @@ enum StageDiagnostics {
     }
 
     enum Side: String { case host, client }
+    enum ConnectionPhase: String { case pairing, negotiation, admission, session_setup }
 
     enum Detail: String {
         case unknown, automatic, manual, accepted, declined, expired, busy, blocked, ok, failed
         case direct, lan, tailscale, relay, resumed, fresh, stopped, timeout, transport, unpaired
+        case trust_persistence
         case malformed, policy, permission, unavailable, workspace, identity, eligible
         case layer, size, offscreen_inactive, other_app, sharing_policy, process_identity, virtual_display, not_in_sc
         case recording_or_stopped, accessibility, display_creation, resize, start, rgba_conversion
@@ -43,10 +46,12 @@ enum StageDiagnostics {
     }
 
     static func record(_ side: Side, _ event: Event, _ detail: Detail? = nil,
-                       window: UInt64? = nil, code: Int? = nil, count: Int? = nil, elapsedMs: Int? = nil) {
-        let message = buffer.append(side, event, detail, window: window, code: code, count: count, elapsedMs: elapsedMs)
+                       window: UInt64? = nil, code: Int? = nil, count: Int? = nil, elapsedMs: Int? = nil,
+                       phase: ConnectionPhase? = nil) {
+        let message = buffer.append(side, event, detail, window: window, code: code, count: count,
+                                    elapsedMs: elapsedMs, phase: phase)
         switch event {
-        case .windowEnumerationError, .streamError, .streamStopped, .screenshotError, .virtualDisplayUnavailable:
+        case .hostConnectionError, .windowEnumerationError, .streamError, .streamStopped, .screenshotError, .virtualDisplayUnavailable:
             log.error("\(message, privacy: .public)")
         default:
             log.notice("\(message, privacy: .public)")
@@ -69,13 +74,15 @@ final class DiagnosticBuffer: @unchecked Sendable {
 
     @discardableResult
     func append(_ side: StageDiagnostics.Side, _ event: StageDiagnostics.Event, _ detail: StageDiagnostics.Detail? = nil,
-                window: UInt64? = nil, code: Int? = nil, count: Int? = nil, elapsedMs: Int? = nil) -> String {
+                window: UInt64? = nil, code: Int? = nil, count: Int? = nil, elapsedMs: Int? = nil,
+                phase: StageDiagnostics.ConnectionPhase? = nil) -> String {
         lock.lock()
         defer { lock.unlock() }
         let time = started.duration(to: .now).components
         let milliseconds = time.seconds * 1_000 + time.attoseconds / 1_000_000_000_000_000
         var line = "+\(milliseconds)ms \(side.rawValue) \(event.rawValue)"
         if let detail { line += " result=\(detail.rawValue)" }
+        if let phase { line += " phase=\(phase.rawValue)" }
         if let window {
             if windows[side]?[window] == nil {
                 if windows[side, default: [:]].count == entries.count { windows[side]?.removeAll() }

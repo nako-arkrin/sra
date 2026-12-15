@@ -1320,6 +1320,10 @@ final class CoreSession: ObservableObject {
             hostPeers.removeAll { $0.id == peer }
             if connected { hostPeers.append(RemoteDevice(id: peer, name: displayName(peer))) }
             hostBackend?.setHostPeers(Set(hostPeers.map(\.id)))
+        case "host_connection_error":
+            let phase = (payload["phase"] as? String).flatMap(StageDiagnostics.ConnectionPhase.init(rawValue:))
+            StageDiagnostics.record(.host, .hostConnectionError, .init(sanitizing: payload["reason"] as? String),
+                                    phase: phase)
         case "discovered":
             guard let id = payload["device"] as? String, let name = payload["name"] as? String,
                   let address = payload["address"] as? String, !address.contains("[") else { return }
@@ -1507,9 +1511,10 @@ final class CoreSession: ObservableObject {
             resetConnectionAttempt()
         case "error":
             let notPaired = payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED
+            let hostBusy = payload["code"] as? Int32 == SRA_ERR_HOST_BUSY
             if let start = connectStarted, connecting != nil {
                 let elapsed = start.duration(to: .now).components
-                StageDiagnostics.record(.client, .connectionError, notPaired ? .unpaired : .failed,
+                StageDiagnostics.record(.client, .connectionError, notPaired ? .unpaired : hostBusy ? .busy : .failed,
                                         elapsedMs: Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000))
             }
             if notPaired,
@@ -1525,9 +1530,13 @@ final class CoreSession: ObservableObject {
                     prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
                 }
                 promptQueue.removeAll { !$0.host }
-                error = notPaired
-                    ? String(localized: "This Mac is no longer paired. Forget it in Settings, then pair again.")
-                    : (envelope["data"] as? String ?? CoreError.failed.localizedDescription)
+                if notPaired {
+                    error = String(localized: "This Mac is no longer paired. Forget it in Settings, then pair again.")
+                } else if hostBusy {
+                    error = String(localized: "The Host is already sharing with another client. Try again after it disconnects.")
+                } else {
+                    error = envelope["data"] as? String ?? CoreError.failed.localizedDescription
+                }
             }
             disconnecting = false
             resetConnectionAttempt()

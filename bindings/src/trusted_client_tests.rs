@@ -277,6 +277,85 @@ fn with_event_handle(
 }
 
 #[test]
+fn accepted_pairing_when_host_is_busy() -> anyhow::Result<()> {
+    fn until(events: &mpsc::Receiver<Value>, kind: &str) -> anyhow::Result<Value> {
+        for _ in 0..20 {
+            let event = events.recv_timeout(Duration::from_secs(5))?;
+            if event["event"] == kind {
+                return Ok(event);
+            }
+        }
+        anyhow::bail!("missing {kind}");
+    }
+
+    with_event_handle(|host, host_events| {
+        assert_eq!(
+            unsafe {
+                sra_start_host(
+                    host,
+                    0,
+                    c"Pairing test".as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let started = until(&host_events, "host_started")?;
+        let port = started["data"]["port"].as_u64().unwrap();
+        let address = CString::new(format!("127.0.0.1:{port}"))?;
+        let host_id = unsafe { (*host).identity.id() };
+        let peer = CString::new(hex::encode(host_id))?;
+        let accept = |client, events: &mpsc::Receiver<Value>| -> anyhow::Result<()> {
+            assert_eq!(
+                unsafe { sra_start_client(client, address.as_ptr(), peer.as_ptr()) },
+                0
+            );
+            let on_host = until(&host_events, "pairing")?;
+            let on_client = until(events, "pairing")?;
+            assert_eq!(on_host["data"]["code"], on_client["data"]["code"]);
+            for (handle, event) in [(host.cast_const(), on_host), (client, on_client)] {
+                let token = event["data"]["token"].as_u64().unwrap();
+                assert_eq!(unsafe { sra_pair_approve(handle, token, true) }, 0);
+            }
+            Ok(())
+        };
+        with_event_handle(|first, first_events| {
+            accept(first, &first_events)?;
+            until(&first_events, "connected")?;
+            let active = until(&host_events, "host_peer")?;
+            assert_eq!(active["data"]["connected"], true);
+            with_event_handle(|second, second_events| {
+                accept(second, &second_events)?;
+                let error = until(&second_events, "error")?;
+                assert_eq!(error["data"]["code"], SRA_ERR_HOST_BUSY);
+                let failure = until(&host_events, "host_connection_error")?;
+                assert_eq!(failure["data"]["phase"], "admission");
+                assert_eq!(failure["data"]["reason"], "busy");
+                assert_eq!(
+                    failure["data"]["host_generation"],
+                    started["data"]["host_generation"]
+                );
+                let client = CString::new(hex::encode(unsafe { (*second).identity.id() }))?;
+                assert!(unsafe { sra_peer_is_trusted(host, client.as_ptr()) });
+                assert!(unsafe { sra_peer_is_trusted(second, peer.as_ptr()) });
+                assert_eq!(
+                    unsafe { sra_client_send(first, c"{\"command\":\"list_apps\"}".as_ptr()) },
+                    0
+                );
+                for _ in 0..10 {
+                    let protocol = until(&first_events, "protocol")?;
+                    if protocol["data"]["AppList"].is_object() {
+                        return Ok(());
+                    }
+                }
+                anyhow::bail!("active client did not receive its catalog");
+            })
+        })
+    })
+}
+
+#[test]
 fn host_relay_edits_keep_saved_direct_address_and_session() -> anyhow::Result<()> {
     with_event_handle(|host, host_events| {
         with_event_handle(|client, client_events| {

@@ -90,6 +90,7 @@
 "Input was not sent: the Host could not verify the menu action." = "未发送输入：主机未能复核菜单操作。";
 "Input was not sent: the Host could not verify the editable text target." = "未发送输入：主机未能复核可编辑文本目标。";
 "The Host is in use locally. Remote input is paused." = "主机正在本地使用，远程输入已暂停。";
+"The Host is already sharing with another client. Try again after it disconnects." = "主机正在与另一台客户端共享。请在对方断开连接后重试。";
 "Experimental remote windows" = "实验性远程窗口";
 "Try opening a shared app after pairing. Remote windows are not yet verified end to end." = "配对后可尝试打开共享应用。远程窗口尚未通过端到端实测。";
 "Advanced" = "高级";

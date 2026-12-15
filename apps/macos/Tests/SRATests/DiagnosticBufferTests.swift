@@ -30,6 +30,13 @@ final class DiagnosticBufferTests: XCTestCase {
     }
 
     @MainActor
+    func testHostConnectionFailureReportsPhaseAndReason() {
+        let buffer = DiagnosticBuffer()
+        buffer.append(.host, .hostConnectionError, .busy, phase: .admission)
+        XCTAssertTrue(buffer.report(role: .host).contains("host host_connection_error result=busy phase=admission"))
+    }
+
+    @MainActor
     func testCopyButtonWritesPlainTextForEveryRole() {
         let buffer = DiagnosticBuffer()
         buffer.append(.host, .hostStarted)

@@ -18,8 +18,8 @@ use sra_graphics::VideoDecoder;
 use sra_platform_api::{HostPlatform, MockPlatform};
 use sra_protocol::SessionId;
 use sra_relay::{Bridges, Relay};
-use sra_security::{DeviceId, Identity, PeerPolicy};
-use sra_session::{Approval, ApprovalRequest, Host, NotPaired, Trust};
+use sra_security::{DeviceId, Identity, PeerPolicy, SecurityError};
+use sra_session::{Approval, ApprovalRequest, Host, HostBusy, HostSessionPhase, NotPaired, Trust};
 use tokio::{
     runtime::Runtime,
     sync::{oneshot, watch},
@@ -403,9 +403,34 @@ pub unsafe extern "C" fn sra_start_host(
                             );
                         });
                     tokio::pin!(session);
-                    tokio::select! {
-                        _ = &mut session => {}
-                        _ = bridge_down => { let _ = session.await; }
+                    let result = tokio::select! {
+                        result = &mut session => result,
+                        _ = bridge_down => session.await,
+                    };
+                    if let Err(error) = result
+                        && let Some(phase) = error.downcast_ref::<HostSessionPhase>()
+                    {
+                        let reason = if error.is::<HostBusy>() {
+                            "busy"
+                        } else if error.is::<NotPaired>() {
+                            "unpaired"
+                        } else if error.is::<tokio::time::error::Elapsed>() {
+                            "timeout"
+                        } else if matches!(error.downcast_ref::<SecurityError>(), Some(SecurityError::Io(_))) {
+                            "trust_persistence"
+                        } else if error.is::<quinn::ConnectionError>()
+                            || error.is::<quinn::ReadError>()
+                            || error.is::<quinn::WriteError>()
+                        {
+                            "transport"
+                        } else {
+                            "failed"
+                        };
+                        callbacks.event("host_connection_error", json!({
+                            "host_generation": generation,
+                            "phase": phase.as_str(),
+                            "reason": reason,
+                        }));
                     }
                 }
             });
@@ -525,6 +550,7 @@ pub unsafe extern "C" fn sra_start_client(
 }
 
 pub const SRA_ERR_NOT_PAIRED: i32 = -2;
+pub const SRA_ERR_HOST_BUSY: i32 = -3;
 
 /// Request a catalog from a paired host without changing the interactive client.
 /// Completion arrives as a `catalog` event carrying the peer and either apps or an error code.
@@ -797,11 +823,18 @@ fn start_client(
     };
     handle.runtime.spawn(async move {
         if let Err(error) = node.run(rx).await {
-            if error.is::<NotPaired>() {
+            let code = if error.is::<NotPaired>() {
+                Some(SRA_ERR_NOT_PAIRED)
+            } else if error.is::<HostBusy>() {
+                Some(SRA_ERR_HOST_BUSY)
+            } else {
+                None
+            };
+            if let Some(code) = code {
                 node.callbacks.event(
                     "error",
                     json!({
-                        "code": SRA_ERR_NOT_PAIRED,
+                        "code": code,
                         "message": error.to_string()
                     }),
                 );
