@@ -1323,9 +1323,17 @@ final class CoreSession: ObservableObject {
         }
     }
 
-    func pairAgain(to device: RemoteDevice) {
-        guard connected == nil, canRefreshConnection(to: device.id) else { return }
-        connect(device, manual: true, reauthorize: true)
+    func canPairAgain(to peer: String, directAddress: String?) -> Bool {
+        guard let handle, role?.connects == true, peer != deviceID, connected == nil, connecting == nil,
+              !disconnecting, !reconnecting, catalogRequests[peer] == nil,
+              sra_peer_is_trusted_for(handle, peer, false) else { return false }
+        let routes = networkAddresses(for: peer, manual: true, trustedOnly: true, directAddress: directAddress)
+        return routes.lan != nil || !routes.direct.isEmpty || relay != nil
+    }
+
+    func pairAgain(to device: RemoteDevice, directAddress: String? = nil) {
+        guard canPairAgain(to: device.id, directAddress: directAddress) else { return }
+        connect(device, manual: true, directAddress: directAddress, reauthorize: true)
     }
 
     private func networkAddresses(for peer: String, manual: Bool, trustedOnly: Bool,

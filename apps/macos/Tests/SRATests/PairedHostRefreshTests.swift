@@ -158,7 +158,6 @@ final class PairedHostRefreshTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: sealed), migratedFile)
         XCTAssertTrue(a.pairedClients.isEmpty)
 
-        try bTrust.saveEndpoint("127.0.0.1:\(aPort)", for: aID, authenticatedPeer: aID)
         b.start(role: .both, keepTrustWhenInactive: false)
         try await eventually("B starts sharing") { b.hostPort != nil }
         let bPort = try XCTUnwrap(b.hostPort)
@@ -168,15 +167,20 @@ final class PairedHostRefreshTests: XCTestCase {
         a.disconnect()
         try await eventually("A disconnects from B") { a.connected == nil && b.hostPeers.isEmpty }
 
-        b.refreshConnection(to: aDevice)
+        let currentAddress = "127.0.0.1:\(aPort)"
+        b.connectManually(to: aDevice, directAddress: currentAddress)
         try await eventually("Trusted-only reverse connection is refused") { b.error != nil && b.connecting == nil }
         XCTAssertNil(a.prompt)
         XCTAssertNil(b.connected)
-        b.pairAgain(to: aDevice)
+        XCTAssertNil(b.lastEndpoints[aID])
+        XCTAssertTrue(b.canPairAgain(to: aID, directAddress: currentAddress))
+        b.pairAgain(to: aDevice, directAddress: currentAddress)
         try await eventually("Explicit retry prompts A to approve") { a.prompt?.host == true && b.prompt?.host == false }
         XCTAssertEqual(a.prompt?.code, b.prompt?.code)
+        XCTAssertNil(b.lastEndpoints[aID])
         a.answer(true)
         try await eventually("A's local approval permits the session") { b.connected == aID }
+        XCTAssertEqual(b.lastEndpoints[aID], currentAddress)
         b.disconnect()
         try await eventually("B disconnects before A restarts") { b.connected == nil && a.hostPeers.isEmpty }
 

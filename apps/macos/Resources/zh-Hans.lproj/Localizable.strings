@@ -20,6 +20,7 @@
 "Last Connected Address" = "上次连接地址";
 "Refresh Connection" = "刷新连接";
 "Pair Again" = "重新配对";
+"Enter the Host’s current numeric IP address and port, or leave the address blank to try a known route." = "请输入被控 Mac 当前的数字 IP 地址和端口，或留空以尝试已知的连接路径。";
 "Incoming access requires local pairing approval." = "来访设备必须在本机重新获得配对批准。";
 "The remote Mac requires pairing approval. Choose Pair Again to request it." = "远程 Mac 需要批准配对。请选择「重新配对」发送请求。";
 "This Mac" = "这台 Mac";
