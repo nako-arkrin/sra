@@ -18,6 +18,8 @@ If the Host already has an interactive session, a second client receives an asyn
 
 Pairing errors are asynchronous: `SRA_ERR_PAIRING_DECLINED` (-4), `SRA_ERR_PAIRING_EXPIRED` (-5, after 30 seconds), or `SRA_ERR_PAIRING_INCOMPATIBLE` (-6, when first pairing with a version that doesn't support Host-only approval).
 
+New pairings grant trust for the direction used to pair; connecting to a Host never lets it connect back without a separate local approval. Existing allowlist entries with no direction still authorize both directions. Use `sra_peer_is_trusted_for` for direction-specific checks; `sra_peer_is_trusted` only means the peer is trusted in at least one direction.
+
 The `connected` event carries `{"session":"<64 hex>","resumed":bool}`. Save `session` per Host and pass it to `sra_start_client_resume(handle, address, peer_hex, session_hex, allow_pairing)` on a later connection to continue that session's windows; it behaves like `sra_start_client` when `allow_pairing` is true and like `sra_start_client_trusted` otherwise, returns -1 for a malformed session, and reports `resumed: false` when the Host no longer has that session.
 
 Use `sra_fetch_catalog` to read an additional paired Host's catalog without changing the interactive client. After a successful start, the `catalog` event contains `data.peer` (the Host's hex ID) and either `data.list` (an AppList response) or `data.code` (including `SRA_ERR_NOT_PAIRED` for remote revocation). Requests do not prompt to pair or negotiate graphics, input, or clipboard.

@@ -746,13 +746,13 @@ struct SettingsView: View {
                     }
                 }
                 Section {
-                    if core.paired.isEmpty {
+                    if core.pairedDevices.isEmpty {
                         Text("No paired devices").foregroundStyle(.secondary)
                     }
-                    ForEach(core.paired) { device in
+                    ForEach(core.pairedDevices) { device in
                         VStack(alignment: .leading, spacing: 8) {
                             Label(device.name, systemImage: "desktopcomputer")
-                            if role.hosts {
+                            if role.hosts && core.pairedClients.contains(where: { $0.id == device.id }) {
                                 Toggle("Allow access to open windows", isOn: Binding(get: {
                                     model.openWindowPeers.contains(device.id)
                                 }, set: { enabled in
@@ -780,7 +780,7 @@ struct SettingsView: View {
                             }
                             Button("Forget Device", role: .destructive) {
                                 core.forget(device)
-                                if !core.paired.contains(device) {
+                                if !core.pairedDevices.contains(where: { $0.id == device.id }) {
                                     model.openWindowPeers.remove(device.id)
                                     model.fileSharingPeers.remove(device.id)
                                 }

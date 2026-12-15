@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use sra_protocol::{Body, DeviceId, DevicePair};
-use sra_security::{Identity, Nonce, device_id, proof, random, sas, verify};
+use sra_security::{Direction, Identity, Nonce, device_id, proof, random, sas, verify};
 
 use crate::{
     Approval, ApprovalRequest, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, PairingCode,
@@ -98,7 +98,8 @@ pub(crate) async fn authenticate(
             )?;
             ensure!(peer_id != identity.id(), "cannot connect to own identity");
 
-            let (attempt, trusted) = trust.attempt(peer_key, epoch)?;
+            let direction = if is_host { Direction::Inbound } else { Direction::Outbound };
+            let (attempt, trusted) = trust.attempt(peer_key, epoch, direction)?;
             stream
                 .tx
                 .send(Body::DevicePair(DevicePair {
