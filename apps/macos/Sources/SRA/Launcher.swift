@@ -9,6 +9,7 @@ extension FocusedValues {
 struct Launcher: View {
     private struct ConnectionTarget: Identifiable {
         var id = ""
+        var reauthorize: RemoteDevice?
     }
 
     @ObservedObject var model: AppModel
@@ -73,7 +74,8 @@ struct Launcher: View {
             Text(core.error ?? "")
         }
         .sheet(item: $connectionTarget) { target in
-            ManualMacConnection(core: core, deviceID: target.id, address: core.directAddresses[target.id] ?? "")
+            ManualMacConnection(core: core, deviceID: target.id, address: core.directAddresses[target.id] ?? "",
+                                reauthorize: target.reauthorize)
         }
         .sheet(isPresented: $showReadiness) {
             VStack(alignment: .trailing) {
@@ -119,8 +121,8 @@ struct Launcher: View {
                 }
             }
             Section("Paired Devices") {
-                if core.paired.isEmpty { Text("No paired devices").foregroundStyle(.secondary) }
-                ForEach(core.paired) { device in
+                if core.pairedClients.isEmpty { Text("No paired devices").foregroundStyle(.secondary) }
+                ForEach(core.pairedClients) { device in
                     Label(device.name, systemImage: "desktopcomputer")
                 }
             }
@@ -268,11 +270,17 @@ struct Launcher: View {
                     .padding(.horizontal, 24)
                     .padding(.bottom, 12)
                 }
-                if let peer = selectedPeer, core.paired.contains(where: { $0.id == peer }), core.connected != peer {
-                    Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: peer) }
+                if let peer = selectedPeer, let device = core.paired.first(where: { $0.id == peer }), core.connected != peer {
+                    HStack {
+                        Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: peer) }
+                            .disabled(!canConnect)
+                        Button("Pair Again") {
+                            connectionTarget = ConnectionTarget(id: peer, reauthorize: device)
+                        }
                         .disabled(!canConnect)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 12)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 12)
                 }
                 if let peer = selectedPeer, core.paired.contains(where: { $0.id == peer }),
                    let address = core.tailscaleAddresses.endpoints[peer] {

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use sra_security::{Allowlist, DeviceId, device_id};
+use sra_security::{Allowlist, DeviceId, Direction, device_id};
 use tokio::sync::watch;
 
 use crate::NotPaired;
@@ -61,21 +61,42 @@ impl Trust {
     }
 
     pub fn load(path: PathBuf) -> Result<Self> {
-        Ok(Self::new(Allowlist::load(&path)?, Persistence::File(path)))
+        let (allowlist, migrated) = Allowlist::load_with_migration(&path)?;
+        Self::from_storage(allowlist, migrated, Persistence::File(path))
     }
 
     pub fn with_persistence(
         peers: &str,
         save: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
     ) -> Result<Self> {
-        Ok(Self::new(
-            Allowlist::decode(peers)?,
-            Persistence::Callback(Box::new(save)),
-        ))
+        let (allowlist, migrated) = Allowlist::decode_with_migration(peers)?;
+        Self::from_storage(allowlist, migrated, Persistence::Callback(Box::new(save)))
+    }
+
+    fn from_storage(
+        allowlist: Allowlist,
+        migrated: bool,
+        persistence: Persistence,
+    ) -> Result<Self> {
+        if migrated {
+            persistence
+                .save(&allowlist)
+                .context("could not migrate pairing information")?;
+        }
+        Ok(Self::new(allowlist, persistence))
     }
 
     pub fn knows(&self, peer: &DeviceId) -> bool {
         self.0.state.lock().unwrap().allowlist.knows(peer)
+    }
+
+    pub fn knows_for(&self, peer: &DeviceId, direction: Direction) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .allowlist
+            .knows_for(peer, direction)
     }
 
     pub fn revoke(&self, peer: &DeviceId) -> Result<()> {
@@ -95,16 +116,23 @@ impl Trust {
         self.0.state.lock().unwrap().epoch
     }
 
-    pub(super) fn attempt(&self, key: [u8; 32], epoch: u64) -> Result<(PairingAttempt, bool)> {
+    pub(super) fn attempt(
+        &self,
+        key: [u8; 32],
+        epoch: u64,
+        direction: Direction,
+    ) -> Result<(PairingAttempt, bool)> {
         let attempt = PairingAttempt {
             trust: self.clone(),
             peer: device_id(&key),
             key,
+            direction,
             epoch,
         };
         let state = self.0.state.lock().unwrap();
         attempt.check(&state)?;
-        Ok((attempt, state.allowlist.contains(&key)))
+        let trusted = state.allowlist.contains_for(&key, direction);
+        Ok((attempt, trusted))
     }
 }
 
@@ -113,6 +141,7 @@ pub(super) struct PairingAttempt {
     trust: Trust,
     peer: DeviceId,
     key: [u8; 32],
+    direction: Direction,
     epoch: u64,
 }
 
@@ -144,12 +173,11 @@ impl PairingAttempt {
     pub(super) fn finish(&self) -> Result<()> {
         let mut state = self.trust.0.state.lock().unwrap();
         self.check(&state)?;
-        if !state.allowlist.contains(&self.key) {
-            state.allowlist.approve(self.key);
-            if let Err(error) = self.trust.0.persistence.save(&state.allowlist) {
-                state.allowlist.revoke(&self.peer);
-                return Err(error);
-            }
+        if !state.allowlist.contains_for(&self.key, self.direction) {
+            let mut allowlist = state.allowlist.clone();
+            allowlist.approve_for(self.key, self.direction);
+            self.trust.0.persistence.save(&allowlist)?;
+            state.allowlist = allowlist;
         }
         Ok(())
     }
@@ -170,23 +198,53 @@ mod tests {
         })?;
         let peer = Identity::generate();
         trust
-            .attempt(peer.public_key(), trust.epoch())?
+            .attempt(peer.public_key(), trust.epoch(), Direction::Outbound)?
             .0
             .finish()?;
         let restored = Trust::with_persistence(&saved.lock().unwrap(), |_| Ok(()))?;
         assert!(restored.knows(&peer.id()));
+        assert!(restored.knows_for(&peer.id(), Direction::Outbound));
+        assert!(!restored.knows_for(&peer.id(), Direction::Inbound));
         trust.revoke(&peer.id())?;
         assert!(saved.lock().unwrap().is_empty());
 
         let unavailable = Trust::with_persistence("", |_| anyhow::bail!("unavailable"))?;
         assert!(
             unavailable
-                .attempt(peer.public_key(), unavailable.epoch())?
+                .attempt(peer.public_key(), unavailable.epoch(), Direction::Outbound)?
                 .0
                 .finish()
                 .is_err()
         );
         assert!(!unavailable.knows(&peer.id()));
+        Ok(())
+    }
+
+    #[test]
+    fn migrated_legacy_grant_is_outbound_only_and_failed_upgrade_preserves_it() -> Result<()> {
+        let peer = Identity::generate();
+        let mut legacy_list = Allowlist::default();
+        legacy_list.approve_for(peer.public_key(), Direction::Outbound);
+        let marked = legacy_list.encode();
+        let unmarked = marked.strip_prefix("out:").unwrap();
+        let legacy = Trust::with_persistence(unmarked, {
+            let marked = marked.clone();
+            move |saved| {
+                assert_eq!(saved, marked);
+                Ok(())
+            }
+        })?;
+        assert!(!legacy.knows_for(&peer.id(), Direction::Inbound));
+        assert!(legacy.knows_for(&peer.id(), Direction::Outbound));
+        assert!(Trust::with_persistence(unmarked, |_| anyhow::bail!("unavailable")).is_err());
+
+        let outbound = Trust::with_persistence(&marked, |_| anyhow::bail!("unavailable"))?;
+        let (attempt, trusted) =
+            outbound.attempt(peer.public_key(), outbound.epoch(), Direction::Inbound)?;
+        assert!(!trusted);
+        assert!(attempt.finish().is_err());
+        assert!(!outbound.knows_for(&peer.id(), Direction::Inbound));
+        assert!(outbound.knows_for(&peer.id(), Direction::Outbound));
         Ok(())
     }
 
@@ -196,16 +254,16 @@ mod tests {
         let peer = Identity::generate();
         let other = Identity::generate();
         let epoch = trust.epoch();
-        let (pending, _) = trust.attempt(peer.public_key(), epoch)?;
-        let (approved, _) = trust.attempt(peer.public_key(), epoch)?;
-        let (unrelated, _) = trust.attempt(other.public_key(), epoch)?;
+        let (pending, _) = trust.attempt(peer.public_key(), epoch, Direction::Inbound)?;
+        let (approved, _) = trust.attempt(peer.public_key(), epoch, Direction::Inbound)?;
+        let (unrelated, _) = trust.attempt(other.public_key(), epoch, Direction::Inbound)?;
 
         trust.revoke(&peer.id())?;
         assert!(!pending.is_current());
         assert!(approved.finish().unwrap_err().is::<NotPaired>());
         assert!(
             trust
-                .attempt(peer.public_key(), epoch)
+                .attempt(peer.public_key(), epoch, Direction::Inbound)
                 .err()
                 .unwrap()
                 .is::<NotPaired>()
@@ -213,7 +271,8 @@ mod tests {
         assert!(!trust.knows(&peer.id()));
         unrelated.finish()?;
 
-        let (fresh, trusted) = trust.attempt(peer.public_key(), trust.epoch())?;
+        let (fresh, trusted) =
+            trust.attempt(peer.public_key(), trust.epoch(), Direction::Inbound)?;
         assert!(!trusted);
         fresh.finish()?;
         assert!(trust.knows(&peer.id()));
