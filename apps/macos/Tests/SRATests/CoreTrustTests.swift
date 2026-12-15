@@ -51,6 +51,42 @@ final class CoreTrustTests: XCTestCase {
         XCTAssertTrue(reopened.peers == peers)
     }
 
+    func testDirectionalSnapshotCanBeOpenedByLegacyDecoderWithoutGrantingTrust() throws {
+        struct LegacyEnvelope: Decodable {
+            struct Wrapping: Decodable {
+                let enclave: Data
+                let publicKey: Data
+            }
+            let wrapping: Wrapping
+            let sealed: Data
+        }
+        struct LegacyState: Decodable {
+            let seed: Data
+            let peers: Data
+        }
+
+        try XCTSkipUnless(SecureEnclave.isAvailable)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trust = try CoreTrust(profile: "legacy-decoder-test", root: root)
+        let key = String(repeating: "ab", count: 32)
+        let peers = Data("out:\(key)\n".utf8)
+        try trust.savePeers(peers)
+        let bytes = try Data(contentsOf: trust.directory.appendingPathComponent("pairing.sealed"))
+        let envelope = try JSONDecoder().decode(LegacyEnvelope.self, from: bytes)
+        let privateKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: envelope.wrapping.enclave)
+        let publicKey = try P256.KeyAgreement.PublicKey(x963Representation: envelope.wrapping.publicKey)
+        let wrappingKey = try privateKey.sharedSecretFromKeyAgreement(with: publicKey).hkdfDerivedSymmetricKey(
+            using: SHA256.self, salt: Data(), sharedInfo: Data("SRA local trust v1".utf8), outputByteCount: 32)
+        let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: envelope.sealed), using: wrappingKey)
+        let legacy = try JSONDecoder().decode(LegacyState.self, from: clear)
+        XCTAssertEqual(legacy.seed, trust.seed)
+        XCTAssertTrue(legacy.peers.isEmpty)
+        let reopened = try CoreTrust(profile: "legacy-decoder-test", root: root)
+        XCTAssertFalse(reopened.createdIdentity)
+        XCTAssertEqual(reopened.peers, peers)
+    }
+
     func testMissingAndCorruptStateBothRestartUnpaired() throws {
         try XCTSkipUnless(SecureEnclave.isAvailable)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

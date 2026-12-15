@@ -30,7 +30,10 @@ final class CoreTrust: @unchecked Sendable {
     private struct PairingState: Codable {
         let seed: Data
         let peers: Data
+        let directionalPeers: Data?
         let endpoints: [String: String]?
+
+        var snapshot: Data { directionalPeers ?? peers }
     }
 
     private struct Wrapping: Codable {
@@ -84,8 +87,8 @@ final class CoreTrust: @unchecked Sendable {
             self.key = key
             wrapping = envelope.wrapping
             seed = state.seed
-            snapshot = state.peers
-            let trusted = try Self.peerIDs(state.peers, direction: .outbound)
+            snapshot = state.snapshot
+            let trusted = try Self.peerIDs(state.snapshot, direction: .outbound)
             endpoints = (state.endpoints ?? [:]).filter { trusted.contains($0.key) }
                 .compactMapValues(NetworkAddresses.numericEndpoint)
             createdIdentity = false
@@ -117,7 +120,7 @@ final class CoreTrust: @unchecked Sendable {
         }
         guard let clear = try? AES.GCM.open(cipher, using: key),
               let state = try? JSONDecoder().decode(PairingState.self, from: clear),
-              state.seed.count == 32, (try? peerIDs(state.peers)) != nil else { return nil }
+              state.seed.count == 32, (try? peerIDs(state.snapshot)) != nil else { return nil }
         return (envelope, key, state)
     }
 
@@ -161,7 +164,8 @@ final class CoreTrust: @unchecked Sendable {
     }
 
     private func persist(peers: Data, endpoints: [String: String]) throws {
-        try Self.save(.init(seed: seed, peers: peers, endpoints: endpoints.isEmpty ? nil : endpoints),
+        try Self.save(.init(seed: seed, peers: Data(), directionalPeers: peers,
+                            endpoints: endpoints.isEmpty ? nil : endpoints),
                       wrapping: wrapping, key: key, to: file)
     }
 
