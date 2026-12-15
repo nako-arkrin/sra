@@ -109,6 +109,12 @@ final class RemoteProxyTests: XCTestCase {
             events.append(input)
         }
         canvas.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let mouseDown = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x: 20, y: 20),
+                                                         modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                         context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+        canvas.mouseDown(with: mouseDown)
+        messages.removeAll()
+        events.removeAll()
         canvas.requestTextContext = { request in messages.append("refresh"); requests.append(request) }
         canvas.applyTextContext(editable: true, requestID: nil)
         let mouseUp = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: CGPoint(x: 20, y: 20),
@@ -402,7 +408,7 @@ final class RemoteProxyTests: XCTestCase {
         let controls = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteWindowControls }.first)
         let badge = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteReconnectBadge }.first)
         XCTAssertTrue(badge.isHidden)
-        controller.display(Data([255, 0, 0, 255]), width: 1, height: 1)
+        controller.display(Data(count: 5 * 3 * 4), width: 5, height: 3)
         let image = try XCTUnwrap(canvas.layer?.contents as AnyObject?)
         let mouseDown = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: .init(x: 20, y: 20),
                                                         modifierFlags: [], timestamp: 0, windowNumber: 0,
@@ -438,6 +444,11 @@ final class RemoteProxyTests: XCTestCase {
         XCTAssertTrue(badge.isHidden)
         canvas.keyUp(with: key)
         canvas.mouseDragged(with: drag)
+        XCTAssertEqual(sent.count, 2)
+        let move = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: mouseDown.locationInWindow,
+                                                    modifierFlags: [], timestamp: 1, windowNumber: 0,
+                                                    context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+        canvas.mouseMoved(with: move)
         XCTAssertEqual(sent.count, 3)
         XCTAssertEqual(sent.last?.event.pointer?.buttons, 0)
         canvas.keyDown(with: key)
@@ -663,6 +674,86 @@ final class RemoteProxyTests: XCTestCase {
         dragBottom(to: NSSize(width: shorter.width, height: shorter.height - 25))
         controller.resize(original)
         XCTAssertEqual(canvas.bounds.size, initial)
+    }
+
+    @MainActor
+    func testHostLimitedViewportRejectsPaddingInputButFinishesImageDrags() throws {
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 8), app: .init(value: "mock"),
+                                    title: "SIMULATED", bounds: .init(width: 300, height: 200))
+        var input: [RemoteInput] = []
+        var request: (RemoteSurface.Bounds, UInt64)?
+        let controller = RemoteWindow(surface: surface, deliver: { input.append($0) }, requestResize: { bounds, id in
+            request = (bounds, id)
+        })
+        controller.display(Data(count: 400 * 300 * 4), width: 400, height: 300)
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
+        let viewport = NSSize(width: 500, height: 350)
+        controller.windowWillStartLiveResize(Notification(name: NSWindow.willStartLiveResizeNotification))
+        window.setContentSize(viewport)
+        controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
+        let (requested, id) = try XCTUnwrap(request)
+        let actual = try XCTUnwrap(MacHostBackend.clampedResize(CGSize(width: requested.width, height: requested.height),
+                                                               origin: CGPoint(x: 100, y: 100),
+                                                               visibleFrames: [CGRect(x: 0, y: 0, width: 400, height: 300)]))
+        XCTAssertEqual(actual, NSSize(width: 300, height: 200))
+        controller.resize(.init(width: Int(actual.width), height: Int(actual.height)), requestID: id)
+        controller.display(Data(count: 300 * 200 * 4), width: 300, height: 200)
+        XCTAssertEqual(canvas.bounds.size, viewport)
+        XCTAssertEqual(canvas.imageRect.size, actual)
+        let inside = CGPoint(x: canvas.imageRect.midX, y: canvas.imageRect.midY)
+        let padding = CGPoint(x: canvas.bounds.maxX - 10, y: canvas.bounds.minY + 10)
+        XCTAssertTrue(canvas.bounds.contains(padding))
+        XCTAssertFalse(canvas.imageRect.contains(padding))
+
+        func mouse(_ type: NSEvent.EventType, at point: CGPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil),
+                                            modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                            context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+        }
+
+        let gestures: [(NSEvent.EventType, NSEvent.EventType, NSEvent.EventType, UInt32)] = [
+            (.leftMouseDown, .leftMouseDragged, .leftMouseUp, 1),
+            (.rightMouseDown, .rightMouseDragged, .rightMouseUp, 2),
+        ]
+        for (down, drag, up, bit) in gestures {
+            let press = down == .leftMouseDown ? canvas.mouseDown(with:) : canvas.rightMouseDown(with:)
+            let move = down == .leftMouseDown ? canvas.mouseDragged(with:) : canvas.rightMouseDragged(with:)
+            let release = down == .leftMouseDown ? canvas.mouseUp(with:) : canvas.rightMouseUp(with:)
+            press(try mouse(down, at: padding))
+            move(try mouse(drag, at: inside))
+            release(try mouse(up, at: inside))
+            XCTAssertTrue(input.isEmpty)
+            input.removeAll()
+
+            press(try mouse(down, at: inside))
+            move(try mouse(drag, at: padding))
+            release(try mouse(up, at: padding))
+            let pointers = input.compactMap(\.event.pointer)
+            XCTAssertEqual(pointers.map(\.buttons), [bit, bit, 0])
+            XCTAssertEqual(pointers.dropFirst().map(\.x), [1, 1])
+            XCTAssertEqual(pointers.dropFirst().map(\.y), [1, 1])
+            input.removeAll()
+        }
+
+        func scroll(at point: CGPoint) throws -> NSEvent {
+            let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                               wheelCount: 1, wheel1: 10, wheel2: 0, wheel3: 0))
+            let location = canvas.convert(point, to: nil)
+            event.location = CGPoint(x: location.x, y: CGDisplayBounds(CGMainDisplayID()).height - location.y)
+            let wrapped = try XCTUnwrap(NSEvent(cgEvent: event))
+            XCTAssertEqual(canvas.convert(wrapped.locationInWindow, from: nil), point)
+            return wrapped
+        }
+
+        canvas.scrollWheel(with: try scroll(at: padding))
+        XCTAssertTrue(input.isEmpty)
+        input.removeAll()
+        canvas.scrollWheel(with: try scroll(at: inside))
+        XCTAssertEqual(input.count, 2)
+        XCTAssertNotNil(input.first?.event.pointer)
+        XCTAssertNotNil(input.last?.event.scroll)
     }
 
     @MainActor
