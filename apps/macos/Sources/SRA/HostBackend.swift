@@ -538,14 +538,14 @@ final class MacHostBackend {
     private func placeOnVirtualDisplay(_ surface: Surface, process: NSRunningApplication) -> Bool {
         guard virtualDisplay.enabled, let owned = ownedLaunches[surface.instance],
               owned.identity == LaunchIdentity(process) else { return true }
-        guard connectedPeers.contains(owned.peer), canLaunch(owned.app, for: owned.peer),
-              let display = virtualDisplay.bounds else { return false }
-        guard var origin = HostVirtualDisplay.destination(for: surface.window.frame, on: display) else { return true }
-        let app = AXUIElementCreateApplication(surface.pid)
-        if let window = accessibilityWindow(surface, in: app), let value = AXValueCreate(.cgPoint, &origin) {
-            _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+        return virtualDisplay.placeWindow(surface.window.frame, ownerConnected: connectedPeers.contains(owned.peer),
+                                          allowed: canLaunch(owned.app, for: owned.peer)) { destination in
+            var origin = destination
+            let app = AXUIElementCreateApplication(surface.pid)
+            if let window = accessibilityWindow(surface, in: app), let value = AXValueCreate(.cgPoint, &origin) {
+                _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+            }
         }
-        return false
     }
 
     private func capture(_ body: Data) async -> Data? {
@@ -639,7 +639,7 @@ final class MacHostBackend {
             guard Self.raiseAndConfirmFocus(raise: {
                 guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return false }
                 _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
-                if !virtualDisplay.enabled || ownedLaunches[surface.instance] == nil {
+                if !virtualDisplay.enabled || ownedLaunches[surface.instance].map({ connectedPeers.contains($0.peer) }) != true {
                     _ = process.activate(options: [])
                 }
                 return true
