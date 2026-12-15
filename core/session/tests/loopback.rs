@@ -895,6 +895,9 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
     let mut saw_video = false;
     let mut last_video_image = None;
     for phase in 1..=5 {
+        if phase > 1 {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+        }
         let img = make_video(phase)?;
         platform.set_image(window, img.clone());
         let Body::FrameUpdate(frame) =
