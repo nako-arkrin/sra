@@ -63,7 +63,6 @@ fn launch(id: &str) -> Body {
 }
 
 struct CatalogLoopback {
-    host_runtime: Arc<Host>,
     endpoint: quinn::Endpoint,
     address: SocketAddr,
     host: sra_security::DeviceId,
@@ -71,6 +70,8 @@ struct CatalogLoopback {
     interactive_trust: Trust,
     catalog_key: Identity,
     catalog_trust: Trust,
+    server: Arc<Host>,
+    platform: Arc<MockPlatform>,
     finished: tokio::sync::mpsc::UnboundedReceiver<Result<()>>,
 }
 
@@ -84,7 +85,7 @@ impl CatalogLoopback {
         let platform = Arc::new(MockPlatform::default());
         platform.add_app("editor", "Editor");
         platform.add_app("private", "Not shared");
-        let host = Arc::new(Host::new(key, Trust::default(), platform));
+        let host = Arc::new(Host::new(key, Trust::default(), platform.clone()));
         let interactive_key = Identity::generate();
         let catalog_key = Identity::generate();
         for peer in [interactive_key.id(), catalog_key.id()] {
@@ -100,7 +101,6 @@ impl CatalogLoopback {
         let (completed, finished) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn({
             let approval = approval.clone();
-            let host = host.clone();
             async move {
                 while let Some(incoming) = listener.accept().await {
                     if let Ok(connection) = incoming.await {
@@ -114,7 +114,6 @@ impl CatalogLoopback {
             }
         });
         let mut fixture = Self {
-            host_runtime: host,
             endpoint: sra_transport::client(local)?,
             address,
             host: host_id,
@@ -122,6 +121,8 @@ impl CatalogLoopback {
             interactive_trust: Trust::default(),
             catalog_key,
             catalog_trust: Trust::default(),
+            server: host,
+            platform,
             finished,
         };
         let mut paired = Client::connect(
@@ -194,52 +195,6 @@ async fn paired_catalog_does_not_take_busy_hosts_interactive_slot() -> Result<()
 }
 
 #[tokio::test]
-async fn access_to_another_devices_window_requires_its_own_permission() -> Result<()> {
-    let (fixture, mut owner) = CatalogLoopback::start().await?;
-    owner.channels.control.tx.send(launch("editor")).await?;
-    let Body::WindowCreate(original) =
-        until(&mut owner, |body| matches!(body, Body::WindowCreate(_))).await?
-    else {
-        unreachable!()
-    };
-    let mut other = Client::connect_trusted(
-        &fixture.endpoint,
-        fixture.address,
-        fixture.host,
-        &fixture.catalog_key,
-        &fixture.catalog_trust,
-        None,
-    )
-    .await?;
-    assert!(matches!(
-        until(&mut other, |body| matches!(
-            body,
-            Body::WindowCreate(_) | Body::SessionReady(_)
-        ))
-        .await?,
-        Body::SessionReady(_)
-    ));
-    fixture.host_runtime.set_policy(
-        fixture.catalog_key.id(),
-        PeerPolicy {
-            apps: AppAccessPolicy::Selected(["editor".into()].into()),
-            allow_existing_windows: true,
-            ..Default::default()
-        },
-    );
-    let Body::WindowCreate(shared) =
-        until(&mut other, |body| matches!(body, Body::WindowCreate(_))).await?
-    else {
-        unreachable!()
-    };
-    assert_eq!(shared.window, original.window);
-    assert!(!shared.can_quit);
-    other.close();
-    owner.close();
-    Ok(())
-}
-
-#[tokio::test]
 async fn paired_catalog_does_not_replace_another_clients_suspended_session() -> Result<()> {
     tokio::time::timeout(WAIT, async {
         let (mut fixture, mut interactive) = CatalogLoopback::start().await?;
@@ -286,6 +241,156 @@ async fn paired_catalog_does_not_replace_another_clients_suspended_session() -> 
         };
         assert_eq!(restored.window, original.window);
         resumed.close();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_window_stays_paused_through_rescans_and_reconnect() -> Result<()> {
+    tokio::time::timeout(WAIT, async {
+        let (mut fixture, mut client) = CatalogLoopback::start().await?;
+        client.channels.control.tx.send(launch("editor")).await?;
+        let Body::WindowCreate(created) =
+            until(&mut client, |body| matches!(body, Body::WindowCreate(_))).await?
+        else {
+            unreachable!()
+        };
+        let window = created.window.context("missing window ID")?;
+        let reference = WindowRef {
+            window: Some(window),
+        };
+        client
+            .channels
+            .control
+            .tx
+            .send(Body::WindowMinimize(reference))
+            .await?;
+        apps(&mut client).await?;
+
+        fixture.platform.set_window_hidden(window.value, true);
+        assert_eq!(
+            until(&mut client, |body| matches!(body, Body::WindowDestroy(_))).await?,
+            Body::WindowDestroy(reference)
+        );
+        fixture.platform.set_window_hidden(window.value, false);
+        assert_eq!(
+            until(&mut client, |body| matches!(body, Body::WindowMinimize(_))).await?,
+            Body::WindowMinimize(reference)
+        );
+
+        let session = client.session.clone();
+        client.close();
+        let _ = fixture
+            .finished
+            .recv()
+            .await
+            .context("session did not end")?;
+        fixture.platform.set_window_hidden(window.value, true);
+        let mut resumed = Client::connect_trusted(
+            &fixture.endpoint,
+            fixture.address,
+            fixture.host,
+            &fixture.interactive_key,
+            &fixture.interactive_trust,
+            Some(session.clone()),
+        )
+        .await?;
+        assert_eq!(resumed.session, session);
+        assert!(matches!(
+            until(&mut resumed, |body| matches!(
+                body,
+                Body::WindowCreate(_) | Body::SessionReady(_)
+            ))
+            .await?,
+            Body::SessionReady(_)
+        ));
+        fixture.platform.set_window_hidden(window.value, false);
+        assert_eq!(
+            until(&mut resumed, |body| matches!(body, Body::WindowMinimize(_))).await?,
+            Body::WindowMinimize(reference)
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                resumed.channels.graphics.rx.receive()
+            )
+            .await
+            .is_err()
+        );
+        resumed
+            .channels
+            .control
+            .tx
+            .send(Body::WindowRestore(reference))
+            .await?;
+        let Body::FrameUpdate(frame) =
+            tokio::time::timeout(WAIT, resumed.channels.graphics.rx.receive()).await??
+        else {
+            unreachable!()
+        };
+        assert_eq!(frame.window, Some(window));
+        resumed.close();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_peer_needs_explicit_access_to_an_existing_remote_window() -> Result<()> {
+    tokio::time::timeout(WAIT, async {
+        let (mut fixture, mut owner) = CatalogLoopback::start().await?;
+        owner.channels.control.tx.send(launch("editor")).await?;
+        let Body::WindowCreate(original) =
+            until(&mut owner, |body| matches!(body, Body::WindowCreate(_))).await?
+        else {
+            unreachable!()
+        };
+        owner
+            .channels
+            .control
+            .tx
+            .send(Body::WindowMinimize(WindowRef {
+                window: original.window,
+            }))
+            .await?;
+        apps(&mut owner).await?;
+        owner.close();
+        let _ = fixture
+            .finished
+            .recv()
+            .await
+            .context("session did not end")?;
+
+        let mut other = Client::connect_trusted(
+            &fixture.endpoint,
+            fixture.address,
+            fixture.host,
+            &fixture.catalog_key,
+            &fixture.catalog_trust,
+            None,
+        )
+        .await?;
+        assert!(matches!(
+            until(&mut other, |body| matches!(
+                body,
+                Body::SessionReady(_) | Body::WindowCreate(_)
+            ))
+            .await?,
+            Body::SessionReady(_)
+        ));
+        let peer = fixture.catalog_key.id();
+        let mut policy = fixture.server.policy(&peer);
+        policy.allow_existing_windows = true;
+        fixture.server.set_policy(peer, policy);
+        let Body::WindowCreate(shared) =
+            until(&mut other, |body| matches!(body, Body::WindowCreate(_))).await?
+        else {
+            unreachable!()
+        };
+        assert_eq!(shared.window, original.window);
+        assert!(!shared.can_quit);
+        other.close();
         Ok(())
     })
     .await?

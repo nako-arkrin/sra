@@ -428,6 +428,7 @@ struct Runtime<'a> {
     capture_live: Arc<Mutex<bool>>,
     retired_video: BTreeSet<u64>,
     capture_refresh: BTreeSet<u64>,
+    // A scan can temporarily omit a window without closing it on the host.
     paused: BTreeSet<u64>,
     input: InputState,
     pointer_buttons: BTreeMap<u64, u32>,
@@ -1171,7 +1172,6 @@ impl Runtime<'_> {
         for id in removed {
             self.remove_capture(id);
             self.stale.remove(&id);
-            self.paused.remove(&id);
             self.deactivate_input_window(id);
             let window = Some(WindowId { value: id });
             if self.qoi {
@@ -1228,7 +1228,6 @@ impl Runtime<'_> {
                 }
             }
         }
-        self.paused.retain(|id| updated.contains_key(id));
         self.windows = updated;
         Ok(())
     }

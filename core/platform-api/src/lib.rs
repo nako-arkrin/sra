@@ -204,6 +204,7 @@ struct Memory {
     file_extensions: BTreeMap<String, Vec<String>>,
     content_types: BTreeMap<String, Vec<String>>,
     windows: BTreeMap<u64, ManagedWindow>,
+    hidden_windows: BTreeSet<u64>,
     instances: BTreeMap<u64, String>,
     active_window: Option<u64>,
     images: BTreeMap<u64, Image>,
@@ -300,6 +301,15 @@ impl MockPlatform {
             bounds.height = height;
         }
     }
+
+    pub fn set_window_hidden(&self, window: u64, hidden: bool) {
+        let mut state = self.0.lock().unwrap();
+        if hidden {
+            state.hidden_windows.insert(window);
+        } else {
+            state.hidden_windows.remove(&window);
+        }
+    }
 }
 
 impl AppDiscovery for MockPlatform {
@@ -385,6 +395,7 @@ impl AppLauncher for MockPlatform {
             .collect();
         state.instances.remove(&instance);
         state.windows.retain(|id, _| !windows.contains(id));
+        state.hidden_windows.retain(|id| !windows.contains(id));
         state.images.retain(|id, _| !windows.contains(id));
         Ok(())
     }
@@ -400,7 +411,13 @@ impl AppLauncher for MockPlatform {
 
 impl WindowManager for MockPlatform {
     fn windows(&self) -> Result<Vec<ManagedWindow>> {
-        Ok(self.0.lock().unwrap().windows.values().cloned().collect())
+        let state = self.0.lock().unwrap();
+        Ok(state
+            .windows
+            .iter()
+            .filter(|(id, _)| !state.hidden_windows.contains(id))
+            .map(|(_, window)| window.clone())
+            .collect())
     }
 
     fn focus(&self, window: u64) -> Result<()> {
