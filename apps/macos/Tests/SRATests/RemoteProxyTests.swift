@@ -323,6 +323,57 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testOversizedSynchronizedWindowFitsScreenWithoutRequestingHostResize() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let large = 4 * Int(max(screen.visibleFrame.width, screen.visibleFrame.height).rounded(.up))
+        let surface = RemoteSurface(window: .init(value: 8), app: .init(value: "mock"),
+                                    title: "SIMULATED", bounds: .init(width: large, height: large / 2))
+        var requests: [NSSize] = []
+        var input: [RemoteInput] = []
+        let controller = RemoteWindow(surface: surface, deliver: { input.append($0) }, requestResize: {
+            requests.append(NSSize(width: $0.width, height: $0.height))
+        })
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
+        let visible = try XCTUnwrap(window.screen ?? NSScreen.main).visibleFrame
+        XCTAssertTrue(visible.contains(window.frame))
+        controller.display(Data(count: 400 * 200 * 4), width: 400, height: 200)
+        XCTAssertTrue(canvas.bounds.contains(canvas.imageRect))
+        XCTAssertEqual(canvas.imageRect.width, 2 * canvas.imageRect.height, accuracy: 0.01)
+
+        controller.resize(.init(width: 500, height: 300))
+        controller.display(Data(count: 500 * 300 * 4), width: 500, height: 300)
+        XCTAssertEqual(canvas.imageRect.size, NSSize(width: 500, height: 300))
+
+        controller.resize(.init(width: large / 2, height: large))
+        controller.display(Data(count: 200 * 400 * 4), width: 200, height: 400)
+        XCTAssertTrue(visible.contains(window.frame))
+        let image = canvas.imageRect
+        XCTAssertTrue(canvas.bounds.contains(image))
+        XCTAssertEqual(image.height, 2 * image.width, accuracy: 0.01)
+        let point = canvas.convert(CGPoint(x: image.minX + image.width * 0.75,
+                                           y: image.maxY - image.height * 0.25), to: nil)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point,
+                                                    modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                    context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+        canvas.mouseDown(with: click)
+        let pointer = try XCTUnwrap(input.last?.event.pointer)
+        XCTAssertEqual(pointer.x, 0.75, accuracy: 0.001)
+        XCTAssertEqual(pointer.y, 0.25, accuracy: 0.001)
+
+        controller.windowWillStartLiveResize(Notification(name: NSWindow.willStartLiveResizeNotification))
+        controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
+        XCTAssertTrue(requests.isEmpty)
+
+        let dragged = NSSize(width: canvas.bounds.width - 25, height: canvas.bounds.height - 25)
+        controller.windowWillStartLiveResize(Notification(name: NSWindow.willStartLiveResizeNotification))
+        window.setContentSize(dragged)
+        controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
+        XCTAssertEqual(requests.last, dragged)
+    }
+
+    @MainActor
     func testHostResizeStaysOnOriginDisplay() {
         let displays = [CGRect(x: -900, y: -100, width: 900, height: 800),
                         CGRect(x: 0, y: 20, width: 1280, height: 700)]
