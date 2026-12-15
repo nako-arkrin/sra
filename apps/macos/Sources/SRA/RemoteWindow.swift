@@ -263,6 +263,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
 @MainActor
 final class RemoteWindowControls: NSView {
+    private static let capsuleRadius: CGFloat = 16
     private let capsule = NSVisualEffectView()
     private var hoverArea: NSTrackingArea?
     private(set) var isRevealed = false
@@ -276,7 +277,7 @@ final class RemoteWindowControls: NSView {
         capsule.blendingMode = .withinWindow
         capsule.state = .active
         capsule.wantsLayer = true
-        capsule.layer?.cornerRadius = 16
+        capsule.layer?.cornerRadius = Self.capsuleRadius
         capsule.layer?.masksToBounds = true
         capsule.alphaValue = 0
         capsule.translatesAutoresizingMaskIntoConstraints = false
@@ -349,7 +350,11 @@ final class RemoteWindowControls: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard isRevealed, let superview, capsule.frame.contains(convert(point, from: superview)) else { return nil }
+        guard isRevealed, let superview else { return nil }
+        let location = convert(point, from: superview)
+        guard capsule.frame.contains(location),
+              NSBezierPath(roundedRect: capsule.frame, xRadius: Self.capsuleRadius, yRadius: Self.capsuleRadius)
+                  .contains(location) else { return nil }
         return (super.hitTest(point) as? NSButton) ?? self
     }
 
