@@ -33,10 +33,19 @@ struct WindowCaptureSize: Equatable {
         self.height = height
     }
 
-    init(filter: SCContentFilter) {
-        let size = filter.contentRect.size
-        let scale = min(CGFloat(filter.pointPixelScale), 1920 / max(1, size.width), 1200 / max(1, size.height))
+    init(contentSize: CGSize, fallbackFrame: CGRect = .zero, pointPixelScale: CGFloat) {
+        let size = (contentSize.width >= 1 && contentSize.height >= 1) ? contentSize : fallbackFrame.size
+        let pixelScale = pointPixelScale > 0 ? pointPixelScale : 1
+        let scale = min(pixelScale, 1920 / max(1, size.width), 1200 / max(1, size.height))
         self.init(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)))
+    }
+
+    init(filter: SCContentFilter, fallbackFrame: CGRect = .zero) {
+        self.init(
+            contentSize: filter.contentRect.size,
+            fallbackFrame: fallbackFrame,
+            pointPixelScale: CGFloat(filter.pointPixelScale)
+        )
     }
 
     func configuration() -> SCStreamConfiguration {

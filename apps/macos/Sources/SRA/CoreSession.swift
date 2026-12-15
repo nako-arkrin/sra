@@ -563,7 +563,8 @@ final class CoreSession: ObservableObject {
         if !detached.isEmpty {
             for surface in detached {
                 pendingWindows[surface.id] = (surface, nil, nil)
-                sendRemoteCommand(["command": "restore", "window": surface.id])
+                watchFirstFrame(window: surface.id, instance: surface.instance?.value)
+                openPendingWindow(surface.id)
             }
             return
         }
@@ -708,14 +709,9 @@ final class CoreSession: ObservableObject {
             windowSurfaces[surface.id] = surface
             pendingWindows[surface.id] = (surface, nil, nil)
             let id = surface.id
-            let token = launchWatch.found(window: id, instance: surface.instance?.value)
             StageDiagnostics.log.notice("client window_create window=\(id, privacy: .public) instance=\(surface.instance?.value ?? 0, privacy: .public)")
-            Task { [weak self] in
-                try? await Task.sleep(for: LaunchStageWatch.frameTimeout)
-                guard let self, self.launchWatch.missingFrame(window: id, token: token) else { return }
-                StageDiagnostics.log.notice("client first_frame_timeout window=\(id, privacy: .public)")
-                self.error = String(localized: "A window was found, but no picture has arrived yet.")
-            }
+            watchFirstFrame(window: id, instance: surface.instance?.value)
+            openPendingWindow(id)
         } else if let destroy = payload["WindowDestroy"] as? [String: Any],
                   let id = (destroy["window"] as? [String: NSNumber])?["value"]?.uint64Value {
             StageDiagnostics.log.notice("client window_closed window=\(id, privacy: .public) reason=WindowDestroy")
@@ -725,11 +721,15 @@ final class CoreSession: ObservableObject {
             removeRemoteWindow(id)
         } else if let minimize = payload["WindowMinimize"] as? [String: Any],
                   let id = (minimize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
-                  remoteWindows[id] == nil, let surface = windowSurfaces[id] {
+                  let surface = windowSurfaces[id] {
             // A resumed session reports windows this device had closed; keep them closed until relaunched.
             _ = launchWatch.end(window: id)
             pendingWindows.removeValue(forKey: id)
             detachedWindows.insert(surface)
+            if remoteWindows[id] != nil {
+                removeRemoteWindow(id)
+                sendRemoteCommand(["command": "minimize", "window": id])
+            }
         } else if let resize = payload["WindowResize"] as? [String: Any],
                   let id = (resize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
                   let bounds = resize["bounds"] as? [String: Int], let w = bounds["width"], let h = bounds["height"] {
@@ -784,6 +784,9 @@ final class CoreSession: ObservableObject {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         if launchWatch.end(window: window) {
             StageDiagnostics.log.notice("client first_frame_decoded window=\(window, privacy: .public)")
+            if error == String(localized: "A window was found, but no picture has arrived yet.") {
+                error = nil
+            }
         }
         if let app = remoteWindows[window] {
             proxies[app]?.proxy.channel.display(frame, id: window)
@@ -795,8 +798,28 @@ final class CoreSession: ObservableObject {
     }
 
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+    private func watchFirstFrame(window id: UInt64, instance: UInt64?) {
+        let token = launchWatch.found(window: id, instance: instance)
+        let currentGeneration = generation
+        Task { [weak self] in
+            for (index, delay) in LaunchStageWatch.firstFrameResyncDelays.enumerated() {
+                try? await Task.sleep(for: delay)
+                guard let self, self.generation == currentGeneration,
+                      self.launchWatch.missingFrame(window: id, token: token) else { return }
+                let attempt = index + 1
+                StageDiagnostics.log.notice("client first_frame_resync window=\(id, privacy: .public) attempt=\(attempt, privacy: .public)")
+                self.sendRemoteCommand(["command": "resync", "window": id])
+            }
+            try? await Task.sleep(for: LaunchStageWatch.firstFrameTimeoutRemainder)
+            guard let self, self.generation == currentGeneration,
+                  self.launchWatch.missingFrame(window: id, token: token) else { return }
+            StageDiagnostics.log.notice("client first_frame_timeout window=\(id, privacy: .public)")
+            self.error = String(localized: "A window was found, but no picture has arrived yet.")
+        }
+    }
+
     private func openPendingWindow(_ id: UInt64) {
-        guard let (surface, pendingFrame, latency) = pendingWindows[id], let frame = pendingFrame,
+        guard let (surface, pendingFrame, latency) = pendingWindows[id],
               let app = activeApplications.first(where: { $0.id == surface.app?.value }) else { return }
         pendingWindows.removeValue(forKey: id)
         do {
@@ -810,6 +833,7 @@ final class CoreSession: ObservableObject {
                     self.proxies.removeValue(forKey: app.id)
                     for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
                         StageDiagnostics.log.notice("client window_closed window=\(id, privacy: .public) reason=proxy_exit")
+                        _ = self.launchWatch.end(window: id)
                         self.remoteWindows.removeValue(forKey: id)
                         self.windowLatencyThrottles.removeValue(forKey: id)
                         self.deactivateProxy(id)
@@ -827,7 +851,9 @@ final class CoreSession: ObservableObject {
                 }
                 channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
                                    paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay))
-                channel.display(frame, id: id)
+                if let frame = pendingFrame {
+                    channel.display(frame, id: id)
+                }
                 activeProxyWindows.insert(id)
                 sendRemoteCommand(["command": "restore", "window": id])
             }
@@ -873,6 +899,7 @@ final class CoreSession: ObservableObject {
 
     private func detachProxy(_ id: UInt64) {
         guard remoteWindows[id] != nil else { return }
+        _ = launchWatch.end(window: id)
         if let surface = windowSurfaces[id] { detachedWindows.insert(surface) }
         removeRemoteWindow(id)
         sendRemoteCommand(["command": "minimize", "window": id])
@@ -917,6 +944,7 @@ final class CoreSession: ObservableObject {
                 detachProxy(message.id)
             }
         case .minimize:
+            _ = launchWatch.end(window: message.id)
             deactivateProxy(message.id)
             sendRemoteCommand(["command": "minimize", "window": message.id])
         case .restore:

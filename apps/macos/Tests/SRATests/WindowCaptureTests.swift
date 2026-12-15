@@ -18,6 +18,18 @@ final class WindowCaptureTests: XCTestCase {
         XCTAssertTrue(legacy.legacy)
     }
 
+    func testCaptureSizeFallsBackToWindowFrameWhenContentRectOrScaleIsZero() {
+        let fallback = CGRect(x: 0, y: 0, width: 800, height: 600)
+        XCTAssertEqual(
+            WindowCaptureSize(contentSize: .zero, fallbackFrame: fallback, pointPixelScale: 0),
+            WindowCaptureSize(width: 800, height: 600)
+        )
+        XCTAssertEqual(
+            WindowCaptureSize(contentSize: CGSize(width: 2400, height: 1600), fallbackFrame: fallback, pointPixelScale: 2),
+            WindowCaptureSize(width: 1800, height: 1200)
+        )
+    }
+
     func testStreamKeepsNewestFrameAndSkipsIdleWithoutScreenshots() async {
         let capture = Fixture()
         let initial = await capture.poll(size)

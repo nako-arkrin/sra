@@ -966,3 +966,121 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
     accept.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_resync_resends_full_frame_for_visible_window_only() -> Result<()> {
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let host_key = Identity::generate();
+    let host_id = host_key.id();
+    let client_key = Identity::generate();
+    let listener = sra_transport::listen(local, &host_key)?;
+    let address = listener.local_addr()?;
+
+    let platform = Arc::new(MockPlatform::default());
+    platform.add_app("editor", "Editor");
+    platform.add_app("private", "Private");
+    let _ = platform.launch(&AppId {
+        value: "private".into(),
+    })?;
+    let private_window = platform
+        .windows()?
+        .into_iter()
+        .find(|w| w.app.value == "private")
+        .and_then(|w| w.window.window)
+        .context("private window")?
+        .value;
+
+    let host = Arc::new(Host::new(host_key, Trust::default(), platform));
+    host.set_policy(
+        client_key.id(),
+        PeerPolicy {
+            apps: AppAccessPolicy::Selected(["editor".into()].into()),
+            ..PeerPolicy::default()
+        },
+    );
+    let host_code = Arc::new(AtomicU32::new(0));
+    let client_code = Arc::new(AtomicU32::new(0));
+    let host_task = {
+        let host = host.clone();
+        let host_code = host_code.clone();
+        tokio::spawn(async move {
+            let incoming = listener.accept().await.context("accept")?;
+            let connection = incoming.await?;
+            host.serve(connection, approve(host_code)).await
+        })
+    };
+
+    let endpoint = sra_transport::client(local)?;
+    let mut client = Client::connect(
+        &endpoint,
+        address,
+        host_id,
+        &client_key,
+        &Trust::default(),
+        approve(client_code),
+        None,
+    )
+    .await?;
+
+    client.channels.control.tx.send(launch("editor")).await?;
+    let Body::WindowCreate(surface) =
+        until(&mut client, |b| matches!(b, Body::WindowCreate(_))).await?
+    else {
+        unreachable!()
+    };
+    let window = surface.window.unwrap().value;
+
+    let Body::FrameUpdate(first) =
+        tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
+    else {
+        panic!("expected initial frame");
+    };
+    assert_eq!(first.window.unwrap().value, window);
+    assert!(first.full);
+
+    // Resync for an unshared window must be ignored.
+    client
+        .channels
+        .control
+        .tx
+        .send(Body::StreamResync(sra_protocol::Stream {
+            window: Some(WindowId {
+                value: private_window,
+            }),
+            stream: Some(sra_protocol::StreamId {
+                value: private_window,
+            }),
+        }))
+        .await?;
+    let unexpected = tokio::time::timeout(
+        Duration::from_millis(200),
+        client.channels.graphics.rx.receive(),
+    )
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "unshared window resync must not produce frames"
+    );
+
+    // Resync for the visible window must resend a full frame even while static.
+    client
+        .channels
+        .control
+        .tx
+        .send(Body::StreamResync(sra_protocol::Stream {
+            window: Some(WindowId { value: window }),
+            stream: Some(sra_protocol::StreamId { value: window }),
+        }))
+        .await?;
+    let Body::FrameUpdate(resent) =
+        tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
+    else {
+        panic!("expected resent frame after StreamResync");
+    };
+    assert_eq!(resent.window.unwrap().value, window);
+    assert!(resent.full);
+
+    client.close();
+    host_task.abort();
+    Ok(())
+}

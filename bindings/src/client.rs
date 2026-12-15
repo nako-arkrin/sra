@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use sra_graphics::{Decoder, FrameStatus, VideoDecoder};
 use sra_protocol::{
     AppId, AppLaunch, AppList, AudioSubscription, Body, Capability, ClipboardSync, FileTransfer,
-    FileTransferAction, FileTransferResult, FrameUpdate, InputEvent, SessionId, Stream, WindowId,
-    WindowRef,
+    FileTransferAction, FileTransferResult, FrameUpdate, InputEvent, SessionId, Stream, StreamId,
+    WindowId, WindowRef,
 };
 use sra_relay::Relay;
 use sra_security::{DeviceId, Identity};
@@ -50,6 +50,9 @@ pub(crate) enum Command {
         window: u64,
     },
     Restore {
+        window: u64,
+    },
+    Resync {
         window: u64,
     },
     Focus {
@@ -362,6 +365,19 @@ impl Node {
                             })).await?,
                             Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
                             Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
+                            Command::Resync { window } => {
+                                if windows.windows.contains_key(&window) {
+                                    if let Some(video) = &self.video_decoder {
+                                        video.reset(window);
+                                    }
+                                    control
+                                        .send(Body::StreamResync(Stream {
+                                            window: Some(WindowId { value: window }),
+                                            stream: Some(StreamId { value: window }),
+                                        }))
+                                        .await?;
+                                }
+                            }
                             Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,
                             Command::WindowContext { window, request_id } => {
                                 if window_context {
@@ -679,5 +695,12 @@ mod tests {
             decoders.remove(10);
         }
         assert_eq!(*video.0.lock().unwrap(), vec![10, 20]);
+    }
+
+    #[test]
+    fn resync_command_deserializes_with_window_id() {
+        let parsed: Command =
+            serde_json::from_str(r#"{"command":"resync","window":42}"#).expect("valid command");
+        assert!(matches!(parsed, Command::Resync { window: 42 }));
     }
 }
