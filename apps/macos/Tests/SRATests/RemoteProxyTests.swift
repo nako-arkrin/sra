@@ -314,7 +314,7 @@ final class RemoteProxyTests: XCTestCase {
         let edge = NSPoint(x: controls.frame.minX + 2, y: center.y)
         let top = NSPoint(x: center.x, y: controls.frame.maxY - 2)
         let margin = NSPoint(x: center.x, y: controls.frame.maxY - 41)
-        let below = NSPoint(x: center.x, y: controls.frame.maxY - 45)
+        let below = NSPoint(x: center.x, y: controls.frame.minY - 1)
         func trackingEvent(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
             let location = canvas.convert(point, to: nil)
             if type == .mouseEntered || type == .mouseExited {
@@ -367,6 +367,34 @@ final class RemoteProxyTests: XCTestCase {
         close.performClick(nil)
         XCTAssertTrue(requestedClose)
         XCTAssertFalse(closed)
+    }
+
+    @MainActor
+    func testRemoteWindowControlsRemainVisibleOnDiagonalApproachFromTopEdge() throws {
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 9), app: nil,
+                                    title: "SIMULATED", bounds: .init(width: 500, height: 300))
+        let controller = RemoteWindow(surface: surface) { _ in }
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(window.contentView)
+        canvas.layoutSubtreeIfNeeded()
+        let controls = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteWindowControls }.first)
+        let center = controls.frame.midX
+        let top = controls.frame.maxY
+        let approach: [(point: NSPoint, hitsControls: Bool)] = [
+            (.init(x: center - 120, y: top - 2), false),
+            (.init(x: center - 90, y: top - 12), false),
+            (.init(x: center - 40, y: top - 22), true)
+        ]
+        XCTAssertFalse(controls.isRevealed)
+        for (point, hitsControls) in approach {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: canvas.convert(point, to: nil),
+                                                         modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                         context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+            controls.mouseMoved(with: event)
+            XCTAssertTrue(controls.isRevealed, "Capsule hid at \(point)")
+            XCTAssertEqual(controls.hitTest(point) != nil, hitsControls)
+        }
     }
 
     @MainActor
