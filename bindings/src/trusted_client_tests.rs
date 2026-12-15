@@ -333,6 +333,138 @@ fn until(events: &mpsc::Receiver<Value>, kind: &str) -> anyhow::Result<Value> {
     anyhow::bail!("missing {kind}");
 }
 
+extern "C" fn mac_window_snapshot(
+    context: *mut c_void,
+    operation: *const u8,
+    operation_len: usize,
+    _: *const u8,
+    _: usize,
+    reply: SraReply,
+    reply_context: *mut c_void,
+) -> i32 {
+    let operation = unsafe { std::slice::from_raw_parts(operation, operation_len) };
+    let has_window = !context.is_null();
+    let response: &[u8] = match operation {
+        b"capabilities" => br#"["Qoi","Lz4","Input","WindowContext","WindowResizeSync","Files"]"#,
+        b"windows" if has_window => br#"[{"app":{"value":"example"},"window":{"window":{"value":1},"instance":{"value":2},"parent":null,"title":"Example","bounds":{"x":0,"y":0,"width":640,"height":480}}}]"#,
+        b"windows" => b"[]",
+        b"remote_input_allowed" => b"false",
+        _ => return 0,
+    };
+    reply(reply_context, response.as_ptr(), response.len())
+}
+
+#[test]
+fn mac_window_snapshot_allows_pairing_then_trusted_session() -> anyhow::Result<()> {
+    for has_window in [false, true] {
+        with_event_handle(|host, host_events| {
+            with_event_handle(|client, client_events| {
+                let context = if has_window {
+                    std::ptr::dangling_mut::<u8>().cast()
+                } else {
+                    std::ptr::null_mut()
+                };
+                assert_eq!(
+                    unsafe {
+                        sra_start_host(
+                            host,
+                            0,
+                            c"Native setup".as_ptr(),
+                            Some(mac_window_snapshot),
+                            context,
+                        )
+                    },
+                    0
+                );
+                let started = until(&host_events, "host_started")?;
+                let routes = CString::new(format!(
+                    r#"{{"lan":"127.0.0.1:{}"}}"#,
+                    started["data"]["port"]
+                ))?;
+                let peer = CString::new(hex::encode(unsafe { (*host).identity.id() }))?;
+                let mut outcomes = Vec::new();
+                for trusted_only in [false, true] {
+                    assert_eq!(
+                        unsafe {
+                            sra_start_client_network_resume(
+                                client,
+                                peer.as_ptr(),
+                                routes.as_ptr(),
+                                trusted_only,
+                                std::ptr::null(),
+                            )
+                        },
+                        0
+                    );
+                    if !trusted_only {
+                        let host_prompt = until(&host_events, "pairing")?;
+                        let client_prompt = until(&client_events, "pairing")?;
+                        assert_eq!(host_prompt["data"]["code"], client_prompt["data"]["code"]);
+                        assert!(client_prompt["data"].get("token").is_none());
+                        let token = host_prompt["data"]["token"].as_u64().unwrap();
+                        assert_eq!(unsafe { sra_pair_approve(host, token, true) }, 0);
+                    }
+                    let host_outcome = host_events.recv_timeout(Duration::from_secs(5))?;
+                    let ready = host_outcome["event"] == "host_peer"
+                        && host_outcome["data"]["connected"] == true;
+                    outcomes.push(if ready {
+                        "ready".to_string()
+                    } else {
+                        format!(
+                            "{}:{}",
+                            host_outcome["data"]["phase"], host_outcome["data"]["reason"]
+                        )
+                    });
+                    assert!(unsafe { sra_peer_is_trusted(client, peer.as_ptr()) });
+                    if ready {
+                        let mut session_ready = false;
+                        for _ in 0..10 {
+                            let protocol = client_events.recv_timeout(Duration::from_secs(5))?;
+                            assert_ne!(protocol["event"], "pairing");
+                            assert!(
+                                protocol["data"].get("WindowCreate").is_none(),
+                                "window sharing is not authorized"
+                            );
+                            if protocol["data"]["SessionReady"].is_object() {
+                                session_ready = true;
+                                break;
+                            }
+                        }
+                        assert!(session_ready, "client did not receive SessionReady");
+                    }
+                    unsafe { sra_client_send(client, c"{\"command\":\"disconnect\"}".as_ptr()) };
+                    if ready {
+                        let disconnected = until(&host_events, "host_peer")?;
+                        assert_eq!(disconnected["data"]["connected"], false);
+                    }
+                    let node = unsafe { &*client };
+                    node.runtime.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            while node
+                                .client
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|current| !current.is_closed())
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                    })?;
+                }
+                assert_eq!(
+                    outcomes,
+                    ["ready", "ready"],
+                    "native window snapshot populated: {has_window}"
+                );
+                Ok(())
+            })
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn host_decline_and_timeout_leave_pairing_untrusted() -> anyhow::Result<()> {
     for expected in [SRA_ERR_PAIRING_DECLINED, SRA_ERR_PAIRING_EXPIRED] {
