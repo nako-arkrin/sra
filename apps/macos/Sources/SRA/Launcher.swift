@@ -247,8 +247,7 @@ struct Launcher: View {
 
                 if let peer = selectedPeer, core.connected == nil, core.connecting == nil,
                    permissions.network != .blocked, let device = libraryDevices.first(where: { $0.id == peer }),
-                   (core.devices.contains(where: { $0.id == peer }) || core.directAddresses[peer] != nil
-                    || core.tailscaleAddresses.endpoints[peer] != nil || core.relay != nil),
+                   core.hasManualRoute(to: peer),
                    CoreSession.experimentalRemoteWindows || !core.isCatalogAvailable(peer) {
                     Button("Connect to \(device.name)") { core.connectManually(to: device) }
                         .disabled(core.catalogRequests[peer] != nil)
