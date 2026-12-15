@@ -561,7 +561,8 @@ final class CoreSession: ObservableObject {
         guard canUseDockApp(app) else { return }
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         dockBackgroundApps.remove(app.id)
-        if focusProxy(for: app.id) || restoreDetachedWindows(for: app.id) { return }
+        let restored = restoreDetachedWindows(for: app.id)
+        if focusProxy(for: app.id) || restored { return }
         #endif
         sendRemoteCommand(["command": "launch", "app": app.id])
     }
