@@ -24,6 +24,47 @@ struct DockAppInstances {
     func quitTarget(for app: String) -> UInt64? { ownedInstances(for: app).max() }
 }
 
+enum DockStackLayout {
+    static let panelWidth: CGFloat = 390
+    static let padding: CGFloat = 14
+    static let headerHeight: CGFloat = 20
+    static let headerSpacing: CGFloat = 10
+    static let gridInset: CGFloat = 3
+    static let columnSpacing: CGFloat = 6
+    static let rowSpacing: CGFloat = 8
+    static let tileHeight: CGFloat = 76
+    private static let minimumTileWidth: CGFloat = 76
+    private static let maximumRows = 3
+
+    static func columns(width: CGFloat) -> Int {
+        let gridWidth = width - 2 * (padding + gridInset)
+        return max(1, Int((gridWidth + columnSpacing) / (minimumTileWidth + columnSpacing)))
+    }
+
+    static func size(appCount: Int, available: CGSize) -> CGSize {
+        let width = min(panelWidth, available.width)
+        let count = columns(width: width)
+        let rows = min(maximumRows, (appCount + count - 1) / count)
+        let body = rows == 0 ? 48 : CGFloat(rows) * tileHeight + CGFloat(rows - 1) * rowSpacing + 2 * gridInset
+        let height = 2 * padding + headerHeight + headerSpacing + body
+        return CGSize(width: width, height: min(height, available.height))
+    }
+}
+
+enum DockAppPlaceholder {
+    private static let colors: [Color] = [.blue, .indigo, .teal, .orange, .pink, .purple]
+
+    static func monogram(name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "?"
+    }
+
+    static func tintIndex(id: String) -> Int {
+        id.utf8.reduce(0) { ($0 * 31 + Int($1)) % colors.count }
+    }
+
+    static func tint(id: String) -> Color { colors[tintIndex(id: id)] }
+}
+
 enum DockStackPlacement {
     static func origin(size: CGSize, pointer: CGPoint, screen: CGRect, visible: CGRect, orientation: String?) -> CGPoint {
         let gap: CGFloat = 8
@@ -84,12 +125,16 @@ final class DockAppStack: NSObject, NSWindowDelegate {
         }
         let pointer = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else { return }
-        let visible = screen.visibleFrame
-        let size = CGSize(width: min(390, visible.width), height: min(360, visible.height))
-        let position = DockStackPlacement.origin(size: size, pointer: pointer, screen: screen.frame, visible: visible,
-                                                 orientation: UserDefaults(suiteName: "com.apple.dock")?.string(forKey: "orientation"))
         let panel = panel ?? makePanel()
-        panel.setFrame(CGRect(origin: position, size: size), display: true)
+        let columns = DockStackLayout.columns(width: min(DockStackLayout.panelWidth, screen.visibleFrame.width))
+        panel.contentView = NSHostingView(rootView: DockAppGrid(core: core, columns: columns, openLauncher: { [weak self] in
+            self?.dismiss()
+            self?.openLauncher()
+        }, dismiss: { [weak self] in self?.dismiss() }, appCountChanged: { [weak self, weak panel] count in
+            guard let panel, panel.isVisible else { return }
+            self?.place(panel, near: pointer, on: screen, appCount: count)
+        }))
+        place(panel, near: pointer, on: screen, appCount: core.dockApps.count)
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
     }
@@ -98,6 +143,14 @@ final class DockAppStack: NSObject, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         dismiss()
+    }
+
+    private func place(_ panel: Panel, near pointer: CGPoint, on screen: NSScreen, appCount: Int) {
+        let visible = screen.visibleFrame
+        let size = DockStackLayout.size(appCount: appCount, available: visible.size)
+        let position = DockStackPlacement.origin(size: size, pointer: pointer, screen: screen.frame, visible: visible,
+                                                 orientation: UserDefaults(suiteName: "com.apple.dock")?.string(forKey: "orientation"))
+        panel.setFrame(CGRect(origin: position, size: size), display: true)
     }
 
     private func makePanel() -> Panel {
@@ -109,10 +162,6 @@ final class DockAppStack: NSObject, NSWindowDelegate {
         panel.hasShadow = true
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .transient, .ignoresCycle]
-        panel.contentView = NSHostingView(rootView: DockAppGrid(core: core, openLauncher: { [weak self] in
-            self?.panel?.orderOut(nil)
-            self?.openLauncher()
-        }, dismiss: { [weak self] in self?.panel?.orderOut(nil) }))
         self.panel = panel
         return panel
     }
@@ -120,18 +169,22 @@ final class DockAppStack: NSObject, NSWindowDelegate {
 
 private struct DockAppGrid: View {
     @ObservedObject var core: CoreSession
+    let columns: Int
     let openLauncher: () -> Void
     let dismiss: () -> Void
+    let appCountChanged: (Int) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let apps = core.dockApps
+        return VStack(alignment: .leading, spacing: DockStackLayout.headerSpacing) {
             HStack {
                 Text("Shared Applications").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button("Open SRA", action: openLauncher)
                     .buttonStyle(.borderless)
             }
-            if core.dockApps.isEmpty {
+            .frame(height: DockStackLayout.headerHeight)
+            if apps.isEmpty {
                 Group {
                     if core.connecting != nil {
                         ProgressView("Loading Shared Applications")
@@ -143,16 +196,19 @@ private struct DockAppGrid: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 6)], spacing: 8) {
-                        ForEach(core.dockApps, id: \.libraryID, content: appTile)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: DockStackLayout.columnSpacing), count: columns),
+                              spacing: DockStackLayout.rowSpacing) {
+                        ForEach(apps, id: \.libraryID, content: appTile)
                     }
-                    .padding(3)
+                    .padding(DockStackLayout.gridInset)
                 }
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
-        .padding(14)
+        .padding(DockStackLayout.padding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .onChange(of: apps.count) { _, count in appCountChanged(count) }
     }
 
     private func appTile(_ app: RemoteApp) -> some View {
@@ -165,15 +221,20 @@ private struct DockAppGrid: View {
                     if let data = app.icon, let icon = NSImage(data: data) {
                         Image(nsImage: icon).resizable().scaledToFit()
                     } else {
-                        Image(systemName: "app").font(.system(size: 36))
+                        Text(DockAppPlaceholder.monogram(name: app.name))
+                            .font(.system(size: 23, weight: .semibold, design: .rounded))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(DockAppPlaceholder.tint(id: app.id).opacity(0.22),
+                                        in: RoundedRectangle(cornerRadius: 11))
                     }
                 }
                 .frame(width: 48, height: 48)
                 .accessibilityHidden(true)
-                Text(app.name).font(.caption).lineLimit(1)
+                Text(app.name).font(.caption).lineLimit(1).frame(height: 16)
             }
             .frame(maxWidth: .infinity)
             .padding(4)
+            .frame(height: DockStackLayout.tileHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
