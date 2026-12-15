@@ -173,6 +173,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private let canvas: RemoteCanvas
     private let reconnectBadge = RemoteReconnectBadge()
     private var surface: RemoteSurface
+    private let requestResize: ((RemoteSurface.Bounds) -> Void)?
+    private var hostContentSize: NSSize
+    private var liveResizeStart: NSSize?
+    private var lastResizeRequest: ContinuousClock.Instant?
+    private var pendingImage: CGImage?
     var didClose: (() -> Void)?
     var requestClose: (() -> Void)?
     var didSetMinimized: ((Bool) -> Void)?
@@ -185,11 +190,18 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         surface: RemoteSurface,
         deliver: @escaping (RemoteInput) -> Void,
         onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
-        localIME: Bool = false
+        localIME: Bool = false,
+        requestResize: ((RemoteSurface.Bounds) -> Void)? = nil
     ) {
         self.surface = surface
-        let size = Self.contentSize(surface.bounds)
+        let size = Self.contentSize(surface.bounds, synchronized: requestResize != nil)
+        self.requestResize = requestResize
+        hostContentSize = size
         canvas = RemoteCanvas(id: surface.id, localIME: localIME, onDropFiles: onDropFiles, deliver: deliver)
+        if requestResize != nil {
+            canvas.layer?.contentsGravity = .topLeft
+            canvas.layer?.masksToBounds = true
+        }
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -226,14 +238,19 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     required init?(coder: NSCoder) { nil }
 
-    private static func contentSize(_ bounds: RemoteSurface.Bounds?) -> NSSize {
-        NSSize(width: CGFloat(max(200, min(1000, bounds?.width ?? 640))),
-               height: CGFloat(max(140, min(720, bounds?.height ?? 480))))
+    private static func contentSize(_ bounds: RemoteSurface.Bounds?, synchronized: Bool) -> NSSize {
+        if synchronized {
+            return NSSize(width: max(1, bounds?.width ?? 640), height: max(1, bounds?.height ?? 480))
+        }
+        return NSSize(width: max(200, min(1000, bounds?.width ?? 640)),
+                      height: max(140, min(720, bounds?.height ?? 480)))
     }
 
     func resize(_ bounds: RemoteSurface.Bounds) {
         surface.bounds = bounds
-        window?.setContentSize(Self.contentSize(bounds))
+        hostContentSize = Self.contentSize(bounds, synchronized: requestResize != nil)
+        if liveResizeStart == nil { window?.setContentSize(hostContentSize) }
+        if let pendingImage { display(pendingImage) }
     }
 
     func updateSurface(_ surface: RemoteSurface, localIME: Bool) {
@@ -249,6 +266,10 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     func setReconnecting(_ reconnecting: Bool) {
         reconnectBadge.isHidden = !reconnecting
         if reconnecting {
+            liveResizeStart = nil
+            lastResizeRequest = nil
+            pendingImage = nil
+            if requestResize != nil { window?.setContentSize(hostContentSize) }
             updateLatency(nil)
             canvas.caret = nil
             canvas.editableText = false
@@ -278,7 +299,34 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         canvas.cancelComposition()
     }
     func windowDidMove(_ notification: Notification) { canvas.updateCaretAnchor() }
-    func windowDidResize(_ notification: Notification) { canvas.updateCaretAnchor() }
+    func windowWillStartLiveResize(_ notification: Notification) {
+        guard requestResize != nil, !canvas.reconnecting else { return }
+        liveResizeStart = canvas.bounds.size
+        lastResizeRequest = nil
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        canvas.updateCaretAnchor()
+        guard let start = liveResizeStart, canvas.bounds.size != start || lastResizeRequest != nil,
+              lastResizeRequest.map({ $0.duration(to: .now) >= .milliseconds(100) }) ?? true else { return }
+        sendResize()
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard let start = liveResizeStart else { return }
+        liveResizeStart = nil
+        if canvas.bounds.size != start || lastResizeRequest != nil {
+            sendResize()
+        } else {
+            window?.setContentSize(hostContentSize)
+        }
+        lastResizeRequest = nil
+    }
+
+    private func sendResize() {
+        lastResizeRequest = .now
+        requestResize?(.init(width: Int(canvas.bounds.width.rounded()), height: Int(canvas.bounds.height.rounded())))
+    }
 
     func updateContext(_ context: RemoteWindowContext) {
         canvas.caret = context.caret
@@ -300,7 +348,21 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { return }
+        display(image)
+    }
+
+    private func display(_ image: CGImage) {
         let previous = canvas.imageRect
+        if requestResize != nil {
+            let scale = CGFloat(image.width) / hostContentSize.width
+            guard abs(CGFloat(image.height) - hostContentSize.height * scale) <=
+                    max(2, 2 * hostContentSize.height / hostContentSize.width) else {
+                pendingImage = image
+                return
+            }
+            canvas.layer?.contentsScale = scale
+        }
+        pendingImage = nil
         canvas.layer?.contents = image
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
@@ -521,6 +583,11 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         guard let image = layer?.contents,
               CFGetTypeID(image as CFTypeRef) == CGImage.typeID else { return bounds }
         let cgImage = unsafeDowncast(image as AnyObject, to: CGImage.self)
+        if let layer, layer.contentsGravity == .topLeft {
+            let width = CGFloat(cgImage.width) / layer.contentsScale
+            let height = CGFloat(cgImage.height) / layer.contentsScale
+            return CGRect(x: bounds.minX, y: bounds.maxY - height, width: width, height: height)
+        }
         let scale = min(bounds.width / CGFloat(cgImage.width), bounds.height / CGFloat(cgImage.height))
         let width = CGFloat(cgImage.width) * scale, height = CGFloat(cgImage.height) * scale
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)

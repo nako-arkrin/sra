@@ -55,6 +55,11 @@ pub(crate) enum Command {
     Focus {
         window: u64,
     },
+    ResizeWindow {
+        window: u64,
+        width: u32,
+        height: u32,
+    },
     WindowContext {
         window: u64,
         request_id: Option<String>,
@@ -163,6 +168,7 @@ impl Node {
             Capability::Input,
             Capability::Clipboard,
             Capability::WindowContext,
+            Capability::WindowResizeSync,
             Capability::Audio,
             Capability::Files,
         ];
@@ -252,6 +258,10 @@ impl Node {
             .negotiated
             .capabilities
             .contains(&(sra_protocol::Capability::WindowContext as i32));
+        let window_resize = client
+            .negotiated
+            .capabilities
+            .contains(&(Capability::WindowResizeSync as i32));
         let mut windows = WindowDecoders::new(self.video_decoder.as_deref());
         let mut pending = BTreeMap::<u64, FrameUpdate>::new();
         let mut clipboard_allowed = false;
@@ -363,6 +373,13 @@ impl Node {
                             Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
                             Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
                             Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,
+                            Command::ResizeWindow { window, width, height } => {
+                                if window_resize {
+                                    control.send(Body::WindowResizeRequest(sra_protocol::WindowResizeRequest {
+                                        window: Some(WindowId { value: window }), width, height,
+                                    })).await?;
+                                }
+                            }
                             Command::WindowContext { window, request_id } => {
                                 if window_context {
                                     if let Some(request_id) = request_id {

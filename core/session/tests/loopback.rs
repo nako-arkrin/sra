@@ -101,6 +101,7 @@ impl CatalogLoopback {
         let (completed, finished) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn({
             let approval = approval.clone();
+            let host = host.clone();
             async move {
                 while let Some(incoming) = listener.accept().await {
                     if let Ok(connection) = incoming.await {
