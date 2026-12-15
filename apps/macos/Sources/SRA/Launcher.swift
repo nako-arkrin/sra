@@ -252,14 +252,22 @@ struct Launcher: View {
                     .padding(.bottom, 12)
                 }
 
-                if let peer = selectedPeer, core.connected == nil, core.connecting == nil,
-                   permissions.network != .blocked, let device = libraryDevices.first(where: { $0.id == peer }),
-                   core.hasManualRoute(to: peer),
-                   CoreSession.experimentalRemoteWindows || !core.isCatalogAvailable(peer) {
-                    Button("Connect to \(device.name)") { core.connectManually(to: device) }
-                        .disabled(core.catalogRequests[peer] != nil)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 12)
+                if let peer = selectedPeer, let device = core.paired.first(where: { $0.id == peer }) {
+                    HStack {
+                        if let address = core.lastEndpoints[peer] {
+                            LabeledContent("Last Connected Address") {
+                                Text(address).monospacedDigit().textSelection(.enabled)
+                            }
+                        }
+                        Spacer()
+                        Button { core.refreshConnection(to: device) } label: {
+                            Label("Refresh Connection", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(!core.canRefreshConnection(to: peer)
+                                  || (core.connected != peer && permissions.network == .blocked))
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 12)
                 }
                 if let peer = selectedPeer, core.paired.contains(where: { $0.id == peer }), core.connected != peer {
                     Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: peer) }

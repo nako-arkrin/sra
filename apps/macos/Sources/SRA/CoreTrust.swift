@@ -24,11 +24,13 @@ final class CoreTrust: @unchecked Sendable {
     private let key: SymmetricKey
     private let lock = NSLock()
     private var snapshot: Data
+    private var endpoints: [String: String]
     private var active = true
 
     private struct PairingState: Codable {
         let seed: Data
         let peers: Data
+        let endpoints: [String: String]?
     }
 
     private struct Wrapping: Codable {
@@ -83,13 +85,17 @@ final class CoreTrust: @unchecked Sendable {
             wrapping = envelope.wrapping
             seed = state.seed
             snapshot = state.peers
+            let trusted = try Self.peerIDs(state.peers)
+            endpoints = (state.endpoints ?? [:]).filter { trusted.contains($0.key) }
+                .compactMapValues(NetworkAddresses.numericEndpoint)
             createdIdentity = false
         } else {
             (wrapping, key) = try Wrapping.make()
             seed = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
             snapshot = Data()
+            endpoints = [:]
             createdIdentity = true
-            try Self.save(.init(seed: seed, peers: snapshot), wrapping: wrapping, key: key, to: file)
+            try persist(peers: snapshot, endpoints: endpoints)
         }
     }
 
@@ -117,6 +123,7 @@ final class CoreTrust: @unchecked Sendable {
 
     var peers: Data { lock.withLock { snapshot } }
     var trustedIDs: Set<String> { (try? Self.peerIDs(peers)) ?? [] }
+    var lastEndpoints: [String: String] { lock.withLock { endpoints } }
 
     func stopSaving() {
         lock.withLock { active = false }
@@ -126,9 +133,29 @@ final class CoreTrust: @unchecked Sendable {
         try lock.withLock {
             guard active else { throw CoreError.failed }
             guard snapshot != peers else { return }
-            try Self.save(.init(seed: seed, peers: peers), wrapping: wrapping, key: key, to: file)
+            let trusted = try Self.peerIDs(peers)
+            let retained = endpoints.filter { trusted.contains($0.key) }
+            try persist(peers: peers, endpoints: retained)
+            endpoints = retained
             snapshot = peers
         }
+    }
+
+    func saveEndpoint(_ address: String?, for peer: String, authenticatedPeer: String) throws {
+        guard authenticatedPeer == peer, let address = address.flatMap(NetworkAddresses.numericEndpoint) else { return }
+        try lock.withLock {
+            guard active else { throw CoreError.failed }
+            guard (try Self.peerIDs(snapshot)).contains(peer), endpoints[peer] != address else { return }
+            var updated = endpoints
+            updated[peer] = address
+            try persist(peers: snapshot, endpoints: updated)
+            endpoints = updated
+        }
+    }
+
+    private func persist(peers: Data, endpoints: [String: String]) throws {
+        try Self.save(.init(seed: seed, peers: peers, endpoints: endpoints.isEmpty ? nil : endpoints),
+                      wrapping: wrapping, key: key, to: file)
     }
 
     private static func save(_ state: PairingState, wrapping: Wrapping, key: SymmetricKey, to file: URL) throws {

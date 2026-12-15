@@ -184,10 +184,15 @@ final class NetworkConfigurationTests: XCTestCase {
         XCTAssertTrue(connectionChanges.isEmpty, "The established direct connection must stay active")
         let routeProfile = "SRATailscaleRoute-\(UUID())"
         let routeDefaults = try XCTUnwrap(UserDefaults(suiteName: routeProfile))
-        defer { routeDefaults.removePersistentDomain(forName: routeProfile) }
+        let routeTrust = try CoreTrust(profile: routeProfile)
+        defer {
+            routeDefaults.removePersistentDomain(forName: routeProfile)
+            try? FileManager.default.removeItem(at: routeTrust.directory)
+        }
+        try routeTrust.savePeers(CoreTrust(profile: clientProfile).peers)
         routeDefaults.set([hostID: tailscale], forKey: "pairedTailscaleAddresses")
         var localTailscale: String?
-        let routeSession = CoreSession(profile: clientProfile, name: "Offline Client", defaults: routeDefaults,
+        let routeSession = CoreSession(profile: routeProfile, name: "Offline Client", defaults: routeDefaults,
                                        localTailscaleIPv4: { localTailscale })
         defer { routeSession.start(role: nil, keepTrustWhenInactive: false) }
         routeSession.start(role: nil, keepTrustWhenInactive: true)

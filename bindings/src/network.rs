@@ -21,6 +21,7 @@ pub(crate) struct Addresses {
 
 pub(crate) struct Path {
     pub kind: &'static str,
+    pub peer_endpoint: Option<SocketAddr>,
     pub relay: Option<Route>,
     _endpoint: quinn::Endpoint,
 }
@@ -108,6 +109,7 @@ pub(crate) async fn connect(
                 connection,
                 Path {
                     kind,
+                    peer_endpoint: Some(address),
                     relay: None,
                     _endpoint: endpoint,
                 },
@@ -127,6 +129,7 @@ pub(crate) async fn connect(
             connection,
             Path {
                 kind: "relay",
+                peer_endpoint: None,
                 relay: Some(route),
                 _endpoint: endpoint,
             },
@@ -161,6 +164,33 @@ mod tests {
         })
         .await??;
         assert_eq!(path.kind, "direct");
+        assert_eq!(path.peer_endpoint, Some(endpoint.local_addr()?));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saved_endpoint_cannot_connect_to_a_different_device() -> Result<()> {
+        let paired_host = Identity::generate();
+        let client = Identity::generate();
+        let replacement =
+            sra_transport::listen((Ipv4Addr::LOCALHOST, 0).into(), &Identity::generate())?;
+        let addresses = Addresses {
+            direct: vec![replacement.local_addr()?],
+            ..Addresses::default()
+        };
+        let accept = async {
+            replacement
+                .accept()
+                .await
+                .expect("connection reached wrong Host")
+                .await
+        };
+        let (incoming, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(accept, connect(&addresses, None, &client, paired_host.id()))
+        })
+        .await?;
+        assert!(incoming.is_err());
+        assert!(result.is_err());
         Ok(())
     }
 

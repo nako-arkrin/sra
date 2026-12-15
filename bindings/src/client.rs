@@ -211,6 +211,7 @@ impl Node {
             self.callbacks.event(
                 "connected",
                 json!({ "capabilities": client.negotiated, "path": path.kind,
+                    "peer": hex::encode(self.host), "endpoint": path.peer_endpoint,
                     "session": hex::encode(&client.session.value),
                     "resumed": requested.as_ref() == Some(&client.session),
                     "reconnect_attempts": attempts,
