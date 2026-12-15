@@ -913,7 +913,7 @@ final class CoreSession: ObservableObject {
                         openFile(URL(fileURLWithPath: path), with: app)
                     }
                 }
-            } else if remoteWindows[message.id] == appID {
+            } else if remoteWindows[message.id] == appID, !launchWatch.isWaitingForFrame(window: message.id) {
                 dropFiles(drop)
             }
             return
@@ -921,7 +921,8 @@ final class CoreSession: ObservableObject {
         guard remoteWindows[message.id] == appID else { return }
         switch message.kind {
         case .input:
-            guard let input = message.input, input.window.value == message.id,
+            guard !launchWatch.isWaitingForFrame(window: message.id),
+                  let input = message.input, input.window.value == message.id,
                   !input.event.requiresWindowContext || (remoteWindowContext && !remoteInputPaused),
                   let data = try? JSONEncoder().encode(input),
                   let event = try? JSONSerialization.jsonObject(with: data) else { return }

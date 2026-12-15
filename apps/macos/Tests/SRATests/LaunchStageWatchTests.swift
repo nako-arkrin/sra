@@ -50,20 +50,32 @@ final class LaunchStageWatchTests: XCTestCase {
     }
 
     @MainActor
-    func testRemoteWindowShowsWaitingPlaceholderUntilFirstValidFrame() {
+    func testRemoteWindowShowsWaitingPlaceholderAndBlocksInputUntilFirstValidFrame() throws {
+        var delivered: [RemoteInput] = []
         let surface = RemoteSurface(window: WireID(value: 11), app: WireID(value: "app.test"),
                                     title: "Test", bounds: .init(width: 400, height: 300))
-        let window = RemoteWindow(surface: surface, deliver: { _ in })
+        let window = RemoteWindow(surface: surface, deliver: { delivered.append($0) })
+        let canvas = try XCTUnwrap(window.window?.contentView as? RemoteCanvas)
         XCTAssertTrue(window.isWaitingForFrame)
 
-        // Malformed frame must keep the waiting placeholder visible.
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 100, y: 100),
+                                                     modifierFlags: [], timestamp: 1, windowNumber: 0,
+                                                     context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        canvas.mouseDown(with: click)
+        XCTAssertTrue(delivered.isEmpty)
+
+        // Malformed frame must keep the waiting placeholder visible and input blocked.
         window.display(Data([0, 1, 2]), width: 2, height: 2)
         XCTAssertTrue(window.isWaitingForFrame)
+        canvas.mouseDown(with: click)
+        XCTAssertTrue(delivered.isEmpty)
 
-        // First valid RGBA frame dismisses the waiting placeholder.
+        // First valid RGBA frame dismisses the waiting placeholder and allows input.
         let validFrame = Data(repeating: 255, count: 2 * 2 * 4)
         window.display(validFrame, width: 2, height: 2)
         XCTAssertFalse(window.isWaitingForFrame)
+        canvas.mouseDown(with: click)
+        XCTAssertEqual(delivered.count, 1)
     }
 
     func testWindowCandidateFilterAcceptsActiveOffscreenWindowButRejectsInactiveOrSmall() {
