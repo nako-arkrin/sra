@@ -262,6 +262,8 @@ impl Node {
         let mut window_instances = BTreeMap::new();
         let mut audio_sequences = BTreeMap::new();
         let mut files_allowed = false;
+        let rtt = client.rtt_sampler();
+        let rtt_us = || rtt().as_micros().min(u32::MAX as u128) as u32;
         let sra_transport::Channels {
             control,
             input,
@@ -297,7 +299,7 @@ impl Node {
                                         window_instances.insert(id.value, instance.value);
                                     }
                                     if let Some(frame) = pending.remove(&id.value) {
-                                        self.frame(frame, decoder, &mut control.tx).await?;
+                                        self.frame(frame, decoder, &mut control.tx, rtt_us()).await?;
                                     }
                                 }
                             }
@@ -335,7 +337,7 @@ impl Node {
                         };
                         let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
                         if let Some(decoder) = windows.windows.get_mut(&id) {
-                            self.frame(frame, decoder, &mut control.tx).await?;
+                            self.frame(frame, decoder, &mut control.tx, rtt_us()).await?;
                         } else if pending.len() < 2 {
                             pending.entry(id).or_insert(frame);
                         }
@@ -549,10 +551,26 @@ impl Node {
         frame: FrameUpdate,
         decoder: &mut Decoder,
         control: &mut sra_transport::Sender,
+        rtt_us: u32,
     ) -> Result<()> {
         let window_id = frame.window.unwrap().value;
-        match decoder.apply_with_video(window_id, &frame, self.video_decoder.as_deref())? {
-            FrameStatus::Applied => self.callbacks.frame(window_id, decoder.image().unwrap()),
+        let decode_start = std::time::Instant::now();
+        let status = decoder.apply_with_video(window_id, &frame, self.video_decoder.as_deref())?;
+        let decode_us = decode_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        match status {
+            FrameStatus::Applied => {
+                self.callbacks.frame(window_id, decoder.image().unwrap());
+                self.callbacks.event(
+                    "latency",
+                    json!({
+                        "window": window_id,
+                        "capture_us": frame.capture_us,
+                        "encode_us": frame.encode_us,
+                        "rtt_us": rtt_us,
+                        "decode_us": decode_us,
+                    }),
+                );
+            }
             FrameStatus::Stale => {}
             FrameStatus::Resync => {
                 if let Some(video) = &self.video_decoder {

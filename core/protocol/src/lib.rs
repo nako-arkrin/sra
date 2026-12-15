@@ -123,6 +123,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_timings_round_trip_with_presence() {
+        for (capture_us, encode_us) in [(None, None), (Some(0), Some(u32::MAX))] {
+            let message = Envelope {
+                sequence: 1,
+                body: Some(Body::FrameUpdate(FrameUpdate {
+                    capture_us,
+                    encode_us,
+                    ..Default::default()
+                })),
+            };
+            let bytes = encode(&message).unwrap();
+            assert_eq!(decode(&bytes[4..]).unwrap(), message);
+        }
+    }
+
+    #[test]
     fn menu_and_ime_messages_round_trip() {
         let window = Some(WindowId { value: 42 });
         let action = input_event::Event::MenuAction("a".repeat(64));

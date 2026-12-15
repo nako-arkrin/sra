@@ -437,6 +437,9 @@ async fn scenario() -> Result<()> {
         panic!("expected QOI frame");
     };
     assert_eq!(frame.window, Some(window));
+    assert!(frame.capture_us.is_some());
+    assert!(frame.encode_us.is_some());
+    assert!(!client.rtt().is_zero());
     let mut decoder = Decoder::default();
     assert_eq!(decoder.apply(&frame)?, FrameStatus::Applied);
     assert_eq!(decoder.image().unwrap().rgba, vec![255; 64 * 64 * 4]);

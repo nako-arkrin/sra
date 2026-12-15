@@ -226,6 +226,16 @@ struct Launcher: View {
                     .padding(.bottom, 12)
                 }
 
+                if core.connected != nil, let latency = core.stageLatency {
+                    Text(latency.summary)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 12)
+                }
+
                 if core.remoteInputPaused {
                     Label("The Host is in use locally. Remote input is paused.", systemImage: "pause.circle")
                         .foregroundStyle(.secondary)
