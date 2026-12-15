@@ -777,6 +777,10 @@ struct SettingsView: View {
                                 Text("Off by default. Lets this device drop local files onto shared windows or open them with shared apps.")
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
+                            } else if role.hosts {
+                                Text("Incoming access requires local pairing approval.")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
                             }
                             Button("Forget Device", role: .destructive) {
                                 core.forget(device)

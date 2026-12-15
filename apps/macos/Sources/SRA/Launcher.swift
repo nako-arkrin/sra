@@ -269,10 +269,16 @@ struct Launcher: View {
                     .padding(.bottom, 12)
                 }
                 if let peer = selectedPeer, core.paired.contains(where: { $0.id == peer }), core.connected != peer {
-                    Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: peer) }
-                        .disabled(!canConnect)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 12)
+                    HStack {
+                        Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: peer) }
+                            .disabled(!canConnect)
+                        if let device = core.paired.first(where: { $0.id == peer }) {
+                            Button("Pair Again") { core.pairAgain(to: device) }
+                                .disabled(core.connected != nil || !core.canRefreshConnection(to: peer))
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 12)
                 }
                 if let peer = selectedPeer, core.paired.contains(where: { $0.id == peer }),
                    let address = core.tailscaleAddresses.endpoints[peer] {

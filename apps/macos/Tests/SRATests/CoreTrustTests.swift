@@ -19,7 +19,7 @@ final class CoreTrustTests: XCTestCase {
         let directions: [(CoreTrust.Direction, CoreTrust.Direction)] = [(.inbound, .outbound), (.outbound, .inbound)]
         for (direction, opposite) in directions {
             let peers = Data("\(direction.rawValue)\(key)\n".utf8)
-            XCTAssertEqual(try CoreTrust.peerIDs(legacy, direction: direction), ids)
+            XCTAssertEqual(try CoreTrust.peerIDs(legacy, direction: direction), direction == .outbound ? ids : [])
             XCTAssertEqual(try CoreTrust.peerIDs(peers, direction: direction), ids)
             XCTAssertTrue(try CoreTrust.peerIDs(peers, direction: opposite).isEmpty)
         }

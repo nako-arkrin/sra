@@ -1323,6 +1323,11 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    func pairAgain(to device: RemoteDevice) {
+        guard connected == nil, canRefreshConnection(to: device.id) else { return }
+        connect(device, manual: true, reauthorize: true)
+    }
+
     private func networkAddresses(for peer: String, manual: Bool, trustedOnly: Bool,
                                   directAddress: String? = nil, tailscaleAvailable: Bool? = nil) -> NetworkAddresses {
         let direct = directAddress ?? directAddresses[peer]
@@ -1338,9 +1343,10 @@ final class CoreSession: ObservableObject {
     }
 
     private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil,
-                         tailscaleAvailable: Bool? = nil, requirePaired: Bool = false) {
-        let trustedOnly = requirePaired || !manual || paired.contains { $0.id == device.id }
-        let routes = networkAddresses(for: device.id, manual: manual, trustedOnly: trustedOnly,
+                         tailscaleAvailable: Bool? = nil, requirePaired: Bool = false, reauthorize: Bool = false) {
+        let pairedHost = paired.contains { $0.id == device.id }
+        let trustedOnly = requirePaired || !manual || (pairedHost && !reauthorize)
+        let routes = networkAddresses(for: device.id, manual: manual, trustedOnly: trustedOnly || pairedHost,
                                       directAddress: directAddress, tailscaleAvailable: tailscaleAvailable)
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
@@ -1637,7 +1643,7 @@ final class CoreSession: ObservableObject {
             }
             if manualConnection && !disconnecting {
                 if notPaired {
-                    error = String(localized: "This Mac is no longer paired. Forget it in Settings, then pair again.")
+                    error = String(localized: "The remote Mac requires pairing approval. Choose Pair Again to request it.")
                 } else if hostBusy {
                     error = String(localized: "The Host is already sharing with another client. Try again after it disconnects.")
                 } else if code == SRA_ERR_PAIRING_DECLINED {

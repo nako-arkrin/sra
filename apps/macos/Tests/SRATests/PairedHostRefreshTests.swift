@@ -108,6 +108,90 @@ final class PairedHostRefreshTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyTrustMigratesBeforeSharingAndReauthorizesAcrossRestarts() async throws {
+        try XCTSkipUnless(SecureEnclave.isAvailable)
+        let aProfile = "SRAMigrationA-\(UUID())"
+        let bProfile = "SRAMigrationB-\(UUID())"
+        let aDefaults = try XCTUnwrap(UserDefaults(suiteName: aProfile))
+        let bDefaults = try XCTUnwrap(UserDefaults(suiteName: bProfile))
+        let aTrust = try CoreTrust(profile: aProfile)
+        let bTrust = try CoreTrust(profile: bProfile)
+        let aModel = AppModel(defaults: aDefaults, profile: aProfile, name: "A", localTailscaleIPv4: { nil })
+        let bModel = AppModel(defaults: bDefaults, profile: bProfile, name: "B", localTailscaleIPv4: { nil })
+        let a = aModel.core
+        let b = bModel.core
+        defer {
+            a.start(role: nil, keepTrustWhenInactive: false)
+            b.start(role: nil, keepTrustWhenInactive: false)
+            for (profile, defaults, trust) in [(aProfile, aDefaults, aTrust), (bProfile, bDefaults, bTrust)] {
+                defaults.removePersistentDomain(forName: profile)
+                try? FileManager.default.removeItem(at: trust.directory)
+            }
+        }
+
+        func key(for trust: CoreTrust) throws -> String {
+            try Curve25519.Signing.PrivateKey(rawRepresentation: trust.seed).publicKey.rawRepresentation
+                .map { String(format: "%02x", $0) }.joined()
+        }
+        let aKey = try key(for: aTrust)
+        let bKey = try key(for: bTrust)
+        let aID = try XCTUnwrap(CoreTrust.peerIDs(Data(aKey.utf8)).first)
+        let bID = try XCTUnwrap(CoreTrust.peerIDs(Data(bKey.utf8)).first)
+        let aDevice = RemoteDevice(id: aID, name: "A")
+        let bDevice = RemoteDevice(id: bID, name: "B")
+        try aTrust.savePeers(Data("\(bKey)\n".utf8))
+        try bTrust.savePeers(Data("in:\(aKey)\nout:\(aKey)\n".utf8))
+
+        a.start(role: .both, keepTrustWhenInactive: false)
+        try await eventually("First launch starts sharing after migration") { a.hostPort != nil }
+        let migrated = try CoreTrust(profile: aProfile)
+        XCTAssertEqual(migrated.seed, aTrust.seed)
+        XCTAssertEqual(migrated.peers, Data("out:\(bKey)\n".utf8))
+        let sealed = migrated.directory.appendingPathComponent("pairing.sealed")
+        let migratedFile = try Data(contentsOf: sealed)
+        a.start(role: nil, keepTrustWhenInactive: false)
+        try await eventually("A releases its listening socket") { !a.isHostStopping }
+        a.start(role: .both, keepTrustWhenInactive: false)
+        try await eventually("Migrated A restarts") { a.hostPort != nil }
+        let aPort = try XCTUnwrap(a.hostPort)
+        XCTAssertEqual(a.deviceID, aID)
+        XCTAssertEqual(try Data(contentsOf: sealed), migratedFile)
+        XCTAssertTrue(a.pairedClients.isEmpty)
+
+        try bTrust.saveEndpoint("127.0.0.1:\(aPort)", for: aID, authenticatedPeer: aID)
+        b.start(role: .both, keepTrustWhenInactive: false)
+        try await eventually("B starts sharing") { b.hostPort != nil }
+        let bPort = try XCTUnwrap(b.hostPort)
+        a.connectManually(to: bDevice, directAddress: "127.0.0.1:\(bPort)")
+        try await eventually("Legacy outbound trust and explicit inbound trust still work") { a.connected == bID }
+        XCTAssertNil(b.prompt)
+        a.disconnect()
+        try await eventually("A disconnects from B") { a.connected == nil && b.hostPeers.isEmpty }
+
+        b.refreshConnection(to: aDevice)
+        try await eventually("Trusted-only reverse connection is refused") { b.error != nil && b.connecting == nil }
+        XCTAssertNil(a.prompt)
+        XCTAssertNil(b.connected)
+        b.pairAgain(to: aDevice)
+        try await eventually("Explicit retry prompts A to approve") { a.prompt?.host == true && b.prompt?.host == false }
+        XCTAssertEqual(a.prompt?.code, b.prompt?.code)
+        a.answer(true)
+        try await eventually("A's local approval permits the session") { b.connected == aID }
+        b.disconnect()
+        try await eventually("B disconnects before A restarts") { b.connected == nil && a.hostPeers.isEmpty }
+
+        a.start(role: nil, keepTrustWhenInactive: false)
+        try await eventually("A releases its listening socket again") { !a.isHostStopping }
+        a.start(role: .both, keepTrustWhenInactive: false)
+        try await eventually("A restarts after approval") { a.hostPort != nil }
+        XCTAssertEqual(a.deviceID, aID)
+        XCTAssertTrue(a.pairedClients.contains { $0.id == bID })
+        b.connectManually(to: aDevice, directAddress: "127.0.0.1:\(try XCTUnwrap(a.hostPort))")
+        try await eventually("New inbound grant survives a restart") { b.connected == aID }
+        XCTAssertNil(a.prompt)
+    }
+
+    @MainActor
     private func eventually(_ message: String, _ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
