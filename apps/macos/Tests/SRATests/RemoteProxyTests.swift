@@ -378,6 +378,9 @@ final class RemoteProxyTests: XCTestCase {
         let controller = RemoteWindow(surface: original) { sent.append($0) }
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
+        let controls = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteWindowControls }.first)
+        let badge = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteReconnectBadge }.first)
+        XCTAssertTrue(badge.isHidden)
         controller.display(Data([255, 0, 0, 255]), width: 1, height: 1)
         let image = try XCTUnwrap(canvas.layer?.contents as AnyObject?)
         let mouseDown = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: .init(x: 20, y: 20),
@@ -394,7 +397,12 @@ final class RemoteProxyTests: XCTestCase {
         XCTAssertEqual(sent.count, 2)
 
         controller.setReconnecting(true)
-        XCTAssertFalse(window.subtitle.isEmpty)
+        canvas.layoutSubtreeIfNeeded()
+        XCTAssertEqual(window.titleVisibility, .hidden)
+        XCTAssertFalse(controls.isRevealed)
+        XCTAssertFalse(badge.isHidden)
+        XCTAssertTrue(canvas.bounds.contains(badge.frame))
+        XCTAssertNil(badge.hitTest(NSPoint(x: badge.frame.midX, y: badge.frame.midY)))
         canvas.mouseDown(with: mouseDown)
         canvas.mouseDragged(with: drag)
         canvas.keyDown(with: key)
@@ -406,7 +414,7 @@ final class RemoteProxyTests: XCTestCase {
         XCTAssertTrue(controller.window === window)
         XCTAssertTrue(canvas.layer?.contents as AnyObject? === image)
         XCTAssertEqual(window.title, "After")
-        XCTAssertTrue(window.subtitle.isEmpty)
+        XCTAssertTrue(badge.isHidden)
         canvas.keyUp(with: key)
         canvas.mouseDragged(with: drag)
         XCTAssertEqual(sent.count, 3)

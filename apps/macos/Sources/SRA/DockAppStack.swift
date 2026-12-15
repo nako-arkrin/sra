@@ -6,10 +6,15 @@ struct DockAppInstances {
 
     mutating func recordOwned(_ instance: UInt64, app: String) { owned[instance] = app }
     mutating func remove(_ instance: UInt64) { owned.removeValue(forKey: instance) }
+    mutating func invalidate() { owned.removeAll() }
 
     mutating func record(_ surface: RemoteSurface) {
-        guard surface.canQuit == true, let app = surface.app?.value, let instance = surface.instance?.value else { return }
-        recordOwned(instance, app: app)
+        guard let app = surface.app?.value, let instance = surface.instance?.value else { return }
+        record(instance, app: app, canQuit: surface.canQuit == true)
+    }
+
+    mutating func record(_ instance: UInt64, app: String, canQuit: Bool) {
+        if canQuit { recordOwned(instance, app: app) } else { remove(instance) }
     }
 
     func canQuit(_ instance: UInt64) -> Bool { owned[instance] != nil }
