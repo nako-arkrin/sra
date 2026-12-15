@@ -2,6 +2,20 @@ import XCTest
 @testable import SRA
 
 final class AutomaticHostSelectionTests: XCTestCase {
+    func testSlowTailscaleFailuresGiveOtherRememberedHostsATurn() {
+        let hosts = ["A", "B", "C"].map { RemoteDevice(id: $0, name: $0) }
+        let trusted = Set(hosts.map(\.id))
+        let now = ContinuousClock.now
+        let firstTimeout = now.advanced(by: .seconds(60))
+        let secondTimeout = firstTimeout.advanced(by: .seconds(60))
+        var selection = AutomaticHostSelection(manualHosts: [])
+        XCTAssertEqual(selection.nextHost(in: [], trusted: trusted, remembered: hosts, now: now), hosts[0])
+        selection.triedTailscale(hosts[0].id, now: firstTimeout)
+        XCTAssertEqual(selection.nextHost(in: [], trusted: trusted, remembered: hosts, now: firstTimeout), hosts[1])
+        selection.triedTailscale(hosts[1].id, now: secondTimeout)
+        XCTAssertEqual(selection.nextHost(in: [], trusted: trusted, remembered: hosts, now: secondTimeout), hosts[2])
+    }
+
     func testRememberedTailscaleHostCanReconnectWithoutDiscoveryButNotAfterRevocation() {
         let remote = RemoteDevice(id: "remote", name: "Remote")
         let nearby = RemoteDevice(id: "nearby", name: "Nearby")
