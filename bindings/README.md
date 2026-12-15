@@ -14,6 +14,8 @@ CI verifies the arm64 and x86_64 universal static library and C header for macOS
 
 For a saved Host, use `sra_start_client_trusted` to open a session without allowing a new pairing on either device. If local trust is missing it returns `SRA_ERR_NOT_PAIRED` (-2). If the Host has revoked trust, the asynchronous `error` event carries `{"code":-2,"message":"connection requires existing paired trust"}`. Automatic resume uses the same trust-only check and stops on this error; do not retry with `sra_start_client` unless the user explicitly starts a new pairing.
 
+If the Host already has an interactive session, a second client receives an asynchronous `error` with code `SRA_ERR_HOST_BUSY` (-3). An approved pairing remains trusted; retry after the other session ends. Host-side `host_connection_error` events report a fixed `phase` and `reason` for failures before an interactive session is ready.
+
 The `connected` event carries `{"session":"<64 hex>","resumed":bool}`. Save `session` per Host and pass it to `sra_start_client_resume(handle, address, peer_hex, session_hex, allow_pairing)` on a later connection to continue that session's windows; it behaves like `sra_start_client` when `allow_pairing` is true and like `sra_start_client_trusted` otherwise, returns -1 for a malformed session, and reports `resumed: false` when the Host no longer has that session.
 
 Use `sra_fetch_catalog` to read an additional paired Host's catalog without changing the interactive client. After a successful start, the `catalog` event contains `data.peer` (the Host's hex ID) and either `data.list` (an AppList response) or `data.code` (including `SRA_ERR_NOT_PAIRED` for remote revocation). Requests do not prompt to pair or negotiate graphics, input, or clipboard.
