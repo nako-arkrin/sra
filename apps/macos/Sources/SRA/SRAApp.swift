@@ -65,7 +65,10 @@ struct SRAApp: App {
             .frame(minWidth: 700, minHeight: 560)
             .onAppear { model.reloadApps() }
             .onChange(of: serviceConfiguration, initial: true) { _, _ in syncServices() }
-            .background(WindowCloseObserver(shouldShowNotice: setupComplete && role.hosts && !sharingPaused && !backgroundSharingNoticeSeen) {
+            .background(WindowCloseObserver(
+                shouldShowNotice: setupComplete && role.hosts && !sharingPaused && !backgroundSharingNoticeSeen,
+                didFindWindow: { appDelegate.launcherWindow = $0 }
+            ) {
                 backgroundSharingNoticeSeen = true
             })
             .onChange(of: keepRunning, initial: true) { _, value in
@@ -132,6 +135,7 @@ private struct ServiceConfiguration: Equatable {
 final class SRAApplicationDelegate: NSObject, NSApplicationDelegate {
     var keepRunningAfterLastWindow = false
     var dockStack: DockAppStack?
+    weak var launcherWindow: NSWindow?
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !keepRunningAfterLastWindow
@@ -164,10 +168,13 @@ private struct DockStackConnection: ViewModifier {
         content.onChange(of: enabled, initial: true) { _, enabled in
             if enabled {
                 if delegate.dockStack == nil {
-                    delegate.dockStack = DockAppStack(core: core) { [openWindow] in
+                    delegate.dockStack = DockAppStack(core: core, isLauncherVisible: { [weak delegate] in
+                        guard let window = delegate?.launcherWindow else { return false }
+                        return window.isVisible && !window.isMiniaturized
+                    }, openLauncher: { [openWindow] in
                         openWindow(id: "launcher")
                         NSApp.activate()
-                    }
+                    })
                 }
             } else {
                 delegate.dockStack?.dismiss()
@@ -221,9 +228,11 @@ private struct HostMenu: View {
 
 private struct WindowCloseObserver: NSViewRepresentable {
     let shouldShowNotice: Bool
+    let didFindWindow: (NSWindow) -> Void
     let didShowNotice: () -> Void
 
     final class TrackingView: NSView {
+        var didFindWindow: ((NSWindow) -> Void)?
         var onClose: (() -> Void)?
         private var titleBarMonitor: Any?
 
@@ -232,6 +241,7 @@ private struct WindowCloseObserver: NSViewRepresentable {
             NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
             stopTitleBarMonitor()
             if let window {
+                didFindWindow?(window)
                 NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose),
                                                        name: NSWindow.willCloseNotification, object: window)
                 titleBarMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
@@ -257,6 +267,8 @@ private struct WindowCloseObserver: NSViewRepresentable {
     func makeNSView(context: Context) -> TrackingView { TrackingView() }
 
     func updateNSView(_ view: TrackingView, context: Context) {
+        view.didFindWindow = didFindWindow
+        if let window = view.window { didFindWindow(window) }
         view.onClose = shouldShowNotice ? {
             didShowNotice()
             DispatchQueue.main.async {

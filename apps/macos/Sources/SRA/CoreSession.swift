@@ -595,7 +595,8 @@ final class CoreSession: ObservableObject {
         guard canUseRemoteApp(app) else { return }
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         dockBackgroundApps.remove(app.id)
-        if focusProxy(for: app.id) || restoreDetachedWindows(for: app.id) { return }
+        let restored = restoreDetachedWindows(for: app.id)
+        if focusProxy(for: app.id) || restored { return }
         #endif
         sendRemoteCommand(["command": "launch", "app": app.id])
     }
@@ -673,6 +674,9 @@ final class CoreSession: ObservableObject {
             "action": "open_with_app",
         ])
         if ok {
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            dockBackgroundApps.remove(app.id)
+            #endif
             fileTransferStatus = String(localized: "Sending \(url.lastPathComponent) to \(app.name)…")
         } else {
             fileTransferStatus = nil
