@@ -12,6 +12,9 @@ final class NetworkConfigurationTests: XCTestCase {
         XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, lan: nil, via: .lan))
         XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, lan: pending, via: .relay))
         XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, lan: pending, via: nil))
+        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(pending, lan: nil, via: .tailscale, tailscale: "100.64.0.1:4242"))
+        XCTAssertEqual(ConnectionRoute.confirmedDirectAddress("100.64.0.1:4242", lan: nil, via: .tailscale,
+                                                              tailscale: "100.64.0.1:4242"), "100.64.0.1:4242")
     }
 
     func testNumericEndpointsMatchCoreAddressFormat() {
@@ -54,7 +57,41 @@ final class NetworkConfigurationTests: XCTestCase {
         XCTAssertEqual(object["lan"] as? String, "192.168.1.20:4242")
         XCTAssertEqual(object["direct"] as? [String], [])
         XCTAssertNil(object["allowsFallback"])
+        XCTAssertEqual(object["no_relay"] as? Bool, true)
         XCTAssertFalse(NetworkAddresses(lan: nil, direct: saved, allowsFallback: false).hasPath(relay: relay))
+    }
+
+    func testTailscaleDetectionPrefersIPv4AndIgnoresNonTunnelAddresses() {
+        XCTAssertEqual(Tailscale.addresses(in: [
+            ("utun0", "fd7a:115c:a1e0::1"), ("en0", "100.64.0.10"),
+            ("utun1", "100.127.255.255"), ("utun1", "100.128.0.1"),
+            ("utun2", "100.63.255.255"), ("utun2", "fd7a:115c:a1e1::1")
+        ]), ["100.127.255.255", "fd7a:115c:a1e0::1"])
+    }
+
+    func testAutomaticTailscaleAddressNeedsNeitherLANnorRelay() throws {
+        let addresses = NetworkAddresses(lan: nil, direct: ["192.0.2.20:4242"],
+                                         tailscale: "100.64.0.1:4242", allowsFallback: false)
+        XCTAssertTrue(addresses.hasPath(relay: nil))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(addresses.json).utf8)) as? [String: Any])
+        XCTAssertNil(object["lan"])
+        XCTAssertEqual(object["direct"] as? [String], [])
+        XCTAssertEqual(object["tailscale"] as? String, "100.64.0.1:4242")
+        XCTAssertEqual(object["no_relay"] as? Bool, true)
+    }
+
+    func testRememberedTailscaleAddressUpdatesOnlyFromTrustedValidMetadata() {
+        var addresses = PairedTailscaleAddresses()
+        addresses.record("100.64.0.1:4242", for: "host", trusted: false)
+        XCTAssertTrue(addresses.endpoints.isEmpty)
+        addresses.record("100.64.0.1:4242", for: "host", trusted: true)
+        addresses.record("192.0.2.1:4242", for: "host", trusted: true)
+        addresses.record(nil, for: "host", trusted: true)
+        XCTAssertEqual(addresses.endpoints["host"], "100.64.0.1:4242")
+        addresses.record("100.64.0.2:4243", for: "host", trusted: true)
+        XCTAssertEqual(addresses.endpoints["host"], "100.64.0.2:4243")
+        addresses.record("", for: "host", trusted: true)
+        XCTAssertTrue(addresses.endpoints.isEmpty)
     }
 
     @MainActor
@@ -77,8 +114,11 @@ final class NetworkConfigurationTests: XCTestCase {
         let clientProfile = "SRARelayClient-\(UUID())"
         let hostDefaults = try XCTUnwrap(UserDefaults(suiteName: hostProfile))
         let clientDefaults = try XCTUnwrap(UserDefaults(suiteName: clientProfile))
-        let hostModel = AppModel(defaults: hostDefaults, profile: hostProfile, name: "Relay Test Host")
-        let clientModel = AppModel(defaults: clientDefaults, profile: clientProfile, name: "Relay Test Client")
+        let fakeInterfaces = [(name: "utun0", address: "100.64.0.42")]
+        let hostModel = AppModel(defaults: hostDefaults, profile: hostProfile, name: "Relay Test Host",
+                                 localTailscaleIPv4: { Tailscale.addresses(in: fakeInterfaces).first })
+        let clientModel = AppModel(defaults: clientDefaults, profile: clientProfile, name: "Relay Test Client",
+                                   localTailscaleIPv4: { nil })
         let host = hostModel.core
         let client = clientModel.core
         defer {
@@ -113,6 +153,12 @@ final class NetworkConfigurationTests: XCTestCase {
             client.connectionRoute == .direct && host.hostPeers.contains { $0.id == clientID }
         }
         XCTAssertEqual(client.directAddresses[hostID], address)
+        let tailscale = "100.64.0.42:\(port)"
+        try await eventually("Authenticated client learns the fake Tailscale address") {
+            client.tailscaleAddresses.endpoints[hostID] == tailscale
+        }
+        XCTAssertEqual(CoreSession(profile: clientProfile, name: "Reloaded", defaults: clientDefaults)
+            .tailscaleAddresses.endpoints[hostID], tailscale)
 
         var portChanges: [UInt16?] = []
         var connectionChanges: [String?] = []
@@ -136,6 +182,10 @@ final class NetworkConfigurationTests: XCTestCase {
         }
         XCTAssertTrue(portChanges.isEmpty, "The Host must not stop or bind a new port")
         XCTAssertTrue(connectionChanges.isEmpty, "The established direct connection must stay active")
+        client.forget(RemoteDevice(id: hostID, name: "Relay Test Host"))
+        XCTAssertNil(client.tailscaleAddresses.endpoints[hostID])
+        XCTAssertNil(CoreSession(profile: clientProfile, name: "Reloaded", defaults: clientDefaults)
+            .tailscaleAddresses.endpoints[hostID])
     }
 
     @MainActor

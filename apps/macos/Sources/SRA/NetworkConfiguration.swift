@@ -2,10 +2,11 @@ import Darwin
 import Foundation
 
 enum ConnectionRoute: String {
-    case lan, direct, relay
+    case lan, direct, tailscale, relay
 
-    static func confirmedDirectAddress(_ pending: String, lan: String?, via route: Self?) -> String? {
-        if route == .direct || (route == .lan && lan.flatMap(NetworkAddresses.numericEndpoint) == pending) {
+    static func confirmedDirectAddress(_ pending: String, lan: String?, via route: Self?, tailscale: String? = nil) -> String? {
+        if route == .direct || (route == .lan && lan.flatMap(NetworkAddresses.numericEndpoint) == pending)
+            || (route == .tailscale && tailscale == pending) {
             return pending
         }
         return nil
@@ -15,14 +16,21 @@ enum ConnectionRoute: String {
 struct NetworkAddresses: Encodable {
     let lan: String?
     let direct: [String]
+    let tailscale: String?
     let allowsFallback: Bool
+    private let noRelay: Bool?
 
-    private enum CodingKeys: String, CodingKey { case lan, direct }
+    private enum CodingKeys: String, CodingKey {
+        case lan, direct, tailscale
+        case noRelay = "no_relay"
+    }
 
-    init(lan: String?, direct: [String], allowsFallback: Bool = true) {
+    init(lan: String?, direct: [String], tailscale: String? = nil, allowsFallback: Bool = true) {
         self.lan = lan
         self.direct = allowsFallback ? direct : []
+        self.tailscale = tailscale
         self.allowsFallback = allowsFallback
+        noRelay = allowsFallback ? nil : true
     }
 
     var json: String? {
@@ -31,7 +39,7 @@ struct NetworkAddresses: Encodable {
     }
 
     func hasPath(relay: RelayConfiguration?) -> Bool {
-        lan != nil || !direct.isEmpty || (allowsFallback && relay != nil)
+        lan != nil || !direct.isEmpty || tailscale != nil || (allowsFallback && relay != nil)
     }
 
     static func numericEndpoint(_ input: String) -> String? {
