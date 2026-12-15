@@ -227,7 +227,7 @@ impl Node {
                     "elapsed_ms": elapsed.unwrap_or_else(|| start.elapsed().as_millis()), }),
             );
             let reason = tokio::select! {
-                result = self.interact(&mut client, &mut commands) => result.err().map(|_| "transport"),
+                result = self.interact(&mut client, &mut commands) => result.as_ref().err().map(crate::connection_failure_reason),
                 _ = path.closed() => Some("relay"),
             };
             commands.set_connected(false);

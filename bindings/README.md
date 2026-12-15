@@ -16,6 +16,8 @@ For a saved Host, use `sra_start_client_trusted` to open a session without allow
 
 If the Host already has an interactive session, a second client receives an asynchronous `error` with code `SRA_ERR_HOST_BUSY` (-3). An approved pairing remains trusted; retry after the other session ends. Host-side `host_connection_error` events report a fixed `phase` and `reason` for failures before an interactive session is ready.
 
+Client connection `error` events include an optional top-level `reason` (separate from the existing `data`); `reconnecting` events report it in `data.reason`. Copy only the allowlisted reason into diagnostics, not error text. Reasons include `window_snapshot` for a Host window snapshot failure, `protocol_mismatch`, `protocol_error`, `timeout`, and `transport`.
+
 Pairing errors are asynchronous: `SRA_ERR_PAIRING_DECLINED` (-4), `SRA_ERR_PAIRING_EXPIRED` (-5, after 30 seconds), or `SRA_ERR_PAIRING_INCOMPATIBLE` (-6, when first pairing with a version that doesn't support Host-only approval).
 
 The `connected` event carries `{"session":"<64 hex>","resumed":bool}`. Save `session` per Host and pass it to `sra_start_client_resume(handle, address, peer_hex, session_hex, allow_pairing)` on a later connection to continue that session's windows; it behaves like `sra_start_client` when `allow_pairing` is true and like `sra_start_client_trusted` otherwise, returns -1 for a malformed session, and reports `resumed: false` when the Host no longer has that session.
