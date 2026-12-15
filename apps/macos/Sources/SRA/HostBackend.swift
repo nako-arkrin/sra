@@ -367,8 +367,7 @@ final class MacHostBackend {
     }
 
     private func capture(_ body: Data) async -> Data? {
-        struct Request: Decodable { let window: UInt64; let refresh: Bool }
-        guard let request = try? JSONDecoder().decode(Request.self, from: body) else { return Data() }
+        guard let request = try? JSONDecoder().decode(WindowCaptureRequest.self, from: body) else { return Data() }
         let id = request.window
         guard !stopped, screenRecordingAllowed(), let surface = windows[id],
               model.policy.shares(surface.app.id) else {
@@ -389,7 +388,7 @@ final class MacHostBackend {
               windows[id]?.instance == surface.instance else { return Data() }
         switch frame {
         case .frame(let data): return data
-        case .unchanged: return Data([0])
+        case .unchanged: return request.legacy ? Data() : Data([0])
         case .unavailable, .failed: return Data()
         }
     }
