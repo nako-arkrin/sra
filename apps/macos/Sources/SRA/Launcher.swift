@@ -261,7 +261,11 @@ struct Launcher: View {
                             }
                         }
                         Spacer()
-                        Button { core.refreshConnection(to: device, allowsLocalNetwork: allowsLocalNetwork) } label: {
+                        Button {
+                            core.refreshConnection(to: device, network: permissions.network) { completion in
+                                permissions.checkNetwork(onResult: completion)
+                            }
+                        } label: {
                             Label("Refresh Connection", systemImage: "arrow.clockwise")
                         }
                         .disabled(!core.canRefreshConnection(to: peer, allowsLocalNetwork: allowsLocalNetwork))

@@ -49,6 +49,14 @@ final class PairedHostRefreshTests: XCTestCase {
         XCTAssertFalse(client.canRefreshConnection(to: host, allowsLocalNetwork: false))
         client.refreshConnection(to: RemoteDevice(id: host, name: "Test Host"), allowsLocalNetwork: false)
         XCTAssertNil(client.connecting)
+        let device = RemoteDevice(id: host, name: "Test Host")
+        var permissionResult: ((Permissions.NetworkStatus) -> Void)?
+        client.refreshConnection(to: device, network: .unchecked) { permissionResult = $0 }
+        XCTAssertNil(client.connecting)
+        XCTAssertNil(client.error)
+        try XCTUnwrap(permissionResult)(.blocked)
+        XCTAssertNil(client.connecting)
+        XCTAssertEqual(client.error, String(localized: "Local Network access is off. Allow SRA in System Settings › Privacy & Security › Local Network, then refresh the connection again."))
         localTailscaleIPv4 = "100.64.0.2"
         XCTAssertTrue(client.canRefreshConnection(to: host, allowsLocalNetwork: false))
         localTailscaleIPv4 = nil
@@ -79,6 +87,12 @@ final class PairedHostRefreshTests: XCTestCase {
         let relay = try XCTUnwrap(RelayConfiguration(address: "192.0.2.10:4242", id: String(repeating: "a", count: 64)))
         XCTAssertTrue(client.applyRelay(relay))
         XCTAssertTrue(client.canRefreshConnection(to: host))
+        let loopbackRelay = try XCTUnwrap(RelayConfiguration(address: "127.0.0.1:9", id: relay.id))
+        XCTAssertTrue(client.applyRelay(loopbackRelay))
+        client.refreshConnection(to: RemoteDevice(id: host, name: "Test Host"), network: .unchecked) { _ in
+            XCTFail("A relay-only refresh must not check Local Network permission")
+        }
+        XCTAssertEqual(client.connecting, host)
     }
 
     @MainActor
@@ -139,7 +153,9 @@ final class PairedHostRefreshTests: XCTestCase {
         defer { observer.cancel() }
         XCTAssertTrue(reloaded.canRefreshConnection(to: hostID))
         XCTAssertTrue(reloaded.canRefreshConnection(to: hostID, allowsLocalNetwork: false))
-        reloaded.refreshConnection(to: device, allowsLocalNetwork: false)
+        reloaded.refreshConnection(to: device, network: .unchecked) { _ in
+            XCTFail("Refreshing an existing connection must not check Local Network permission")
+        }
         try await eventually("Online refresh receives the updated authenticated catalog") {
             reloaded.tailscaleAddresses.endpoints[hostID] == "100.64.0.42:\(port)"
         }
