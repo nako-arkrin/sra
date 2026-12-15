@@ -1,3 +1,4 @@
+import AppKit
 import CSRA
 import Foundation
 import OSLog
@@ -164,6 +165,7 @@ final class CoreSession: ObservableObject {
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
     private var pendingWindows: [UInt64: (surface: RemoteSurface, frame: RemoteFrameInbox.Frame?, latency: StageLatency?)] = [:]
     private var launchWatch = LaunchStageWatch()
+    private var appClosePromptActive = false
     private var windowSurfaces: [UInt64: RemoteSurface] = [:]
     private var detachedWindows = DetachedProxyWindows()
     private var remoteWindows: [UInt64: String] = [:]
@@ -681,14 +683,25 @@ final class CoreSession: ObservableObject {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         if let state = payload["AppStateChanged"] as? [String: Any], state["running"] as? Bool == true,
            let instance = (state["instance"] as? [String: NSNumber])?["value"]?.uint64Value {
+            let canQuit = state["can_quit"] as? Bool == true
             let token = launchWatch.launched(instance)
             StageDiagnostics.log.notice("client launch_ack instance=\(instance, privacy: .public)")
             Task { [weak self] in
                 try? await Task.sleep(for: LaunchStageWatch.windowTimeout)
                 guard let self, self.launchWatch.missingWindow(instance: instance, token: token) else { return }
                 StageDiagnostics.log.notice("client no_shareable_window instance=\(instance, privacy: .public)")
-                self.error = String(localized: "The app opened on the Host, but no shareable window was found.")
+                let message = String(localized: "The app opened on the Host, but no shareable window was found.")
+                if !RemoteAppClose.noWindowChoices(canQuit: canQuit).isEmpty {
+                    self.offerAppClose(message: message, instance: instance, canQuit: true, keepRunning: {})
+                } else {
+                    self.error = message
+                }
             }
+        } else if let result = payload["AppQuitResult"] as? [String: Any],
+                  let instance = (result["instance"] as? [String: NSNumber])?["value"]?.uint64Value,
+                  let requested = result["requested"] as? Bool {
+            StageDiagnostics.log.notice("client app_quit_result instance=\(instance, privacy: .public) requested=\(requested, privacy: .public)")
+            if !requested { error = String(localized: "The Host did not accept the request to quit this application.") }
         } else if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
            let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data),
            remoteWindows[surface.id] == nil, pendingWindows.count < 8 {
@@ -840,6 +853,31 @@ final class CoreSession: ObservableObject {
         if activeProxyWindows.isEmpty { remoteInputPaused = false }
     }
 
+    private func offerAppClose(message: String, instance: UInt64?, canQuit: Bool,
+                               keepRunning: () -> Void) {
+        guard !appClosePromptActive, let host = connected else { return }
+        let currentGeneration = generation
+        appClosePromptActive = true
+        defer { appClosePromptActive = false }
+        let alert = RemoteAppClose.alert(message: message, canQuit: canQuit && instance != nil)
+        NSApp.activate()
+        let response = alert.runModal()
+        guard generation == currentGeneration, connected == host, !disconnecting else { return }
+        if response == .alertSecondButtonReturn, canQuit, let instance {
+            StageDiagnostics.log.notice("client app_quit_request instance=\(instance, privacy: .public)")
+            sendRemoteCommand(["command": "quit", "instance": instance])
+        } else {
+            keepRunning()
+        }
+    }
+
+    private func detachProxy(_ id: UInt64) {
+        guard remoteWindows[id] != nil else { return }
+        if let surface = windowSurfaces[id] { detachedWindows.insert(surface) }
+        removeRemoteWindow(id)
+        sendRemoteCommand(["command": "minimize", "window": id])
+    }
+
     private func proxyEvent(_ message: ProxyMessage, appID: String) {
         if message.kind == .dropFiles, let drop = message.fileDrop {
             if message.id == 0 {
@@ -866,12 +904,20 @@ final class CoreSession: ObservableObject {
             var command: [String: Any] = ["command": "window_context", "window": message.id]
             if let request = message.requestID { command["request_id"] = request }
             sendRemoteCommand(command)
-        case .close, .minimize:
-            deactivateProxy(message.id)
-            if message.kind == .close {
-                if let surface = windowSurfaces[message.id] { detachedWindows.insert(surface) }
-                removeRemoteWindow(message.id)
+        case .close:
+            guard RemoteAppClose.shouldAsk(otherWindows: remoteWindows.contains(where: {
+                $0.key != message.id && $0.value == appID
+            })) else {
+                detachProxy(message.id)
+                return
             }
+            let surface = windowSurfaces[message.id]
+            offerAppClose(message: String(localized: "Close the last remote window?"),
+                          instance: surface?.instance?.value, canQuit: surface?.canQuit == true) {
+                detachProxy(message.id)
+            }
+        case .minimize:
+            deactivateProxy(message.id)
             sendRemoteCommand(["command": "minimize", "window": message.id])
         case .restore:
             activeProxyWindows.insert(message.id)

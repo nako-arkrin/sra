@@ -43,6 +43,9 @@ pub(crate) enum Command {
     Launch {
         app: String,
     },
+    Quit {
+        instance: u64,
+    },
     Minimize {
         window: u64,
     },
@@ -354,6 +357,9 @@ impl Node {
                         match command {
                             Command::ListApps => control.send(Body::AppList(AppList::default())).await?,
                             Command::Launch { app } => control.send(Body::AppLaunch(AppLaunch { app: Some(AppId { value: app }) })).await?,
+                            Command::Quit { instance } => control.send(Body::AppQuitRequest(sra_protocol::AppQuitRequest {
+                                instance: Some(sra_protocol::AppInstanceId { value: instance }),
+                            })).await?,
                             Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
                             Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
                             Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,

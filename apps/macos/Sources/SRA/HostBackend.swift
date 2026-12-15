@@ -40,6 +40,7 @@ final class MacHostBackend {
     private var catalogApps: [InstalledApp]?
     private var nextID: UInt64 = 0
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
+    private var ownedLaunches: [UInt64: OwnedLaunch] = [:]
     private var launchDiagnostics: [pid_t: (until: ContinuousClock.Instant, next: ContinuousClock.Instant)] = [:]
     private var screenshotFailureAt: [UInt64: ContinuousClock.Instant] = [:]
     private var sessionPolicyLogged: Set<UInt64> = []
@@ -69,6 +70,33 @@ final class MacHostBackend {
             name = try fields.decode(String.self)
             window = try fields.decode(UInt64.self)
         }
+    }
+
+    struct LaunchIdentity: Equatable {
+        let pid: pid_t
+        let bundle: String
+        let path: URL
+        let launchedAt: Date
+
+        init(pid: pid_t, bundle: String, path: URL, launchedAt: Date) {
+            self.pid = pid
+            self.bundle = bundle
+            self.path = path
+            self.launchedAt = launchedAt
+        }
+
+        init?(_ process: NSRunningApplication) {
+            guard !process.isTerminated, let bundle = process.bundleIdentifier,
+                  let path = process.bundleURL?.resolvingSymlinksInPath(),
+                  let launchedAt = process.launchDate else { return nil }
+            self.init(pid: process.processIdentifier, bundle: bundle, path: path, launchedAt: launchedAt)
+        }
+    }
+
+    private struct OwnedLaunch {
+        let app: String
+        let peer: String
+        let identity: LaunchIdentity
     }
 
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
@@ -120,6 +148,7 @@ final class MacHostBackend {
             }
             return Data()
         case "launch": return await launch(body)
+        case "quit_owned": return Data((quitOwned(body) ? "true" : "false").utf8)
         case "open_file": return await openFile(body)
         case "capture": return await capture(body)
         case "stop_capture":
@@ -261,10 +290,27 @@ final class MacHostBackend {
             process.terminate()
             return nil
         }
+        guard let identity = LaunchIdentity(process) else { return nil }
+        ownedLaunches[instance] = OwnedLaunch(app: app.id, peer: payload.peer, identity: identity)
         let now = ContinuousClock.now
         launchDiagnostics[pid] = (now.advanced(by: .seconds(10)), now)
         StageDiagnostics.log.notice("host launch_bound pid=\(pid, privacy: .public) instance=\(instance, privacy: .public)")
         return try? JSONSerialization.data(withJSONObject: ["instance": instance, "new_instance": true, "created_windows": []])
+    }
+
+    private func quitOwned(_ body: Data) -> Bool {
+        struct Request: Decodable { let instance: UInt64; let app: String; let peer: String }
+        guard let request = try? JSONDecoder().decode(Request.self, from: body) else { return false }
+        StageDiagnostics.log.notice("host app_quit_request instance=\(request.instance, privacy: .public)")
+        guard let owned = ownedLaunches[request.instance], owned.peer == request.peer,
+              owned.app == request.app, canLaunch(request.app, for: request.peer),
+              let process = NSRunningApplication(processIdentifier: owned.identity.pid),
+              Self.matchesQuitTarget(owned.identity, current: LaunchIdentity(process)) else { return false }
+        return process.terminate()
+    }
+
+    static func matchesQuitTarget(_ owned: LaunchIdentity, current: LaunchIdentity?) -> Bool {
+        owned == current
     }
 
     func openFile(_ body: Data) async -> Data? {
@@ -442,6 +488,7 @@ final class MacHostBackend {
         processes = processes.filter { pid, value in
             NSRunningApplication(processIdentifier: pid)?.launchDate == value.launchDate
         }
+        ownedLaunches = ownedLaunches.filter { instance, owned in processes[owned.identity.pid]?.id == instance }
         return try? JSONSerialization.data(withJSONObject: catalogEntries)
     }
 

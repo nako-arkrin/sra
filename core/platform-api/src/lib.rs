@@ -103,6 +103,9 @@ pub trait AppLauncher: Send + Sync {
     }
     fn activate(&self, instance: u64) -> Result<()>;
     fn terminate(&self, instance: u64) -> Result<()>;
+    fn quit_owned(&self, _instance: u64, _app: &AppId, _peer: &[u8; 32]) -> Result<bool> {
+        Ok(false)
+    }
     fn is_running(&self, _instance: u64) -> bool {
         true
     }
@@ -341,6 +344,7 @@ impl AppLauncher for MockPlatform {
                     parent: None,
                     title,
                     app: None,
+                    can_quit: false,
                     bounds: Some(Rect {
                         x: 0,
                         y: 0,
@@ -383,6 +387,14 @@ impl AppLauncher for MockPlatform {
         state.windows.retain(|id, _| !windows.contains(id));
         state.images.retain(|id, _| !windows.contains(id));
         Ok(())
+    }
+
+    fn quit_owned(&self, instance: u64, app: &AppId, _peer: &[u8; 32]) -> Result<bool> {
+        if self.0.lock().unwrap().instances.get(&instance) != Some(&app.value) {
+            return Ok(false);
+        }
+        self.terminate(instance)?;
+        Ok(true)
     }
 }
 

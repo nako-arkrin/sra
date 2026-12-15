@@ -218,6 +218,15 @@ impl AppLauncher for NativePlatform {
     fn terminate(&self, instance: u64) -> Result<()> {
         self.request("terminate", &instance).map(|_| ())
     }
+
+    fn quit_owned(&self, instance: u64, app: &AppId, peer: &[u8; 32]) -> Result<bool> {
+        self.json(
+            "quit_owned",
+            &serde_json::json!({
+                "instance": instance, "app": app.value, "peer": hex::encode(peer),
+            }),
+        )
+    }
 }
 
 impl InputInjector for NativePlatform {

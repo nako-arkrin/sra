@@ -46,11 +46,13 @@ message AppList {
 }
 message AppLaunch { AppId app = 1; }
 message AppInstance { AppInstanceId instance = 1; }
-message AppStateChanged { AppId app = 1; AppInstanceId instance = 2; bool running = 3; }
+message AppStateChanged { AppId app = 1; AppInstanceId instance = 2; bool running = 3; bool can_quit = 4; }
+message AppQuitRequest { AppInstanceId instance = 1; }
+message AppQuitResult { AppInstanceId instance = 1; bool requested = 2; }
 message Rect { sint32 x = 1; sint32 y = 2; uint32 width = 3; uint32 height = 4; }
 message Window {
   WindowId window = 1; AppInstanceId instance = 2; WindowId parent = 3;
-  string title = 4; Rect bounds = 5; AppId app = 6;
+  string title = 4; Rect bounds = 5; AppId app = 6; bool can_quit = 7;
 }
 message WindowRef { WindowId window = 1; }
 message WindowGeometry { WindowId window = 1; Rect bounds = 2; }
@@ -158,6 +160,8 @@ message Envelope {
     AppInstance app_activate = 22;
     AppInstance app_terminate = 23;
     AppStateChanged app_state_changed = 24;
+    AppQuitRequest app_quit_request = 25;
+    AppQuitResult app_quit_result = 26;
     Window window_create = 30;
     WindowRef window_destroy = 31;
     WindowGeometry window_move = 32;

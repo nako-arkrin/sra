@@ -269,6 +269,9 @@ enum RemoteProxyHelper {
                     }
                     channel.send(.init(kind: .close, id: surface.id))
                 }
+                window.requestClose = {
+                    channel.send(.init(kind: .close, id: surface.id))
+                }
                 window.didSetMinimized = { minimized in
                     if minimized, keyID == surface.id {
                         keyID = nil
