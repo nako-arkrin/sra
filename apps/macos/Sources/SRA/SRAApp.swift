@@ -664,6 +664,11 @@ struct SettingsView: View {
                     Section("Shared Apps") { SharingPicker(model: model, sharing: $sharing) }
                     if CoreSession.experimentalRemoteWindows {
                         Toggle("Share app audio", isOn: $core.shareAppAudio)
+                        Section {
+                            Toggle("Use a virtual display", isOn: $core.useVirtualDisplay)
+                        } footer: {
+                            Text("Put apps opened remotely on a separate display while a device is connected. Existing windows stay where they are. Requires Accessibility and Screen Recording.")
+                        }
                     }
                 }
                 Section {
