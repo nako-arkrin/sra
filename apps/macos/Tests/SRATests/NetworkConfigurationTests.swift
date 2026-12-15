@@ -203,7 +203,7 @@ final class NetworkConfigurationTests: XCTestCase {
 
         host.start(role: nil, keepTrustWhenInactive: true)
         XCTAssertNil(host.hostPort)
-        try await Task.sleep(for: .milliseconds(300))
+        try await eventually("Stopped host releases its listening socket") { !host.isHostStopping }
         let restartedModel = AppModel(defaults: hostDefaults, profile: hostProfile, name: "Relay Test Host",
                                       localTailscaleIPv4: { Tailscale.addresses(in: fakeInterfaces).first })
         defer { restartedModel.core.start(role: nil, keepTrustWhenInactive: false) }
@@ -212,6 +212,10 @@ final class NetworkConfigurationTests: XCTestCase {
         XCTAssertEqual(restartedModel.core.hostPort, port, "Previously paired clients still know this UDP port")
         XCTAssertEqual(restartedModel.core.deviceID, hostID)
         XCTAssertTrue(restartedModel.core.paired.contains { $0.id == clientID })
+        restartedModel.core.start(role: nil, keepTrustWhenInactive: true)
+        restartedModel.core.start(role: .host, keepTrustWhenInactive: false)
+        try await eventually("Immediate resume starts sharing again") { restartedModel.core.hostPort != nil }
+        XCTAssertEqual(restartedModel.core.hostPort, port)
     }
 
     @MainActor

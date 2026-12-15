@@ -337,6 +337,44 @@ fn until(events: &mpsc::Receiver<Value>, kind: &str) -> anyhow::Result<Value> {
 }
 
 #[test]
+fn stopping_host_releases_its_udp_port_with_a_live_connection() -> anyhow::Result<()> {
+    with_event_handle(|handle, events| {
+        let name = c"Port reuse test";
+        let start = |port| unsafe {
+            sra_start_host(handle, port, name.as_ptr(), None, std::ptr::null_mut())
+        };
+        assert_eq!(start(0), 0);
+        let started = until(&events, "host_started")?;
+        let port = started["data"]["port"].as_u64().unwrap() as u16;
+        let node = unsafe { &*handle };
+        let (client, connection) = node.runtime.block_on(async {
+            let client = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
+            let connection = sra_transport::connect(
+                &client,
+                (Ipv4Addr::LOCALHOST, port).into(),
+                node.identity.id(),
+            )
+            .await?;
+            anyhow::Ok((client, connection))
+        })?;
+        assert!(connection.close_reason().is_none());
+        assert_eq!(unsafe { sra_stop_host(handle) }, 0);
+        unsafe { sra_wait_host_stopped(handle) };
+        drop(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?);
+        assert_eq!(start(port), 0);
+        let close = node.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), connection.closed()).await
+        })?;
+        assert!(matches!(
+            close,
+            quinn::ConnectionError::ApplicationClosed(_)
+        ));
+        drop((client, connection));
+        Ok(())
+    })
+}
+
+#[test]
 fn accepted_pairing_when_host_is_busy() -> anyhow::Result<()> {
     with_event_handle(|host, host_events| {
         assert_eq!(
