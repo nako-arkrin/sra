@@ -1319,6 +1319,29 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    func refreshConnection(to device: RemoteDevice, network: Permissions.NetworkStatus,
+                           checkLocalNetwork: (@escaping (Permissions.NetworkStatus) -> Void) -> Void) {
+        if network == .unverified {
+            refreshConnection(to: device)
+        } else if canRefreshConnection(to: device.id, allowsLocalNetwork: false) {
+            refreshConnection(to: device, allowsLocalNetwork: false)
+        } else if network != .blocked, canRefreshConnection(to: device.id) {
+            checkLocalNetwork { [weak self] result in
+                guard let self, self.canRefreshConnection(to: device.id) else { return }
+                switch result {
+                case .unverified:
+                    self.refreshConnection(to: device)
+                case .blocked:
+                    self.error = String(localized: "Local Network access is off. Allow SRA in System Settings › Privacy & Security › Local Network, then refresh the connection again.")
+                case .unavailable:
+                    self.error = CoreError.failed.localizedDescription
+                case .unchecked, .checking:
+                    break
+                }
+            }
+        }
+    }
+
     private func networkAddresses(for peer: String, manual: Bool, trustedOnly: Bool,
                                   directAddress: String? = nil, tailscaleAvailable: Bool? = nil,
                                   allowsLocalNetwork: Bool = true) -> NetworkAddresses {
