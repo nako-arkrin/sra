@@ -39,6 +39,7 @@ final class MacHostBackend {
     private var nextID: UInt64 = 0
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
     private var windows: [UInt64: Surface] = [:]
+    private let windowCaptures = WindowCapturePool()
     private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date, bounds: CGRect)?
     private var inputWindow: AXUIElement?
     private var buttons: UInt32 = 0
@@ -91,6 +92,9 @@ final class MacHostBackend {
         case "launch": return await launch(body)
         case "open_file": return await openFile(body)
         case "capture": return await capture(body)
+        case "stop_capture":
+            if let id = try? JSONDecoder().decode(UInt64.self, from: body) { windowCaptures.stop(window: id) }
+            return Data()
         case "input": return inject(body)
         case "window_context": return windowContext(body)
         case "window_context_input":
@@ -126,6 +130,7 @@ final class MacHostBackend {
     func stop() {
         stopped = true
         stopAudio()
+        windowCaptures.retain(windows: [])
         releaseInput()
         windows.removeAll()
     }
@@ -320,10 +325,12 @@ final class MacHostBackend {
     }
 
     private func listWindows() async -> Data? {
-        guard screenRecordingAllowed(),
-              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard !stopped, screenRecordingAllowed(),
+              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+              !stopped
         else {
             windows.removeAll()
+            windowCaptures.retain(windows: [])
             audioDisplays.removeAll()
             stopAudio()
             return Data("[]".utf8)
@@ -352,6 +359,7 @@ final class MacHostBackend {
             ]])
         }
         windows = next
+        windowCaptures.retain(windows: Set(next.keys))
         processes = processes.filter { pid, value in
             NSRunningApplication(processIdentifier: pid)?.launchDate == value.launchDate
         }
@@ -359,21 +367,31 @@ final class MacHostBackend {
     }
 
     private func capture(_ body: Data) async -> Data? {
-        guard screenRecordingAllowed(), let id = try? JSONDecoder().decode(UInt64.self, from: body),
-              let surface = windows[id], model.policy.shares(surface.app.id) else { return Data() }
+        struct Request: Decodable { let window: UInt64; let refresh: Bool }
+        guard let request = try? JSONDecoder().decode(Request.self, from: body) else { return Data() }
+        let id = request.window
+        guard !stopped, screenRecordingAllowed(), let surface = windows[id],
+              model.policy.shares(surface.app.id) else {
+            windowCaptures.stop(window: id)
+            return Data()
+        }
         let filter = SCContentFilter(desktopIndependentWindow: surface.window)
-        let configuration = SCStreamConfiguration()
-        let size = filter.contentRect.size
-        let scale = min(CGFloat(filter.pointPixelScale), 1920 / max(1, size.width), 1200 / max(1, size.height))
-        configuration.width = max(1, Int(size.width * scale))
-        configuration.height = max(1, Int(size.height * scale))
-        configuration.showsCursor = false
-        configuration.ignoreShadowsSingleWindow = true
-        configuration.ignoreGlobalClipSingleWindow = true
-        if #available(macOS 14.2, *) { configuration.includeChildWindows = true }
-        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration),
-              model.policy.shares(surface.app.id), windows[id]?.instance == surface.instance else { return Data() }
-        return await Task.detached { Self.encode(image) }.value
+        let size = WindowCaptureSize(filter: filter)
+        let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {
+            ScreenCaptureFrameSource(filter: filter)
+        }, screenshot: {
+            guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter,
+                                                                          configuration: size.configuration())
+            else { return nil }
+            return await Task.detached { Self.encode(image) }.value
+        })
+        guard !stopped, screenRecordingAllowed(), model.policy.shares(surface.app.id),
+              windows[id]?.instance == surface.instance else { return Data() }
+        switch frame {
+        case .frame(let data): return data
+        case .unchanged: return Data([0])
+        case .unavailable, .failed: return Data()
+        }
     }
 
     private nonisolated static func encode(_ image: CGImage) -> Data? {

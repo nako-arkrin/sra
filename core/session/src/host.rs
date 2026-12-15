@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use sra_graphics::{Encoder, VideoEncoder};
 use sra_input::InputState;
-use sra_platform_api::{FileAction, HostPlatform, ManagedWindow};
+use sra_platform_api::{CaptureUpdate, FileAction, HostPlatform, ManagedWindow};
 use sra_protocol::{
     AUDIO_PCM_BYTES, AppId, AppInstanceId, AppList, AppStateChanged, AudioBlock, Body, Capability,
     ClipboardPermission, ClipboardSync, Compression, Envelope, FilePermission, FileTransfer,
@@ -218,6 +218,7 @@ impl Host {
             windows: BTreeMap::new(),
             encoders: BTreeMap::new(),
             capture_cursor: None,
+            capture_refresh: BTreeSet::new(),
             stale: BTreeMap::new(),
             paused,
             input: InputState::default(),
@@ -389,6 +390,7 @@ struct Runtime<'a> {
     windows: BTreeMap<u64, ManagedWindow>,
     encoders: BTreeMap<u64, Encoder>,
     capture_cursor: Option<u64>,
+    capture_refresh: BTreeSet<u64>,
     paused: BTreeSet<u64>,
     input: InputState,
     pointer_buttons: BTreeMap<u64, u32>,
@@ -427,6 +429,9 @@ impl Drop for Runtime<'_> {
             let _ = self.host.platform.audio_blocks(&self.peer, &[]);
         }
         self.release_input();
+        for &window in self.encoders.keys() {
+            self.host.platform.stop_capture(window);
+        }
         if let Some(video) = &self.video_encoder {
             for &window in self.encoders.keys() {
                 video.reset(window);
@@ -833,6 +838,7 @@ impl Runtime<'_> {
                     && self.windows.contains_key(&window.value)
                 {
                     self.paused.insert(window.value);
+                    self.host.platform.stop_capture(window.value);
                     self.deactivate_input_window(window.value);
                     self.release_input();
                 }
@@ -849,6 +855,7 @@ impl Runtime<'_> {
                         && let Some(encoder) = self.encoders.get_mut(&window.value)
                     {
                         encoder.resync();
+                        self.capture_refresh.insert(window.value);
                         if let Some(video) = &self.video_encoder {
                             video.reset(window.value);
                         }
@@ -861,6 +868,7 @@ impl Runtime<'_> {
                     && let Some(encoder) = self.encoders.get_mut(&window.value)
                 {
                     encoder.resync();
+                    self.capture_refresh.insert(window.value);
                     if let Some(video) = &self.video_encoder {
                         video.reset(window.value);
                     }
@@ -985,7 +993,10 @@ impl Runtime<'_> {
             self.release_input();
         }
         for id in removed {
-            self.encoders.remove(&id);
+            if self.encoders.remove(&id).is_some() {
+                self.host.platform.stop_capture(id);
+            }
+            self.capture_refresh.remove(&id);
             if let Some(video) = &self.video_encoder {
                 video.reset(id);
             }
@@ -1090,7 +1101,9 @@ impl Runtime<'_> {
                 break;
             };
             self.capture_cursor = Some(window);
-            let image = self.host.platform.capture(window);
+            let refresh = self.capture_refresh.contains(&window)
+                || self.encoders[&window].needs_lossless_recovery();
+            let image = self.host.platform.capture_update(window, refresh);
             let policy = self.host.policy(&self.peer);
             if !self.host.trust.knows(&self.peer)
                 || !self
@@ -1102,13 +1115,13 @@ impl Runtime<'_> {
             }
             let encoder = self.encoders.get_mut(&window).unwrap();
             let video = self.video_encoder.as_deref();
-            let frame = image.and_then(|image| {
-                encoder.update_adaptive(
-                    window,
-                    image.context("no captured image")?,
-                    self.compression,
-                    video,
-                )
+            let frame = image.and_then(|image| match image {
+                CaptureUpdate::Frame(image) => {
+                    self.capture_refresh.remove(&window);
+                    encoder.update_adaptive(window, image, self.compression, video)
+                }
+                CaptureUpdate::Unchanged => Ok(None),
+                CaptureUpdate::Unavailable => anyhow::bail!("no captured image"),
             });
             match frame {
                 Ok(Some(mut frame)) => {
@@ -1130,6 +1143,7 @@ impl Runtime<'_> {
                 Ok(None) => {}
                 Err(_) => {
                     encoder.resync();
+                    self.capture_refresh.insert(window);
                     if let Some(video) = &self.video_encoder {
                         video.reset(window);
                     }
@@ -1428,6 +1442,7 @@ mod tests {
                 .map(|window| (*window, Encoder::default()))
                 .collect(),
             capture_cursor: None,
+            capture_refresh: BTreeSet::new(),
             stale: BTreeMap::new(),
             paused: BTreeSet::new(),
             input: InputState::default(),

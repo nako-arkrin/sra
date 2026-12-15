@@ -7,9 +7,9 @@ use serde::de::DeserializeOwned;
 use sra_graphics::{EncodedVideo, Image, VideoDecoder, VideoEncoder};
 use sra_input::InputState;
 use sra_platform_api::{
-    AppDiscovery, AppLauncher, AudioCapture, ClipboardProvider, FileHandler, IncomingFile,
-    InputInjector, InputTargetUnavailable, LaunchResult, LocalInputActive, ManagedWindow,
-    PermissionManager, ScreenRecordingDenied, WindowCapture, WindowManager,
+    AppDiscovery, AppLauncher, AudioCapture, CaptureUpdate, ClipboardProvider, FileHandler,
+    IncomingFile, InputInjector, InputTargetUnavailable, LaunchResult, LocalInputActive,
+    ManagedWindow, PermissionManager, ScreenRecordingDenied, WindowCapture, WindowManager,
 };
 use sra_protocol::{
     AUDIO_PCM_BYTES, App, AppId, Capability, ClipboardSync, InputEvent, VideoCodec, VideoFrame,
@@ -125,14 +125,35 @@ extern "C" fn reply(context: *mut c_void, bytes: *const u8, len: usize) -> i32 {
 
 impl WindowCapture for NativePlatform {
     fn capture(&self, window: u64) -> Result<Option<Image>> {
-        let bytes = self.request("capture", &window)?;
+        match self.capture_update(window, true)? {
+            CaptureUpdate::Frame(image) => Ok(Some(image)),
+            _ => Ok(None),
+        }
+    }
+
+    fn capture_update(&self, window: u64, refresh: bool) -> Result<CaptureUpdate> {
+        let bytes = self.request(
+            "capture",
+            &serde_json::json!({ "window": window, "refresh": refresh }),
+        )?;
         if bytes.is_empty() {
-            return Ok(None);
+            return Ok(CaptureUpdate::Unavailable);
+        }
+        if bytes == [0] {
+            return Ok(CaptureUpdate::Unchanged);
         }
         ensure!(bytes.len() >= 8, "invalid platform RGBA image header");
         let width = u32::from_be_bytes(bytes[..4].try_into().unwrap());
         let height = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-        Ok(Some(Image::new(width, height, bytes[8..].to_vec())?))
+        Ok(CaptureUpdate::Frame(Image::new(
+            width,
+            height,
+            bytes[8..].to_vec(),
+        )?))
+    }
+
+    fn stop_capture(&self, window: u64) {
+        let _ = self.request("stop_capture", &window);
     }
 
     fn video_encoder(&self) -> Option<Arc<dyn VideoEncoder>> {
