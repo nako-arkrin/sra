@@ -89,7 +89,9 @@ pub(crate) async fn connect(
         .collect();
     let mut candidates = candidates.into_iter().peekable();
     while let Some((kind, address)) = candidates.next() {
-        let has_fallback = relay.is_some() || candidates.peek().is_some();
+        let probe = relay.is_some()
+            || candidates.peek().is_some()
+            || (addresses.no_relay && addresses.direct.contains(&address));
         let result = async {
             let bind = if address.is_ipv4() {
                 (Ipv4Addr::UNSPECIFIED, 0).into()
@@ -98,7 +100,7 @@ pub(crate) async fn connect(
             };
             let endpoint = sra_transport::client(bind)?;
             let connect = sra_transport::connect(&endpoint, address, host);
-            let connection = if has_fallback {
+            let connection = if probe {
                 tokio::time::timeout(PROBE, connect)
                     .await
                     .context("direct connection timed out")??
@@ -165,6 +167,28 @@ mod tests {
         .await??;
         assert_eq!(path.kind, "direct");
         assert_eq!(path.peer_endpoint, Some(endpoint.local_addr()?));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unanswered_automatic_direct_candidate_times_out_without_a_fallback() -> Result<()> {
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let addresses = Addresses {
+            direct: vec![silent.local_addr()?],
+            no_relay: true,
+            ..Addresses::default()
+        };
+        let host = Identity::generate();
+        let client = Identity::generate();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect(&addresses, None, &client, host.id()),
+        )
+        .await?;
+        assert_eq!(
+            result.err().context("unexpected connection")?.to_string(),
+            "direct connection timed out"
+        );
         Ok(())
     }
 
