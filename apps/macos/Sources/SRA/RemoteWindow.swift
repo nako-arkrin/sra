@@ -173,7 +173,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         localIME: Bool = false
     ) {
         let size = Self.contentSize(surface.bounds)
-        canvas = RemoteCanvas(id: surface.id, localIME: localIME, onDropFiles: onDropFiles, deliver: deliver)
+        canvas = RemoteCanvas(id: surface.id, localIME: localIME, waitingForFrame: true,
+                              onDropFiles: onDropFiles, deliver: deliver)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -338,7 +339,8 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
-    init(id: UInt64, localIME: Bool = false, onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
+    init(id: UInt64, localIME: Bool = false, waitingForFrame: Bool = false,
+         onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
          deliver: @escaping (RemoteInput) -> Void) {
         self.id = id
         self.deliver = deliver
@@ -359,7 +361,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         waitingLabel.isEditable = false
         waitingLabel.isSelectable = false
         waitingLabel.translatesAutoresizingMaskIntoConstraints = false
-        waitingLabel.isHidden = false
+        waitingLabel.isHidden = !waitingForFrame
         addSubview(waitingLabel, positioned: .below, relativeTo: composition)
         NSLayoutConstraint.activate([
             waitingLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
@@ -375,6 +377,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func send(_ event: RemoteInput.Event, source: NSEvent) {
+        guard !isWaitingForFrame else { return }
         deliver(RemoteInput(window: WireID(value: id), modifiers: RemoteInput.modifiers(source.modifierFlags), event: event))
     }
 
@@ -470,7 +473,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     func insertText(_ string: Any, replacementRange: NSRange) {
         let text = (string as? NSAttributedString)?.string ?? string as? String ?? ""
         unmarkText()
-        guard localIME, editableText, !inputPaused, !discardingComposition, !text.isEmpty, text.utf8.count <= 4096 else { return }
+        guard !isWaitingForFrame, localIME, editableText, !inputPaused, !discardingComposition, !text.isEmpty, text.utf8.count <= 4096 else { return }
         let code = (interpretedEvent?.keyCode).flatMap { $0 <= 0x7f ? $0 : nil }
         deliver(RemoteInput(window: WireID(value: id), modifiers: 0, event: .init(textInsert: .init(text: text, macKeyCode: code))))
     }
@@ -546,22 +549,26 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isWaitingForFrame else { return }
         prepareMouseDown()
         buttons |= 1
         move(event, clickCount: UInt32(clamping: event.clickCount))
     }
     override func mouseUp(with event: NSEvent) {
         buttons &= ~1
+        guard !isWaitingForFrame else { return }
         move(event, clickCount: UInt32(clamping: event.clickCount))
         refreshTextContext()
     }
     override func rightMouseDown(with event: NSEvent) {
+        guard !isWaitingForFrame else { return }
         prepareMouseDown()
         buttons |= 2
         move(event, clickCount: UInt32(clamping: event.clickCount))
     }
     override func rightMouseUp(with event: NSEvent) {
         buttons &= ~2
+        guard !isWaitingForFrame else { return }
         move(event, clickCount: UInt32(clamping: event.clickCount))
         refreshTextContext()
     }
@@ -587,13 +594,13 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard onDropFiles != nil, !droppedFilePaths(from: sender).isEmpty else { return [] }
+        guard !isWaitingForFrame, onDropFiles != nil, !droppedFilePaths(from: sender).isEmpty else { return [] }
         setDropHighlight(true)
         return .copy
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard onDropFiles != nil, !droppedFilePaths(from: sender).isEmpty else { return [] }
+        guard !isWaitingForFrame, onDropFiles != nil, !droppedFilePaths(from: sender).isEmpty else { return [] }
         return .copy
     }
 
@@ -607,7 +614,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         setDropHighlight(false)
-        guard let onDropFiles else { return false }
+        guard !isWaitingForFrame, let onDropFiles else { return false }
         let paths = droppedFilePaths(from: sender)
         guard !paths.isEmpty else { return false }
         let point = convert(sender.draggingLocation, from: nil)

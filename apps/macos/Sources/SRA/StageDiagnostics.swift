@@ -43,4 +43,6 @@ struct LaunchStageWatch {
     }
 
     func missingFrame(window: UInt64, token: UUID) -> Bool { frames[window] == token }
+
+    func isWaitingForFrame(window: UInt64) -> Bool { frames[window] != nil }
 }
