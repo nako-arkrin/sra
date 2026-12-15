@@ -90,6 +90,7 @@
 "Open System Settings for Local Network" = "打开本地网络的系统设置";
 "Find Applications" = "查找应用";
 "Connect" = "连接";
+"Connect to %@" = "连接到 %@";
 "Disconnect" = "断开连接";
 "Connecting to %@…" = "正在连接 %@…";
 "Connected to %@" = "已连接到 %@";
@@ -123,6 +124,7 @@
 "Permissions" = "权限";
 "Library" = "应用库";
 "All Applications" = "所有应用";
+"Paired Macs" = "已配对的 Mac";
 "Nearby Macs" = "附近的 Mac";
 "No Macs found" = "未找到 Mac";
 "Settings" = "设置";
@@ -130,10 +132,12 @@
 "This Mac is a Host" = "这台 Mac 是主机";
 "To open apps from another Mac, change this Mac’s role in Settings." = "如需打开另一台 Mac 上的应用，请在设置中更改这台 Mac 的角色。";
 "No Shared Applications" = "没有共享应用";
+"Loading Shared Applications" = "正在加载共享应用";
 "Browse apps from another Mac" = "浏览另一台 Mac 上的应用";
 "Remote windows are not yet available" = "远程窗口暂不可用";
 "This preview supports pairing and browsing shared apps." = "此预览版支持配对和浏览共享应用。";
 "Browse apps shared by another Mac." = "浏览其他 Mac 共享的应用。";
+"Browse apps shared by your paired Macs." = "浏览已配对的 Mac 共享的应用。";
 "Sharing Status" = "共享状态";
 "Setup Summary" = "设置摘要";
 "Not needed for this role" = "当前角色无需此权限";
@@ -157,6 +161,9 @@
 "Status" = "状态";
 "Online" = "在线";
 "Offline" = "离线";
+"Not Connected" = "未连接";
+"Mac Unavailable" = "Mac 不可用";
+"Apps will appear once SRA can reach this Mac." = "SRA 连接到这台 Mac 后，即可查看它共享的应用。";
 "Local Network Access Is Blocked" = "未允许访问本地网络";
 "Allow SRA in System Settings › Privacy & Security › Local Network, then check again." = "请在“系统设置”›“隐私与安全性”›“本地网络”中允许 SRA，然后重新检查。";
 "Try another search." = "请尝试其他搜索词。";
@@ -164,9 +171,11 @@
 "Choose a Mac" = "选择一台 Mac";
 "Select a nearby Mac to connect and browse its shared apps." = "选择附近的 Mac 进行连接，浏览它共享的应用。";
 "No apps are available from the connected Mac." = "已连接的 Mac 没有可用的共享应用。";
+"No apps are available from the paired Macs in this view." = "当前视图中没有来自已配对 Mac 的可用共享应用。";
 "Allow access to open windows is off by default. After pairing, enable it for individual devices in Sharing settings. It applies only to shared apps." = "“允许访问已打开的窗口”默认关闭。配对后，你可在“共享”设置中为单台设备开启此权限。该权限仅适用于共享的应用。";
 "Off by default. This lets this device access windows that are already open, and only in shared apps. It does not change pairing or reconnection." = "默认关闭。开启后，此设备也能访问共享应用中已打开的窗口。此设置不影响配对或重新连接。";
 "Pair with a nearby Mac to see its shared applications here." = "与附近的 Mac 配对后，即可在此查看它共享的应用。";
+"Pair with a nearby Mac to add its shared apps." = "与附近的 Mac 配对，将它共享的应用添加到应用库。";
 "Search Applications" = "搜索应用";
 "Forget Device" = "忘记设备";
 "Compare the six-digit code on both Macs to pair them." = "核对两台 Mac 上的六位数代码以完成配对。";
