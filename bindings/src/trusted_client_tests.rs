@@ -649,11 +649,21 @@ fn check_trusted_client(
 
 #[test]
 fn saved_session_resumes_on_a_later_connection() -> anyhow::Result<()> {
+    check_saved_session(false)
+}
+
+#[test]
+fn auto_reconnect_resumes_after_forced_quic_close() -> anyhow::Result<()> {
+    check_saved_session(true)
+}
+
+fn check_saved_session(force_close: bool) -> anyhow::Result<()> {
     with_event_handle(|handle, events| {
         let client = unsafe { &*handle };
         let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let identity = Identity::generate();
         let host_id = identity.id();
+        let (connections, active_connection) = tokio::sync::watch::channel(None);
         let address = client.runtime.block_on(async {
             let endpoint = sra_transport::listen(local, &identity)?;
             let address = endpoint.local_addr()?;
@@ -671,6 +681,7 @@ fn saved_session_resumes_on_a_later_connection() -> anyhow::Result<()> {
                 let approval: Approval = Arc::new(|_| Box::pin(async { true }));
                 while let Some(incoming) = endpoint.accept().await {
                     if let Ok(connection) = incoming.await {
+                        connections.send_replace(Some(connection.clone()));
                         let _ = host.serve(connection, approval.clone()).await;
                     }
                 }
@@ -771,6 +782,34 @@ fn saved_session_resumes_on_a_later_connection() -> anyhow::Result<()> {
                 latency["data"][key].as_u64().is_some(),
                 "missing {key}: {latency}"
             );
+        }
+        if force_close {
+            active_connection
+                .borrow()
+                .as_ref()
+                .expect("active host connection")
+                .close(0u32.into(), b"forced test close");
+            let reconnecting = until("reconnecting")?;
+            assert_eq!(reconnecting["data"]["seconds"], 30);
+            assert!(!reconnecting["data"]["reason"].as_str().unwrap().is_empty());
+            let mut resumed = false;
+            let mut replayed_window = false;
+            for _ in 0..20 {
+                let message = events.recv_timeout(Duration::from_secs(5))?;
+                assert_ne!(message["event"], "disconnected");
+                if message["event"] == "connected" {
+                    assert_eq!(message["data"]["resumed"], true);
+                    assert_eq!(message["data"]["session"], session.as_str());
+                    resumed = true;
+                } else if message["data"]["WindowCreate"]["window"]["value"] == window {
+                    replayed_window = true;
+                } else if message["data"]["SessionReady"].is_object() {
+                    assert!(resumed && replayed_window);
+                    disconnect()?;
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("missing automatic resume snapshot");
         }
         disconnect()?;
 

@@ -5,7 +5,7 @@ import CryptoKit
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
         case open, close, frame, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
-        case latency, latencyVisibility
+        case latency, latencyVisibility, updateSurface, reconnecting
     }
     let kind: Kind
     let id: UInt64
@@ -279,14 +279,12 @@ enum RemoteProxyHelper {
                     }
                     channel.send(.init(kind: minimized ? .minimize : .restore, id: surface.id))
                 }
-                if message.localIME == true {
-                    window.requestTextContext = { request in
-                        channel.send(.init(kind: .requestContext, id: surface.id, requestID: request))
-                    }
-                    window.didBecomeKey = {
-                        keyID = surface.id
-                        menu.update(window: surface.id, items: contexts[surface.id]?.menus ?? [])
-                    }
+                window.requestTextContext = { request in
+                    channel.send(.init(kind: .requestContext, id: surface.id, requestID: request))
+                }
+                window.didBecomeKey = {
+                    keyID = surface.id
+                    menu.update(window: surface.id, items: contexts[surface.id]?.menus ?? [])
                 }
                 windows[surface.id] = window
                 window.showWindow(nil)
@@ -315,6 +313,16 @@ enum RemoteProxyHelper {
                 if keyID == message.id { menu.update(window: message.id, items: context.menus) }
             case .inputPaused:
                 windows[message.id]?.setInputPaused(message.paused == true)
+            case .updateSurface:
+                guard let surface = message.surface, surface.id == message.id else { return }
+                windows[message.id]?.updateSurface(surface, localIME: message.localIME == true)
+            case .reconnecting:
+                let reconnecting = message.paused == true
+                if reconnecting {
+                    contexts.removeValue(forKey: message.id)
+                    if keyID == message.id { menu.update(window: message.id, items: []) }
+                }
+                windows[message.id]?.setReconnecting(reconnecting)
             case .latency:
                 windows[message.id]?.updateLatency(message.latency)
             case .latencyVisibility:
