@@ -366,11 +366,17 @@ final class RemoteProxyTests: XCTestCase {
         controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
         XCTAssertTrue(requests.isEmpty)
 
-        let dragged = NSSize(width: canvas.bounds.width - 25, height: canvas.bounds.height - 25)
+        let dragged = NSSize(width: canvas.bounds.width + 25, height: canvas.bounds.height)
+        let available = window.contentRect(forFrameRect: visible).size
+        let scale = min(available.width / CGFloat(large / 2), available.height / CGFloat(large))
+        let expected = NSSize(width: large / 2 + Int((25 / scale).rounded()), height: large)
         controller.windowWillStartLiveResize(Notification(name: NSWindow.willStartLiveResizeNotification))
         window.setContentSize(dragged)
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
+        XCTAssertEqual(requests.last, expected)
+        controller.resize(.init(width: Int(expected.width), height: large))
         controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
-        XCTAssertEqual(requests.last, dragged)
+        XCTAssertEqual(requests.last, expected)
     }
 
     @MainActor
