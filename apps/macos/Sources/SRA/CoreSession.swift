@@ -567,9 +567,10 @@ final class CoreSession: ObservableObject {
         sendRemoteCommand(["command": "launch", "app": app.id])
     }
 
-    var dockApps: [RemoteApp] {
-        guard Self.experimentalRemoteWindows, let connected, !disconnecting, !activeApplications.isEmpty else { return [] }
-        return library.apps(for: connected)
+    func dockCatalog(selection: String?) -> DockHostCatalog {
+        let current = connected.map { RemoteDevice(id: $0, name: displayName($0)) }
+        return DockHostCatalog(selection: selection, paired: paired, discovered: devices, current: current,
+                               activeApps: activeApplications, disconnecting: disconnecting, library: library)
     }
 
     private func canUseDockApp(_ app: RemoteApp) -> Bool {
