@@ -155,6 +155,12 @@ final class CoreSession: ObservableObject {
             if !shareAppAudio { hostBackend?.stopAudio() }
         }
     }
+    @Published var useVirtualDisplay: Bool {
+        didSet {
+            defaults.set(useVirtualDisplay, forKey: "useVirtualDisplay")
+            hostBackend?.setVirtualDisplayEnabled(useVirtualDisplay)
+        }
+    }
     @Published var playAppAudio: Bool {
         didSet {
             defaults.set(playAppAudio, forKey: "playAppAudio")
@@ -232,6 +238,7 @@ final class CoreSession: ObservableObject {
         directAddresses = defaults.dictionary(forKey: "crossNetworkDirectAddresses") as? [String: String] ?? [:]
         tailscaleAddresses = PairedTailscaleAddresses(defaults.dictionary(forKey: "pairedTailscaleAddresses") as? [String: String] ?? [:])
         shareAppAudio = defaults.bool(forKey: "shareAppAudio")
+        useVirtualDisplay = defaults.bool(forKey: "useVirtualDisplay")
         playAppAudio = defaults.bool(forKey: "playAppAudio")
         names = defaults.dictionary(forKey: "pairedDeviceNames") as? [String: String] ?? [:]
         automaticHosts = AutomaticHostSelection(manualHosts: Set(defaults.stringArray(forKey: "requiresManualPairing") ?? []))
@@ -366,7 +373,7 @@ final class CoreSession: ObservableObject {
         let generation = self.generation
         hostBackend = MacHostBackend(model: model, localTailscaleIPv4: localTailscaleIPv4, audioEnabled: { [weak self] in
             self?.shareAppAudio == true
-        }, peerIsTrusted: { [weak self] peer in
+        }, virtualDisplayEnabled: Self.experimentalRemoteWindows && useVirtualDisplay, peerIsTrusted: { [weak self] peer in
             guard let self, self.generation == generation, let handle = self.handle else { return false }
             return sra_peer_is_trusted(handle, peer)
         })
@@ -1039,6 +1046,7 @@ final class CoreSession: ObservableObject {
             guard let peer = payload["peer"] as? String, let connected = payload["connected"] as? Bool else { return }
             hostPeers.removeAll { $0.id == peer }
             if connected { hostPeers.append(RemoteDevice(id: peer, name: displayName(peer))) }
+            hostBackend?.setHostPeers(Set(hostPeers.map(\.id)))
         case "discovered":
             guard let id = payload["device"] as? String, let name = payload["name"] as? String,
                   let address = payload["address"] as? String, !address.contains("[") else { return }
