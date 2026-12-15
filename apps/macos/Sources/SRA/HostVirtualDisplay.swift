@@ -35,6 +35,15 @@ final class HostVirtualDisplay {
 
     func stop() { screen = nil }
 
+    func placeWindow(_ frame: CGRect, ownerConnected: Bool, allowed: @autoclosure () -> Bool,
+                     move: (CGPoint) -> Void) -> Bool {
+        guard enabled, ownerConnected else { return true }
+        guard allowed(), let bounds else { return false }
+        guard let origin = Self.destination(for: frame, on: bounds) else { return true }
+        move(origin)
+        return false
+    }
+
     static func extendedOrigin(existing: [CGRect]) -> CGPoint? {
         guard let rightmost = existing.max(by: {
             $0.maxX == $1.maxX ? $0.minY > $1.minY : $0.maxX < $1.maxX
