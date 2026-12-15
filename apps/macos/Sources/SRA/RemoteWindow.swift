@@ -145,6 +145,9 @@ struct DetachedProxyWindows {
     private var surfaces: [UInt64: RemoteSurface] = [:]
 
     mutating func insert(_ surface: RemoteSurface) { surfaces[surface.id] = surface }
+    mutating func update(_ surface: RemoteSurface) {
+        if surfaces[surface.id] != nil { insert(surface) }
+    }
     mutating func remove(_ id: UInt64) { surfaces.removeValue(forKey: id) }
     mutating func resize(_ id: UInt64, bounds: RemoteSurface.Bounds) { surfaces[id]?.bounds = bounds }
 
@@ -158,6 +161,7 @@ struct DetachedProxyWindows {
 @MainActor
 final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private let canvas: RemoteCanvas
+    private var surface: RemoteSurface
     var didClose: (() -> Void)?
     var requestClose: (() -> Void)?
     var didSetMinimized: ((Bool) -> Void)?
@@ -172,6 +176,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
         localIME: Bool = false
     ) {
+        self.surface = surface
         let size = Self.contentSize(surface.bounds)
         canvas = RemoteCanvas(id: surface.id, localIME: localIME, onDropFiles: onDropFiles, deliver: deliver)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
@@ -210,7 +215,31 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
                height: CGFloat(max(140, min(720, bounds?.height ?? 480))))
     }
 
-    func resize(_ bounds: RemoteSurface.Bounds) { window?.setContentSize(Self.contentSize(bounds)) }
+    func resize(_ bounds: RemoteSurface.Bounds) {
+        surface.bounds = bounds
+        window?.setContentSize(Self.contentSize(bounds))
+    }
+
+    func updateSurface(_ surface: RemoteSurface, localIME: Bool) {
+        window?.title = surface.title
+        if let bounds = surface.bounds,
+           bounds.width != self.surface.bounds?.width || bounds.height != self.surface.bounds?.height {
+            resize(bounds)
+        }
+        self.surface = surface
+        canvas.localIME = localIME
+    }
+
+    func setReconnecting(_ reconnecting: Bool) {
+        window?.subtitle = reconnecting ? String(localized: "Reconnecting…") : ""
+        if reconnecting {
+            updateLatency(nil)
+            canvas.caret = nil
+            canvas.editableText = false
+        }
+        canvas.reconnecting = reconnecting
+        if !reconnecting, window?.isKeyWindow == true { canvas.refreshTextContext() }
+    }
 
     func windowWillClose(_ notification: Notification) {
         didClose?()
@@ -358,7 +387,7 @@ final class RemoteWindowControls: NSView {
 final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let id: UInt64
     let deliver: (RemoteInput) -> Void
-    private let localIME: Bool
+    var localIME: Bool
     private let composition = NSTextField(labelWithString: "")
     private var latencyHUD: StageLatencyHUD?
     var stageLatency: StageLatency? {
@@ -403,6 +432,16 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     private var heldKeys: [(NSEvent, KeyRoute)] = []
     private var pendingTextContext: String?
     var requestTextContext: ((String) -> Void)?
+    var reconnecting = false {
+        didSet {
+            if reconnecting {
+                discardHeldKeys()
+                cancelComposition()
+                forwardedKeys.removeAll()
+                buttons = 0
+            }
+        }
+    }
     var inputPaused = false {
         didSet {
             if inputPaused {
@@ -451,6 +490,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func send(_ event: RemoteInput.Event, source: NSEvent) {
+        guard !reconnecting else { return }
         deliver(RemoteInput(window: WireID(value: id), modifiers: RemoteInput.modifiers(source.modifierFlags), event: event))
     }
 
@@ -471,6 +511,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func keyUp(with event: NSEvent) { route(event, as: .up) }
 
     private func route(_ event: NSEvent, as route: KeyRoute) {
+        guard !reconnecting else { return }
         if let request = pendingTextContext {
             if heldKeys.count < 64 {
                 heldKeys.append((event, route))
@@ -494,7 +535,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     func refreshTextContext() {
-        guard localIME, !inputPaused, let requestTextContext else { return }
+        guard localIME, !inputPaused, !reconnecting, let requestTextContext else { return }
         let request = UUID().uuidString
         pendingTextContext = request
         requestTextContext(request)
@@ -546,13 +587,14 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     func insertText(_ string: Any, replacementRange: NSRange) {
         let text = (string as? NSAttributedString)?.string ?? string as? String ?? ""
         unmarkText()
-        guard localIME, editableText, !inputPaused, !discardingComposition, !text.isEmpty, text.utf8.count <= 4096 else { return }
+        guard localIME, editableText, !inputPaused, !reconnecting, !discardingComposition, !text.isEmpty,
+              text.utf8.count <= 4096 else { return }
         let code = (interpretedEvent?.keyCode).flatMap { $0 <= 0x7f ? $0 : nil }
         deliver(RemoteInput(window: WireID(value: id), modifiers: 0, event: .init(textInsert: .init(text: text, macKeyCode: code))))
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        guard localIME, editableText, !inputPaused else { return }
+        guard localIME, editableText, !inputPaused, !reconnecting else { return }
         marked = (string as? NSAttributedString) ?? NSAttributedString(string: string as? String ?? "")
         selection = selectedRange
         composition.attributedStringValue = marked
@@ -622,6 +664,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !reconnecting else { return }
         prepareMouseDown()
         buttons |= 1
         move(event, clickCount: UInt32(clamping: event.clickCount))
@@ -632,6 +675,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         refreshTextContext()
     }
     override func rightMouseDown(with event: NSEvent) {
+        guard !reconnecting else { return }
         prepareMouseDown()
         buttons |= 2
         move(event, clickCount: UInt32(clamping: event.clickCount))

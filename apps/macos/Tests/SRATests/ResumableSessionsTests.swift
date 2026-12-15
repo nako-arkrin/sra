@@ -26,4 +26,19 @@ final class ResumableSessionsTests: XCTestCase {
         let sessions = ResumableSessions(["host": session, "bad": String(repeating: "z", count: 64)])
         XCTAssertEqual(sessions.sessions, ["host": session])
     }
+
+    func testReconnectSnapshotRetainsMatchingWindowAndLeavesAbsentWindowsForRemoval() {
+        func surface(_ id: UInt64, instance: UInt64, title: String = "Editor") -> RemoteSurface {
+            RemoteSurface(window: .init(value: id), app: .init(value: "editor"), title: title,
+                          instance: .init(value: instance))
+        }
+        var snapshot = ReconnectWindowSnapshot(missing: [1, 2, 3])
+        XCTAssertTrue(snapshot.retain(surface(1, instance: 10, title: "Updated"),
+                                      matching: surface(1, instance: 10)))
+        XCTAssertFalse(snapshot.retain(surface(2, instance: 21), matching: surface(2, instance: 20)))
+        XCTAssertFalse(snapshot.retain(surface(4, instance: 40), matching: nil))
+        XCTAssertEqual(snapshot.missing, [2, 3])
+        snapshot.remove(2)
+        XCTAssertEqual(snapshot.missing, [3])
+    }
 }
