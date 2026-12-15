@@ -25,9 +25,10 @@ struct NetworkAddresses: Encodable {
         case noRelay = "no_relay"
     }
 
-    init(lan: String?, direct: [String], tailscale: String? = nil, allowsFallback: Bool = true) {
+    init(lan: String?, direct: [String], tailscale: String? = nil, allowsFallback: Bool = true,
+         remembered: String? = nil) {
         self.lan = lan
-        self.direct = allowsFallback ? direct : []
+        self.direct = (remembered.map { [$0] } ?? []) + (allowsFallback ? direct.filter { $0 != remembered } : [])
         self.tailscale = tailscale
         self.allowsFallback = allowsFallback
         noRelay = allowsFallback ? nil : true

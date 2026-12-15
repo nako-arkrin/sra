@@ -57,4 +57,33 @@ final class CoreTrustTests: XCTestCase {
         XCTAssertTrue(missing.seed != replaced.seed)
         XCTAssertTrue(missing.trustedIDs.isEmpty)
     }
+
+    func testLastEndpointIsEncryptedAndOnlyChangesForTheMatchingTrustedDevice() throws {
+        try XCTSkipUnless(SecureEnclave.isAvailable)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = "endpoint-storage-test"
+        let trust = try CoreTrust(profile: profile, root: root)
+        let first = Data((String(repeating: "ab", count: 32) + "\n").utf8)
+        let second = Data((String(repeating: "cd", count: 32) + "\n").utf8)
+        let firstID = try XCTUnwrap(CoreTrust.peerIDs(first).first)
+        let secondID = try XCTUnwrap(CoreTrust.peerIDs(second).first)
+        try trust.savePeers(first)
+        try trust.saveEndpoint("192.0.2.10:4242", for: secondID, authenticatedPeer: secondID)
+        XCTAssertTrue(trust.lastEndpoints.isEmpty)
+        try trust.savePeers(first + second)
+        try trust.saveEndpoint("192.0.2.10:4242", for: firstID, authenticatedPeer: firstID)
+        try trust.saveEndpoint("192.0.2.20:4242", for: firstID, authenticatedPeer: secondID)
+        try trust.saveEndpoint("192.0.2.30:4242", for: secondID, authenticatedPeer: secondID)
+        XCTAssertEqual(trust.lastEndpoints[firstID], "192.0.2.10:4242")
+        try trust.saveEndpoint("[2001:db8::42]:4243", for: firstID, authenticatedPeer: firstID)
+        try trust.saveEndpoint(nil, for: firstID, authenticatedPeer: firstID)
+        let reopened = try CoreTrust(profile: profile, root: root)
+        XCTAssertEqual(reopened.lastEndpoints, [firstID: "[2001:db8::42]:4243", secondID: "192.0.2.30:4242"])
+        let bytes = try Data(contentsOf: trust.directory.appendingPathComponent("pairing.sealed"))
+        XCTAssertNil(bytes.range(of: Data("[2001:db8::42]:4243".utf8)))
+        try reopened.savePeers(second)
+        try reopened.saveEndpoint("192.0.2.20:4242", for: firstID, authenticatedPeer: firstID)
+        XCTAssertEqual(try CoreTrust(profile: profile, root: root).lastEndpoints, [secondID: "192.0.2.30:4242"])
+    }
 }
