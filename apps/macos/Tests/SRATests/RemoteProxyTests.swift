@@ -686,7 +686,7 @@ final class RemoteProxyTests: XCTestCase {
         let controller = RemoteWindow(surface: surface, deliver: { input.append($0) }, requestResize: { bounds, id in
             request = (bounds, id)
         })
-        controller.display(Data(count: 400 * 300 * 4), width: 400, height: 300)
+        controller.display(Data(count: 300 * 200 * 4), width: 300, height: 200)
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
         let viewport = NSSize(width: 500, height: 350)
