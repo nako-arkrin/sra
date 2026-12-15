@@ -263,8 +263,7 @@ struct Launcher: View {
                         Button { core.refreshConnection(to: device) } label: {
                             Label("Refresh Connection", systemImage: "arrow.clockwise")
                         }
-                        .disabled(!core.canRefreshConnection(to: peer)
-                                  || (core.connected != peer && permissions.network == .blocked))
+                        .disabled(!core.canRefreshConnection(to: peer))
                     }
                     .padding(.horizontal, 24)
                     .padding(.bottom, 12)
