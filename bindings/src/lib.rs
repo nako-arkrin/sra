@@ -16,11 +16,12 @@ use serde_json::{Value, json};
 use sra_discovery::Discovery;
 use sra_graphics::VideoDecoder;
 use sra_platform_api::{HostPlatform, MockPlatform};
-use sra_protocol::SessionId;
+use sra_protocol::{ProtocolError, SessionId};
 use sra_relay::{Bridges, Relay};
 use sra_security::{DeviceId, Identity, PeerPolicy, SecurityError};
 use sra_session::{
     Approval, ApprovalRequest, Host, HostBusy, HostSessionPhase, NotPaired, PairingFailure, Trust,
+    WindowSnapshotFailed,
 };
 use tokio::{
     runtime::Runtime,
@@ -102,8 +103,12 @@ struct Callbacks {
 
 impl Callbacks {
     fn event(self, kind: &str, payload: Value) {
+        self.emit(json!({ "event": kind, "data": payload }));
+    }
+
+    fn emit(self, envelope: Value) {
         if let Some(callback) = self.event {
-            let data = json!({ "event": kind, "data": payload }).to_string();
+            let data = envelope.to_string();
             callback(self.context as *mut c_void, data.as_ptr(), data.len());
         }
     }
@@ -493,32 +498,10 @@ pub unsafe extern "C" fn sra_start_host(
                     if let Err(error) = result
                         && let Some(phase) = error.downcast_ref::<HostSessionPhase>()
                     {
-                        let reason = if error.is::<HostBusy>() {
-                            "busy"
-                        } else if error.is::<NotPaired>() {
-                            "unpaired"
-                        } else if let Some(reason) = error.downcast_ref::<PairingFailure>() {
-                            match reason {
-                                PairingFailure::Declined => "declined",
-                                PairingFailure::Expired => "expired",
-                                PairingFailure::Incompatible => "unavailable",
-                            }
-                        } else if error.is::<tokio::time::error::Elapsed>() {
-                            "timeout"
-                        } else if matches!(error.downcast_ref::<SecurityError>(), Some(SecurityError::Io(_))) {
-                            "trust_persistence"
-                        } else if error.is::<quinn::ConnectionError>()
-                            || error.is::<quinn::ReadError>()
-                            || error.is::<quinn::WriteError>()
-                        {
-                            "transport"
-                        } else {
-                            "failed"
-                        };
                         callbacks.event("host_connection_error", json!({
                             "host_generation": generation,
                             "phase": phase.as_str(),
-                            "reason": reason,
+                            "reason": connection_failure_reason(&error),
                         }));
                     }
                 }
@@ -949,20 +932,61 @@ fn start_client(
                         PairingFailure::Incompatible => SRA_ERR_PAIRING_INCOMPATIBLE,
                     })
             };
-            if let Some(code) = code {
-                node.callbacks.event(
-                    "error",
-                    json!({
-                        "code": code,
-                        "message": error.to_string()
-                    }),
-                );
-            } else {
-                node.callbacks.error(error);
-            }
+            let data = match code {
+                Some(code) => json!({ "code": code, "message": error.to_string() }),
+                None => json!(error.to_string()),
+            };
+            node.callbacks.emit(json!({
+                "event": "error",
+                "data": data,
+                "reason": connection_failure_reason(&error),
+            }));
         }
     });
     0
+}
+
+fn connection_failure_reason(error: &anyhow::Error) -> &'static str {
+    if error.is::<HostBusy>() {
+        "busy"
+    } else if error.is::<NotPaired>() {
+        "unpaired"
+    } else if let Some(reason) = error.downcast_ref::<PairingFailure>() {
+        match reason {
+            PairingFailure::Declined => "declined",
+            PairingFailure::Expired => "expired",
+            PairingFailure::Incompatible => "unavailable",
+        }
+    } else if error.is::<tokio::time::error::Elapsed>() {
+        "timeout"
+    } else if matches!(
+        error.downcast_ref::<SecurityError>(),
+        Some(SecurityError::Io(_))
+    ) {
+        "trust_persistence"
+    } else if let Some(error) = error.downcast_ref::<ProtocolError>() {
+        match error {
+            ProtocolError::Version => "protocol_mismatch",
+            _ => "protocol_error",
+        }
+    } else if error.is::<WindowSnapshotFailed>()
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<quinn::ConnectionError>()
+                .is_some_and(WindowSnapshotFailed::is_remote)
+        })
+    {
+        "window_snapshot"
+    } else if error.is::<quinn::ConnectionError>()
+        || error.is::<quinn::ReadError>()
+        || error.is::<quinn::WriteError>()
+        || error.is::<quinn::ReadExactError>()
+        || error.is::<std::io::Error>()
+    {
+        "transport"
+    } else {
+        "failed"
+    }
 }
 
 /// Respond to a Host pairing prompt. Approve only after the user matches both six-digit codes.

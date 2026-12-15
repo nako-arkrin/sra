@@ -1608,13 +1608,17 @@ final class CoreSession: ObservableObject {
             let notPaired = code == SRA_ERR_NOT_PAIRED
             let hostBusy = code == SRA_ERR_HOST_BUSY
             let result: StageDiagnostics.Detail
-            switch code {
-            case SRA_ERR_NOT_PAIRED: result = .unpaired
-            case SRA_ERR_HOST_BUSY: result = .busy
-            case SRA_ERR_PAIRING_DECLINED: result = .declined
-            case SRA_ERR_PAIRING_EXPIRED: result = .expired
-            case SRA_ERR_PAIRING_INCOMPATIBLE: result = .unavailable
-            default: result = .failed
+            if let reason = envelope["reason"] as? String {
+                result = .init(sanitizing: reason)
+            } else {
+                switch code {
+                case SRA_ERR_NOT_PAIRED: result = .unpaired
+                case SRA_ERR_HOST_BUSY: result = .busy
+                case SRA_ERR_PAIRING_DECLINED: result = .declined
+                case SRA_ERR_PAIRING_EXPIRED: result = .expired
+                case SRA_ERR_PAIRING_INCOMPATIBLE: result = .unavailable
+                default: result = .failed
+                }
             }
             if let start = connectStarted, connecting != nil {
                 let elapsed = start.duration(to: .now).components

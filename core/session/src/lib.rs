@@ -18,7 +18,7 @@ use sra_security::{DeviceId, Identity};
 use sra_transport::Channels;
 
 pub use files::{MAX_FILE_CHUNK, MAX_FILE_SIZE, sanitize_filename};
-pub use host::{Host, HostSessionPhase};
+pub use host::{Host, HostSessionPhase, WindowSnapshotFailed};
 pub use trust::Trust;
 
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);

@@ -343,11 +343,9 @@ extern "C" fn mac_window_snapshot(
     reply_context: *mut c_void,
 ) -> i32 {
     let operation = unsafe { std::slice::from_raw_parts(operation, operation_len) };
-    let has_window = !context.is_null();
     let response: &[u8] = match operation {
         b"capabilities" => br#"["Qoi","Lz4","Input","WindowContext","WindowResizeSync","Files"]"#,
-        b"windows" if has_window => br#"[{"app":{"value":"example"},"window":{"window":{"value":1},"instance":{"value":2},"parent":null,"title":"Example","bounds":{"x":0,"y":0,"width":640,"height":480}}}]"#,
-        b"windows" => b"[]",
+        b"windows" => unsafe { *context.cast::<&[u8]>() },
         b"remote_input_allowed" => b"false",
         _ => return 0,
     };
@@ -356,14 +354,18 @@ extern "C" fn mac_window_snapshot(
 
 #[test]
 fn mac_window_snapshot_allows_pairing_then_trusted_session() -> anyhow::Result<()> {
-    for has_window in [false, true] {
+    static SNAPSHOTS: [(&[u8], &str); 3] = [
+        (b"[]", "ready"),
+        (
+            br#"[{"app":{"value":"example"},"window":{"window":{"value":1},"instance":{"value":2},"parent":null,"title":"Example","bounds":{"x":0,"y":0,"width":640,"height":480}}}]"#,
+            "ready",
+        ),
+        (br#"{"private-fixture":"invalid snapshot"}"#, "session_setup:window_snapshot"),
+    ];
+    for (snapshot, expected) in &SNAPSHOTS {
         with_event_handle(|host, host_events| {
             with_event_handle(|client, client_events| {
-                let context = if has_window {
-                    std::ptr::dangling_mut::<u8>().cast()
-                } else {
-                    std::ptr::null_mut()
-                };
+                let context = std::ptr::from_ref(snapshot).cast_mut().cast();
                 assert_eq!(
                     unsafe {
                         sra_start_host(
@@ -412,7 +414,8 @@ fn mac_window_snapshot_allows_pairing_then_trusted_session() -> anyhow::Result<(
                     } else {
                         format!(
                             "{}:{}",
-                            host_outcome["data"]["phase"], host_outcome["data"]["reason"]
+                            host_outcome["data"]["phase"].as_str().unwrap_or_default(),
+                            host_outcome["data"]["reason"].as_str().unwrap_or_default()
                         )
                     });
                     assert!(unsafe { sra_peer_is_trusted(client, peer.as_ptr()) });
@@ -431,6 +434,19 @@ fn mac_window_snapshot_allows_pairing_then_trusted_session() -> anyhow::Result<(
                             }
                         }
                         assert!(session_ready, "client did not receive SessionReady");
+                    } else if *expected != "ready" {
+                        loop {
+                            let event = client_events.recv_timeout(Duration::from_secs(5))?;
+                            assert_ne!(event["event"], "pairing");
+                            let reason = match event["event"].as_str() {
+                                Some("error") => &event["reason"],
+                                Some("reconnecting") => &event["data"]["reason"],
+                                _ => continue,
+                            };
+                            assert_eq!(reason, "window_snapshot");
+                            assert!(!event.to_string().contains("private-fixture"));
+                            break;
+                        }
                     }
                     unsafe { sra_client_send(client, c"{\"command\":\"disconnect\"}".as_ptr()) };
                     if ready {
@@ -453,11 +469,7 @@ fn mac_window_snapshot_allows_pairing_then_trusted_session() -> anyhow::Result<(
                         .await
                     })?;
                 }
-                assert_eq!(
-                    outcomes,
-                    ["ready", "ready"],
-                    "native window snapshot populated: {has_window}"
-                );
+                assert_eq!(outcomes, [*expected, *expected]);
                 Ok(())
             })
         })?;

@@ -24,7 +24,7 @@ use crate::{
     PRE_AUTH_TIMEOUT, PairingFailure, Trust, auth, exchange, files::FileStaging, valid_clipboard,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostSessionPhase {
     Pairing,
     Negotiation,
@@ -48,6 +48,29 @@ impl std::fmt::Display for HostSessionPhase {
         f.write_str(self.as_str())
     }
 }
+
+#[derive(Debug)]
+pub struct WindowSnapshotFailed;
+
+impl WindowSnapshotFailed {
+    const CLOSE_CODE: u32 = 6;
+
+    pub fn is_remote(error: &quinn::ConnectionError) -> bool {
+        matches!(
+            error,
+            quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == Self::CLOSE_CODE.into()
+        )
+    }
+}
+
+impl std::fmt::Display for WindowSnapshotFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("host window snapshot unavailable")
+    }
+}
+
+impl std::error::Error for WindowSnapshotFailed {}
 
 const MAX_SHARED_WINDOWS: usize = 8;
 const MAX_OPENED_INSTANCES: usize = 32;
@@ -141,6 +164,14 @@ impl Host {
             connection.close(
                 NOT_PAIRED_CLOSE_CODE.into(),
                 b"connection requires existing paired trust",
+            );
+        } else if result.as_ref().is_err_and(|error| {
+            error.is::<WindowSnapshotFailed>()
+                && error.downcast_ref::<HostSessionPhase>() == Some(&HostSessionPhase::SessionSetup)
+        }) {
+            connection.close(
+                WindowSnapshotFailed::CLOSE_CODE.into(),
+                b"host window snapshot unavailable",
             );
         } else {
             connection.close(0u32.into(), b"session ended");
@@ -1235,7 +1266,8 @@ impl Runtime<'_> {
         let mut updated: BTreeMap<_, _> = self
             .host
             .platform
-            .windows()?
+            .windows()
+            .context(WindowSnapshotFailed)?
             .into_iter()
             .filter(|entry| {
                 let visible = self.visible(entry, policy);

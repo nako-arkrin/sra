@@ -32,7 +32,7 @@ enum StageDiagnostics {
     enum Detail: String {
         case unknown, automatic, manual, accepted, declined, expired, busy, blocked, ok, failed
         case direct, lan, tailscale, relay, resumed, fresh, stopped, timeout, transport, unpaired
-        case trust_persistence
+        case trust_persistence, window_snapshot, protocol_mismatch, protocol_error
         case malformed, policy, permission, unavailable, workspace, identity, eligible
         case layer, size, offscreen_inactive, other_app, sharing_policy, process_identity, virtual_display, not_in_sc
         case recording_or_stopped, accessibility, display_creation, resize, start, rgba_conversion
