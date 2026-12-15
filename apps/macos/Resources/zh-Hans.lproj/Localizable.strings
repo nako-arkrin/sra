@@ -160,6 +160,8 @@
 "To open apps from another Mac, change this Mac’s role in Settings." = "如需打开另一台 Mac 上的应用，请在设置中更改这台 Mac 的角色。";
 "No Shared Applications" = "没有共享应用";
 "Shared Applications" = "共享应用";
+"App List Unavailable" = "暂时无法获取此 Mac 的共享应用列表";
+"Browse only. Connect in SRA to use these apps." = "仅供浏览。在 SRA 中连接此 Mac 后可使用这些应用。";
 "Loading Shared Applications" = "正在加载共享应用";
 "Browse apps from another Mac" = "浏览另一台 Mac 上的应用";
 "Remote windows are not yet available" = "远程窗口暂不可用";

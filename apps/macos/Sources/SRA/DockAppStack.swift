@@ -24,7 +24,10 @@ struct DockAppInstances {
     func quitTarget(for app: String) -> UInt64? { ownedInstances(for: app).max() }
 }
 
-enum DockStackLayout {
+struct DockStackLayout: Equatable {
+    let appCount: Int
+    var browseOnly = false
+
     static let panelWidth: CGFloat = 390
     static let padding: CGFloat = 14
     static let headerHeight: CGFloat = 20
@@ -33,6 +36,7 @@ enum DockStackLayout {
     static let columnSpacing: CGFloat = 6
     static let rowSpacing: CGFloat = 8
     static let tileHeight: CGFloat = 76
+    static let browseNoticeHeight: CGFloat = 16
     private static let minimumTileWidth: CGFloat = 76
     private static let maximumRows = 3
 
@@ -41,13 +45,44 @@ enum DockStackLayout {
         return max(1, Int((gridWidth + columnSpacing) / (minimumTileWidth + columnSpacing)))
     }
 
-    static func size(appCount: Int, available: CGSize) -> CGSize {
-        let width = min(panelWidth, available.width)
-        let count = columns(width: width)
-        let rows = min(maximumRows, (appCount + count - 1) / count)
-        let body = rows == 0 ? 48 : CGFloat(rows) * tileHeight + CGFloat(rows - 1) * rowSpacing + 2 * gridInset
-        let height = 2 * padding + headerHeight + headerSpacing + body
+    func size(available: CGSize) -> CGSize {
+        let width = min(Self.panelWidth, available.width)
+        let count = Self.columns(width: width)
+        let rows = min(Self.maximumRows, (appCount + count - 1) / count)
+        let body = rows == 0 ? 48 : CGFloat(rows) * Self.tileHeight + CGFloat(rows - 1) * Self.rowSpacing + 2 * Self.gridInset
+        let notice = browseOnly ? Self.browseNoticeHeight + Self.headerSpacing : 0
+        let height = 2 * Self.padding + Self.headerHeight + Self.headerSpacing + body + notice
         return CGSize(width: width, height: min(height, available.height))
+    }
+}
+
+struct DockHostCatalog {
+    let hosts: [RemoteDevice]
+    let host: RemoteDevice?
+    let apps: [RemoteApp]
+    let canUseApps: Bool
+
+    var layout: DockStackLayout { .init(appCount: apps.count, browseOnly: !canUseApps && !apps.isEmpty) }
+
+    init(selection: String?, paired: [RemoteDevice], discovered: [RemoteDevice], current: RemoteDevice?,
+         activeApps: [RemoteApp], disconnecting: Bool, library: RemoteAppLibrary) {
+        var devices = Dictionary(uniqueKeysWithValues: paired.map { ($0.id, $0) })
+        for device in discovered where devices[device.id] != nil { devices[device.id] = device }
+        if let current, devices[current.id] == nil { devices[current.id] = current }
+        let hosts = devices.values.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+        let host = selection.flatMap { devices[$0] } ?? current.flatMap { devices[$0.id] } ?? hosts.first
+        self.hosts = hosts
+        self.host = host
+        if let host {
+            canUseApps = host.id == current?.id && !disconnecting && !activeApps.isEmpty
+            apps = library.apps(for: host.id)
+        } else {
+            canUseApps = false
+            apps = []
+        }
     }
 }
 
@@ -100,6 +135,7 @@ final class DockAppStack: NSObject, NSWindowDelegate {
     }
 
     private var panel: Panel?
+    private var selectedHostID: String?
     private let core: CoreSession
     private var errorObservation: AnyCancellable?
     let openLauncher: () -> Void
@@ -127,14 +163,17 @@ final class DockAppStack: NSObject, NSWindowDelegate {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else { return }
         let panel = panel ?? makePanel()
         let columns = DockStackLayout.columns(width: min(DockStackLayout.panelWidth, screen.visibleFrame.width))
-        panel.contentView = NSHostingView(rootView: DockAppGrid(core: core, columns: columns, openLauncher: { [weak self] in
+        panel.contentView = NSHostingView(rootView: DockAppGrid(core: core, selectedHostID: selectedHostID,
+                                                               columns: columns, openLauncher: { [weak self] in
             self?.dismiss()
             self?.openLauncher()
-        }, dismiss: { [weak self] in self?.dismiss() }, appCountChanged: { [weak self, weak panel] count in
+        }, dismiss: { [weak self] in self?.dismiss() }, selectionChanged: { [weak self] selection in
+            self?.selectedHostID = selection
+        }, layoutChanged: { [weak self, weak panel] layout in
             guard let panel, panel.isVisible else { return }
-            self?.place(panel, near: pointer, on: screen, appCount: count)
+            self?.place(panel, near: pointer, on: screen, layout: layout)
         }))
-        place(panel, near: pointer, on: screen, appCount: core.dockApps.count)
+        place(panel, near: pointer, on: screen, layout: core.dockCatalog(selection: selectedHostID).layout)
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
     }
@@ -145,9 +184,9 @@ final class DockAppStack: NSObject, NSWindowDelegate {
         dismiss()
     }
 
-    private func place(_ panel: Panel, near pointer: CGPoint, on screen: NSScreen, appCount: Int) {
+    private func place(_ panel: Panel, near pointer: CGPoint, on screen: NSScreen, layout: DockStackLayout) {
         let visible = screen.visibleFrame
-        let size = DockStackLayout.size(appCount: appCount, available: visible.size)
+        let size = layout.size(available: visible.size)
         let position = DockStackPlacement.origin(size: size, pointer: pointer, screen: screen.frame, visible: visible,
                                                  orientation: UserDefaults(suiteName: "com.apple.dock")?.string(forKey: "orientation"))
         panel.setFrame(CGRect(origin: position, size: size), display: true)
@@ -169,46 +208,94 @@ final class DockAppStack: NSObject, NSWindowDelegate {
 
 private struct DockAppGrid: View {
     @ObservedObject var core: CoreSession
+    @State var selectedHostID: String?
     let columns: Int
     let openLauncher: () -> Void
     let dismiss: () -> Void
-    let appCountChanged: (Int) -> Void
+    let selectionChanged: (String?) -> Void
+    let layoutChanged: (DockStackLayout) -> Void
 
     var body: some View {
-        let apps = core.dockApps
+        let catalog = core.dockCatalog(selection: selectedHostID)
         return VStack(alignment: .leading, spacing: DockStackLayout.headerSpacing) {
             HStack {
                 Text("Shared Applications").font(.headline).accessibilityAddTraits(.isHeader)
+                if let host = catalog.host {
+                    if catalog.hosts.count > 1 {
+                        Menu {
+                            ForEach(catalog.hosts) { device in
+                                Button {
+                                    selectedHostID = device.id
+                                } label: {
+                                    if device.id == host.id {
+                                        Label(device.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(device.name)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(host.name).lineLimit(1)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .frame(maxWidth: 154, alignment: .leading)
+                        .accessibilityLabel(Text("Choose a Mac"))
+                        .accessibilityValue(Text(host.name))
+                    } else {
+                        Text(host.name).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
                 Spacer()
                 Button("Open SRA", action: openLauncher)
                     .buttonStyle(.borderless)
             }
             .frame(height: DockStackLayout.headerHeight)
-            if apps.isEmpty {
+            if catalog.apps.isEmpty {
                 Group {
-                    if core.connecting != nil {
+                    if let host = catalog.host {
+                        if core.connecting == host.id {
+                            ProgressView("Loading Shared Applications")
+                        } else {
+                            Text(core.isCatalogAvailable(host.id) ? "No Shared Applications" : "App List Unavailable")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if core.connecting != nil {
                         ProgressView("Loading Shared Applications")
                     } else {
-                        Text(core.connected == nil ? "Choose a Mac" : "No Shared Applications")
-                            .foregroundStyle(.secondary)
+                        Text("Choose a Mac").foregroundStyle(.secondary)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                if !catalog.canUseApps {
+                    Text("Browse only. Connect in SRA to use these apps.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(height: DockStackLayout.browseNoticeHeight)
+                }
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: DockStackLayout.columnSpacing), count: columns),
                               spacing: DockStackLayout.rowSpacing) {
-                        ForEach(apps, id: \.libraryID, content: appTile)
+                        ForEach(catalog.apps, id: \.libraryID) { app in
+                            if catalog.canUseApps {
+                                appTile(app)
+                            } else {
+                                tileLabel(app)
+                            }
+                        }
                     }
                     .padding(DockStackLayout.gridInset)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                .id(catalog.host?.id)
             }
         }
         .padding(DockStackLayout.padding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-        .onChange(of: apps.count) { _, count in appCountChanged(count) }
+        .onChange(of: selectedHostID) { _, selection in selectionChanged(selection) }
+        .onChange(of: catalog.layout) { _, layout in layoutChanged(layout) }
     }
 
     private func appTile(_ app: RemoteApp) -> some View {
@@ -216,26 +303,7 @@ private struct DockAppGrid: View {
             core.launch(app)
             dismiss()
         } label: {
-            VStack(spacing: 4) {
-                Group {
-                    if let data = app.icon, let icon = NSImage(data: data) {
-                        Image(nsImage: icon).resizable().scaledToFit()
-                    } else {
-                        Text(DockAppPlaceholder.monogram(name: app.name))
-                            .font(.system(size: 23, weight: .semibold, design: .rounded))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(DockAppPlaceholder.tint(id: app.id).opacity(0.22),
-                                        in: RoundedRectangle(cornerRadius: 11))
-                    }
-                }
-                .frame(width: 48, height: 48)
-                .accessibilityHidden(true)
-                Text(app.name).font(.caption).lineLimit(1).frame(height: 16)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(4)
-            .frame(height: DockStackLayout.tileHeight)
-            .contentShape(Rectangle())
+            tileLabel(app)
         }
         .buttonStyle(.plain)
         .help(app.name)
@@ -252,5 +320,28 @@ private struct DockAppGrid: View {
                 }
             }
         }
+    }
+
+    private func tileLabel(_ app: RemoteApp) -> some View {
+        VStack(spacing: 4) {
+            Group {
+                if let data = app.icon, let icon = NSImage(data: data) {
+                    Image(nsImage: icon).resizable().scaledToFit()
+                } else {
+                    Text(DockAppPlaceholder.monogram(name: app.name))
+                        .font(.system(size: 23, weight: .semibold, design: .rounded))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(DockAppPlaceholder.tint(id: app.id).opacity(0.22),
+                                    in: RoundedRectangle(cornerRadius: 11))
+                }
+            }
+            .frame(width: 48, height: 48)
+            .accessibilityHidden(true)
+            Text(app.name).font(.caption).lineLimit(1).frame(height: 16)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(4)
+        .frame(height: DockStackLayout.tileHeight)
+        .contentShape(Rectangle())
     }
 }
