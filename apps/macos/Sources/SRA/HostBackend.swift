@@ -32,6 +32,8 @@ final class MacHostBackend {
     private let screenRecordingAllowed: () -> Bool
     private let peerIsTrusted: (String) -> Bool
     private let audioEnabled: () -> Bool
+    private let virtualDisplay: HostVirtualDisplay
+    private var connectedPeers: Set<String> = []
     private var audioDisplays: [SCDisplay] = []
     private var audioStreams: [UInt64: AppAudioCapture] = [:]
     private let fileOpener: FileOpener?
@@ -97,12 +99,14 @@ final class MacHostBackend {
         let app: String
         let peer: String
         let identity: LaunchIdentity
+        let canQuit: Bool
     }
 
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
          screenRecordingAllowed: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
          localTailscaleIPv4: @escaping () -> String? = Tailscale.localIPv4,
          audioEnabled: @escaping () -> Bool = { false },
+         virtualDisplayEnabled: Bool = false,
          peerIsTrusted: @escaping (String) -> Bool = { _ in false },
          fileOpener: FileOpener? = nil) {
         self.model = model
@@ -111,6 +115,7 @@ final class MacHostBackend {
         self.screenRecordingAllowed = screenRecordingAllowed
         self.peerIsTrusted = peerIsTrusted
         self.audioEnabled = audioEnabled
+        self.virtualDisplay = HostVirtualDisplay(enabled: virtualDisplayEnabled)
         self.fileOpener = fileOpener
     }
 
@@ -191,7 +196,36 @@ final class MacHostBackend {
         stopAudio()
         windowCaptures.retain(windows: [])
         releaseInput()
+        virtualDisplay.stop()
         windows.removeAll()
+    }
+
+    func setVirtualDisplayEnabled(_ enabled: Bool) {
+        if !enabled, virtualDisplay.bounds != nil { releaseInput() }
+        virtualDisplay.setEnabled(enabled)
+        if !connectedPeers.isEmpty { _ = prepareVirtualDisplay() }
+    }
+
+    func setHostPeers(_ peers: Set<String>) {
+        connectedPeers = peers
+        if peers.isEmpty {
+            virtualDisplay.stop()
+        } else {
+            _ = prepareVirtualDisplay()
+        }
+    }
+
+    private func prepareVirtualDisplay() -> Bool {
+        guard virtualDisplay.enabled else { return true }
+        guard AXIsProcessTrusted() else {
+            StageDiagnostics.log.error("host virtual_display_unavailable reason=accessibility")
+            return false
+        }
+        guard virtualDisplay.prepare() else {
+            StageDiagnostics.log.error("host virtual_display_unavailable reason=display_creation")
+            return false
+        }
+        return true
     }
 
     func stopAudio() {
@@ -270,7 +304,7 @@ final class MacHostBackend {
               canLaunch(payload.value, for: payload.peer) else { return nil }
         guard screenRecordingAllowed() else { return Data(#""screen_recording_denied""#.utf8) }
         guard let app = catalogApp(id: payload.value),
-              let url = app.launchURL else { return nil }
+              let url = app.launchURL, prepareVirtualDisplay() else { return nil }
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
@@ -291,7 +325,7 @@ final class MacHostBackend {
             return nil
         }
         guard let identity = LaunchIdentity(process) else { return nil }
-        ownedLaunches[instance] = OwnedLaunch(app: app.id, peer: payload.peer, identity: identity)
+        ownedLaunches[instance] = OwnedLaunch(app: app.id, peer: payload.peer, identity: identity, canQuit: true)
         let now = ContinuousClock.now
         launchDiagnostics[pid] = (now.advanced(by: .seconds(10)), now)
         StageDiagnostics.log.notice("host launch_bound pid=\(pid, privacy: .public) instance=\(instance, privacy: .public)")
@@ -302,7 +336,7 @@ final class MacHostBackend {
         struct Request: Decodable { let instance: UInt64; let app: String; let peer: String }
         guard let request = try? JSONDecoder().decode(Request.self, from: body) else { return false }
         StageDiagnostics.log.notice("host app_quit_request instance=\(request.instance, privacy: .public)")
-        guard let owned = ownedLaunches[request.instance], owned.peer == request.peer,
+        guard let owned = ownedLaunches[request.instance], owned.canQuit, owned.peer == request.peer,
               owned.app == request.app, canLaunch(request.app, for: request.peer),
               let process = NSRunningApplication(processIdentifier: owned.identity.pid),
               Self.matchesQuitTarget(owned.identity, current: LaunchIdentity(process)) else { return false }
@@ -336,6 +370,8 @@ final class MacHostBackend {
             ? payload.window.flatMap { windows[$0] }.flatMap { $0.app.id == app.id ? $0 : nil }
             : nil
         let createsNewInstance = targetSurface == nil
+        guard !createsNewInstance || prepareVirtualDisplay() else { return nil }
+        let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
 
         let process: NSRunningApplication?
         if let fileOpener {
@@ -361,9 +397,14 @@ final class MacHostBackend {
               process.bundleIdentifier == app.bundleID,
               process.bundleURL?.resolvingSymlinksInPath() == appURL,
               let instance = instanceID(for: process) else { return nil }
+        let isNewInstance = !existing.contains(process.processIdentifier)
+        if virtualDisplay.enabled && !isNewInstance { return nil }
         guard canOpenFile(app.id, for: payload.peer) else {
-            process.terminate()
+            if isNewInstance { process.terminate() }
             return nil
+        }
+        if isNewInstance, let identity = LaunchIdentity(process) {
+            ownedLaunches[instance] = OwnedLaunch(app: app.id, peer: payload.peer, identity: identity, canQuit: false)
         }
         return try? JSONSerialization.data(withJSONObject: [
             "instance": instance,
@@ -459,7 +500,9 @@ final class MacHostBackend {
             let id: UInt64
             if let entry = previous[window.windowID], entry.instance == instance { id = entry.id }
             else { nextID += 1; id = nextID }
-            next[id] = Surface(id: id, instance: instance, app: app, pid: owner.processID, window: window)
+            let surface = Surface(id: id, instance: instance, app: app, pid: owner.processID, window: window)
+            guard placeOnVirtualDisplay(surface, process: process) else { reportCandidate("virtual_display"); continue }
+            next[id] = surface
             reportCandidate("eligible_window_\(id)")
             let rect = window.frame
             catalogEntries.append(["app": ["value": app.id], "window": [
@@ -490,6 +533,19 @@ final class MacHostBackend {
         }
         ownedLaunches = ownedLaunches.filter { instance, owned in processes[owned.identity.pid]?.id == instance }
         return try? JSONSerialization.data(withJSONObject: catalogEntries)
+    }
+
+    private func placeOnVirtualDisplay(_ surface: Surface, process: NSRunningApplication) -> Bool {
+        guard virtualDisplay.enabled, let owned = ownedLaunches[surface.instance],
+              owned.identity == LaunchIdentity(process) else { return true }
+        guard connectedPeers.contains(owned.peer), canLaunch(owned.app, for: owned.peer),
+              let display = virtualDisplay.bounds else { return false }
+        guard var origin = HostVirtualDisplay.destination(for: surface.window.frame, on: display) else { return true }
+        let app = AXUIElementCreateApplication(surface.pid)
+        if let window = accessibilityWindow(surface, in: app), let value = AXValueCreate(.cgPoint, &origin) {
+            _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+        }
+        return false
     }
 
     private func capture(_ body: Data) async -> Data? {
@@ -583,7 +639,9 @@ final class MacHostBackend {
             guard Self.raiseAndConfirmFocus(raise: {
                 guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return false }
                 _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
-                _ = process.activate(options: [])
+                if !virtualDisplay.enabled || ownedLaunches[surface.instance] == nil {
+                    _ = process.activate(options: [])
+                }
                 return true
             }, focused: { isFocused(target, in: app) }) else { return unresolved("focus_not_confirmed") }
         }
