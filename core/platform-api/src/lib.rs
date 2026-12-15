@@ -57,8 +57,21 @@ impl std::fmt::Display for LocalInputActive {
 
 impl std::error::Error for LocalInputActive {}
 
+pub enum CaptureUpdate {
+    Frame(Image),
+    Unchanged,
+    Unavailable,
+}
+
 pub trait WindowCapture: Send + Sync {
     fn capture(&self, window: u64) -> Result<Option<Image>>;
+    fn capture_update(&self, window: u64, _refresh: bool) -> Result<CaptureUpdate> {
+        Ok(match self.capture(window)? {
+            Some(image) => CaptureUpdate::Frame(image),
+            None => CaptureUpdate::Unavailable,
+        })
+    }
+    fn stop_capture(&self, _window: u64) {}
     fn video_encoder(&self) -> Option<Arc<dyn HardwareEncoder>> {
         None
     }
