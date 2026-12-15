@@ -443,8 +443,12 @@ fn outbound_pairing_does_not_approve_inbound_pairing() -> anyhow::Result<()> {
                 "A must require local approval even if B already trusts A"
             );
 
+            let routes = CString::new(
+                json!({"direct": [a_address.to_str()?], "tailscale": "100.64.0.42:4242"})
+                    .to_string(),
+            )?;
             assert_eq!(
-                unsafe { sra_start_client(b, a_address.as_ptr(), a_peer.as_ptr()) },
+                unsafe { sra_start_client_network(b, a_peer.as_ptr(), routes.as_ptr(), false) },
                 0
             );
             let a_prompt = until(&a_events, "pairing")?;

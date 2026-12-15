@@ -888,7 +888,7 @@ unsafe fn start_client_address(
 fn start_client(
     handle: &SraHandle,
     host: DeviceId,
-    addresses: network::Addresses,
+    mut addresses: network::Addresses,
     trusted_only: bool,
     resume: Option<SessionId>,
 ) -> i32 {
@@ -899,10 +899,10 @@ fn start_client(
     if trusted_only && !handle.trust.knows_for(&host, Direction::Outbound) {
         return SRA_ERR_NOT_PAIRED;
     }
-    if let Some(tailscale) = addresses.tailscale
-        && (!trusted_only
-            || !matches!(tailscale.ip().octets(), [100, 64..=127, _, _])
-            || tailscale.port() == 0)
+    if !trusted_only {
+        addresses.tailscale = None;
+    } else if let Some(tailscale) = addresses.tailscale
+        && (!matches!(tailscale.ip().octets(), [100, 64..=127, _, _]) || tailscale.port() == 0)
     {
         return -1;
     }
