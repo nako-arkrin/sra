@@ -3,6 +3,26 @@ import XCTest
 @testable import SRA
 
 final class DockAppStackTests: XCTestCase {
+    func testPanelHeightFitsRowsAndCapsTheScrollingGrid() {
+        let available = CGSize(width: 1000, height: 700)
+        XCTAssertEqual(DockStackLayout.columns(width: 390), 4)
+        XCTAssertEqual(DockStackLayout.size(appCount: 0, available: available).height, 106)
+        XCTAssertEqual(DockStackLayout.size(appCount: 4, available: available).height, 140)
+        XCTAssertEqual(DockStackLayout.size(appCount: 5, available: available).height, 224)
+        XCTAssertEqual(DockStackLayout.size(appCount: 12, available: available).height, 308)
+        XCTAssertEqual(DockStackLayout.size(appCount: 13, available: available).height, 308)
+        let small = CGSize(width: 280, height: 180)
+        XCTAssertEqual(DockStackLayout.columns(width: small.width), 3)
+        XCTAssertEqual(DockStackLayout.size(appCount: 4, available: small), small)
+    }
+
+    func testMissingIconUsesLocalizedMonogramAndStableTint() {
+        XCTAssertEqual(DockAppPlaceholder.monogram(name: "  éditeur  "), "É")
+        XCTAssertEqual(DockAppPlaceholder.monogram(name: "备忘录"), "备")
+        XCTAssertEqual(DockAppPlaceholder.monogram(name: "  "), "?")
+        XCTAssertNotEqual(DockAppPlaceholder.tintIndex(id: "notes"), DockAppPlaceholder.tintIndex(id: "numbers"))
+    }
+
     func testQuitTargetOnlyUsesOwnedInstancesOfTheSelectedApp() {
         var instances = DockAppInstances()
         XCTAssertNil(instances.quitTarget(for: "editor"))
