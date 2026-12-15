@@ -498,6 +498,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
                 cancelComposition()
                 forwardedKeys.removeAll()
                 buttons = 0
+                setDropHighlight(false)
             }
         }
     }
@@ -516,6 +517,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         didSet { if oldValue != caret { updateCaretAnchor() } }
     }
     let onDropFiles: ((RemoteFileDrop) -> Void)?
+    var acceptsFileDrops: Bool { !reconnecting && onDropFiles != nil }
     private var buttons: UInt32 = 0
     private var lastClick: TimeInterval = 0
     var imageRect: CGRect {
@@ -766,13 +768,13 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard onDropFiles != nil, !droppedFilePaths(from: sender).isEmpty else { return [] }
+        guard acceptsFileDrops, !droppedFilePaths(from: sender).isEmpty else { return [] }
         setDropHighlight(true)
         return .copy
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard onDropFiles != nil, !droppedFilePaths(from: sender).isEmpty else { return [] }
+        guard acceptsFileDrops, !droppedFilePaths(from: sender).isEmpty else { return [] }
         return .copy
     }
 
@@ -786,12 +788,12 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         setDropHighlight(false)
-        guard let onDropFiles else { return false }
+        guard acceptsFileDrops else { return false }
         let paths = droppedFilePaths(from: sender)
         guard !paths.isEmpty else { return false }
         let point = convert(sender.draggingLocation, from: nil)
         let normalized = RemoteFileDrop.normalizedPoint(point, in: imageRect)
-        onDropFiles(RemoteFileDrop(window: WireID(value: id), paths: paths, x: normalized.x, y: normalized.y))
+        onDropFiles?(RemoteFileDrop(window: WireID(value: id), paths: paths, x: normalized.x, y: normalized.y))
         return true
     }
 }
