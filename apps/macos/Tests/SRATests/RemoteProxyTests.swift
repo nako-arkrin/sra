@@ -296,7 +296,8 @@ final class RemoteProxyTests: XCTestCase {
         _ = NSApplication.shared
         let surface = RemoteSurface(window: .init(value: 9), app: nil,
                                     title: "SIMULATED", bounds: .init(width: 500, height: 300))
-        let controller = RemoteWindow(surface: surface) { _ in }
+        var inputs: [RemoteInput] = []
+        let controller = RemoteWindow(surface: surface) { inputs.append($0) }
         let window = try XCTUnwrap(controller.window)
         XCTAssertEqual(window.title, surface.title)
         XCTAssertEqual(window.titleVisibility, .hidden)
@@ -311,20 +312,48 @@ final class RemoteProxyTests: XCTestCase {
         let controls = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteWindowControls }.first)
         let center = NSPoint(x: controls.frame.midX, y: controls.frame.maxY - 22)
         let edge = NSPoint(x: controls.frame.minX + 2, y: center.y)
-        func trackingEvent(_ type: NSEvent.EventType) throws -> NSEvent {
-            try XCTUnwrap(NSEvent.enterExitEvent(with: type, location: center, modifierFlags: [], timestamp: 0,
-                                                windowNumber: window.windowNumber, context: nil,
-                                                eventNumber: 0, trackingNumber: 0, userData: nil))
+        let top = NSPoint(x: center.x, y: controls.frame.maxY - 2)
+        let margin = NSPoint(x: center.x, y: controls.frame.maxY - 41)
+        let below = NSPoint(x: center.x, y: controls.frame.maxY - 45)
+        func trackingEvent(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+            let location = canvas.convert(point, to: nil)
+            if type == .mouseEntered || type == .mouseExited {
+                return try XCTUnwrap(NSEvent.enterExitEvent(with: type, location: location, modifierFlags: [], timestamp: 0,
+                                                           windowNumber: window.windowNumber, context: nil,
+                                                           eventNumber: 0, trackingNumber: 0, userData: nil))
+            }
+            return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 0,
+                                                    windowNumber: window.windowNumber, context: nil,
+                                                    eventNumber: 0, clickCount: 1, pressure: 0))
         }
 
         XCTAssertEqual(controls.frame.maxY, canvas.bounds.maxY)
         XCTAssertFalse(controls.isRevealed)
         XCTAssertNil(controls.hitTest(center))
-        controls.mouseEntered(with: try trackingEvent(.mouseEntered))
+        controls.mouseEntered(with: try trackingEvent(.mouseEntered, at: edge))
+        controls.mouseMoved(with: try trackingEvent(.mouseMoved, at: center))
+        XCTAssertFalse(controls.isRevealed)
+        let target = try XCTUnwrap(canvas.hitTest(canvas.convert(center, to: canvas.superview)))
+        XCTAssertTrue(target === canvas)
+        target.mouseDown(with: try trackingEvent(.leftMouseDown, at: center))
+        target.mouseUp(with: try trackingEvent(.leftMouseUp, at: center))
+        XCTAssertEqual(inputs.compactMap { $0.event.pointer?.buttons }, [1, 0])
+
+        controls.mouseMoved(with: try trackingEvent(.mouseMoved, at: top))
+        XCTAssertTrue(controls.isRevealed)
+        XCTAssertNil(controls.hitTest(top))
+        controls.mouseMoved(with: try trackingEvent(.mouseMoved, at: center))
         XCTAssertTrue(controls.isRevealed)
         XCTAssertNotNil(controls.hitTest(center))
         XCTAssertNil(controls.hitTest(edge))
-        controls.mouseExited(with: try trackingEvent(.mouseExited))
+        controls.mouseMoved(with: try trackingEvent(.mouseMoved, at: margin))
+        XCTAssertTrue(controls.isRevealed)
+        XCTAssertNil(controls.hitTest(margin))
+        controls.mouseMoved(with: try trackingEvent(.mouseMoved, at: below))
+        XCTAssertFalse(controls.isRevealed)
+        controls.mouseMoved(with: try trackingEvent(.mouseMoved, at: top))
+        XCTAssertTrue(controls.isRevealed)
+        controls.mouseExited(with: try trackingEvent(.mouseExited, at: top))
         XCTAssertFalse(controls.isRevealed)
         XCTAssertNil(controls.hitTest(center))
 
