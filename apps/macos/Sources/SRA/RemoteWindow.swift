@@ -893,43 +893,43 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         }
     }
 
+    private func pointerIsInImage(_ event: NSEvent) -> Bool {
+        imageRect.contains(convert(event.locationInWindow, from: nil))
+    }
+
     private func move(_ event: NSEvent, clickCount: UInt32? = nil) {
         let point = convert(event.locationInWindow, from: nil)
         let rect = imageRect
         guard rect.width > 0, rect.height > 0 else { return }
-        send(.init(pointer: .init(x: Double((point.x - rect.minX) / rect.width),
-                                  y: Double((rect.maxY - point.y) / rect.height), buttons: buttons,
+        let x = max(0, min(1, (point.x - rect.minX) / rect.width))
+        let y = max(0, min(1, (rect.maxY - point.y) / rect.height))
+        send(.init(pointer: .init(x: Double(x), y: Double(y), buttons: buttons,
                                   clickCount: clickCount)), source: event)
     }
 
-    override func mouseDown(with event: NSEvent) {
-        guard acceptsRemoteInteraction else { return }
+    private func press(_ event: NSEvent, button: UInt32) {
+        guard acceptsRemoteInteraction, pointerIsInImage(event) else { return }
         prepareMouseDown()
-        buttons |= 1
+        buttons |= button
         move(event, clickCount: UInt32(clamping: event.clickCount))
     }
-    override func mouseUp(with event: NSEvent) {
-        buttons &= ~1
-        guard acceptsRemoteInteraction else { return }
+
+    private func release(_ event: NSEvent, button: UInt32) {
+        guard buttons & button != 0 else { return }
+        buttons &= ~button
         move(event, clickCount: UInt32(clamping: event.clickCount))
         refreshTextContext()
     }
-    override func rightMouseDown(with event: NSEvent) {
-        guard acceptsRemoteInteraction else { return }
-        prepareMouseDown()
-        buttons |= 2
-        move(event, clickCount: UInt32(clamping: event.clickCount))
-    }
-    override func rightMouseUp(with event: NSEvent) {
-        buttons &= ~2
-        guard acceptsRemoteInteraction else { return }
-        move(event, clickCount: UInt32(clamping: event.clickCount))
-        refreshTextContext()
-    }
-    override func mouseDragged(with event: NSEvent) { move(event) }
-    override func rightMouseDragged(with event: NSEvent) { move(event) }
+
+    override func mouseDown(with event: NSEvent) { press(event, button: 1) }
+    override func mouseUp(with event: NSEvent) { release(event, button: 1) }
+    override func rightMouseDown(with event: NSEvent) { press(event, button: 2) }
+    override func rightMouseUp(with event: NSEvent) { release(event, button: 2) }
+    override func mouseDragged(with event: NSEvent) { if buttons & 1 != 0 { move(event) } }
+    override func rightMouseDragged(with event: NSEvent) { if buttons & 2 != 0 { move(event) } }
     override func mouseMoved(with event: NSEvent) { if event.timestamp - lastClick > 0.04 { lastClick = event.timestamp; move(event) } }
     override func scrollWheel(with event: NSEvent) {
+        guard pointerIsInImage(event) else { return }
         move(event)
         send(.init(scroll: .init(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY)), source: event)
     }
