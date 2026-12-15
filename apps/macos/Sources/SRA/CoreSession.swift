@@ -770,7 +770,7 @@ final class CoreSession: ObservableObject {
                 return
             }
             if let app = (state["app"] as? [String: String])?["value"] {
-                if canQuit { dockInstances.recordOwned(instance, app: app) }
+                dockInstances.record(instance, app: app, canQuit: canQuit)
                 if dockBackgroundApps.contains(app) { return }
             }
             let token = launchWatch.launched(instance)
@@ -1017,7 +1017,8 @@ final class CoreSession: ObservableObject {
         let currentGeneration = generation
         appClosePromptActive = true
         defer { appClosePromptActive = false }
-        let alert = RemoteAppClose.alert(message: message, canQuit: canQuit && instance != nil)
+        let alert = RemoteAppClose.alert(message: message,
+                                         canQuit: canQuit && instance.map(dockInstances.canQuit) == true)
         NSApp.activate()
         let response = alert.runModal()
         guard generation == currentGeneration, connected == host, !disconnecting, !reconnecting else { return }
@@ -1358,7 +1359,7 @@ final class CoreSession: ObservableObject {
             remoteInputPaused = false
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             reconnectSnapshot = nil
-            dockInstances = DockAppInstances()
+            dockInstances.invalidate()
             launchWatch = LaunchStageWatch()
             pendingWindows.removeAll()
             windowLatencyThrottles.removeAll()

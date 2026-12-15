@@ -17,6 +17,23 @@ final class DockAppStackTests: XCTestCase {
         XCTAssertEqual(instances.quitTarget(for: "notes"), 3)
     }
 
+    func testReconnectRequiresFreshHostOwnershipForQuit() {
+        var instances = DockAppInstances()
+        instances.record(10, app: "editor", canQuit: true)
+        instances.record(20, app: "notes", canQuit: true)
+        instances.invalidate()
+        XCTAssertNil(instances.quitTarget(for: "editor"))
+        XCTAssertFalse(instances.canQuit(20))
+
+        instances.record(.init(window: .init(value: 1), app: .init(value: "editor"), title: "",
+                               bounds: nil, instance: .init(value: 10), canQuit: true))
+        XCTAssertEqual(instances.quitTarget(for: "editor"), 10)
+        XCTAssertNil(instances.quitTarget(for: "notes"))
+        instances.record(.init(window: .init(value: 1), app: .init(value: "editor"), title: "",
+                               bounds: nil, instance: .init(value: 10), canQuit: false))
+        XCTAssertFalse(instances.canQuit(10))
+    }
+
     func testPlacementAnchorsToBottomDockAndClampsAtEdge() {
         let screen = CGRect(x: 1000, y: 0, width: 800, height: 700)
         let visible = CGRect(x: 1000, y: 64, width: 800, height: 608)

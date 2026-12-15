@@ -161,6 +161,7 @@ struct DetachedProxyWindows {
 @MainActor
 final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private let canvas: RemoteCanvas
+    private let reconnectBadge = RemoteReconnectBadge()
     private var surface: RemoteSurface
     var didClose: (() -> Void)?
     var requestClose: (() -> Void)?
@@ -203,6 +204,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             controls.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
             controls.heightAnchor.constraint(equalToConstant: 46)
         ])
+        canvas.addSubview(reconnectBadge)
+        NSLayoutConstraint.activate([
+            reconnectBadge.topAnchor.constraint(equalTo: controls.bottomAnchor),
+            reconnectBadge.centerXAnchor.constraint(equalTo: canvas.centerXAnchor)
+        ])
         window.acceptsMouseMovedEvents = true
         window.center()
         window.makeFirstResponder(canvas)
@@ -231,7 +237,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     func setReconnecting(_ reconnecting: Bool) {
-        window?.subtitle = reconnecting ? String(localized: "Reconnecting…") : ""
+        reconnectBadge.isHidden = !reconnecting
         if reconnecting {
             updateLatency(nil)
             canvas.caret = nil
@@ -271,7 +277,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
 
     var stageLatency: StageLatency? { canvas.stageLatency }
-    func updateLatency(_ latency: StageLatency?) { canvas.stageLatency = latency }
+    func updateLatency(_ latency: StageLatency?) { canvas.stageLatency = canvas.reconnecting ? nil : latency }
     func setLatencyOverlayVisible(_ visible: Bool) { canvas.showLatencyOverlay = visible }
 
     func display(_ data: Data, width: Int, height: Int) {
@@ -288,6 +294,35 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         canvas.layer?.contents = image
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
+}
+
+@MainActor
+final class RemoteReconnectBadge: NSVisualEffectView {
+    init() {
+        super.init(frame: .zero)
+        material = .hudWindow
+        blendingMode = .withinWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.masksToBounds = true
+        isHidden = true
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: String(localized: "Reconnecting…"))
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 @MainActor
