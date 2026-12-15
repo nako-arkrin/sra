@@ -3,6 +3,15 @@ import XCTest
 
 final class HostVirtualDisplayTests: XCTestCase {
     @MainActor
+    func testWindowIdentitySurvivesRescanningButDoesNotMatchAnotherInstance() {
+        let original = MacHostBackend.windowID(42, instance: 7)
+        XCTAssertNotNil(original)
+        XCTAssertEqual(MacHostBackend.windowID(42, instance: 7), original)
+        XCTAssertNotEqual(MacHostBackend.windowID(42, instance: 8), original)
+        XCTAssertNotEqual(MacHostBackend.windowID(43, instance: 7), original)
+    }
+
+    @MainActor
     func testDisconnectedOwnersWindowStaysAvailableWithoutMovingIt() {
         let bounds = CGRect(x: 1920, y: 0, width: 1920, height: 1080)
         let frame = CGRect(x: 50, y: 50, width: 800, height: 600)

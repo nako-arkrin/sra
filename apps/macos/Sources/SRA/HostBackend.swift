@@ -449,6 +449,11 @@ final class MacHostBackend {
         return nextID
     }
 
+    static func windowID(_ native: CGWindowID, instance: UInt64) -> UInt64? {
+        guard let instance = UInt32(exactly: instance) else { return nil }
+        return UInt64(instance) << 32 | UInt64(native)
+    }
+
     private func listWindows() async -> Data? {
         let now = ContinuousClock.now
         launchDiagnostics = launchDiagnostics.filter { $0.value.until > now }
@@ -479,7 +484,6 @@ final class MacHostBackend {
         }
         audioDisplays = content.displays
         let catalog = Dictionary(grouping: catalogApps ?? model.installed, by: \.bundleID)
-        let previous = Dictionary(uniqueKeysWithValues: windows.values.map { ($0.window.windowID, $0) })
         var next: [UInt64: Surface] = [:]
         var catalogEntries: [[String: Any]] = []
         for window in content.windows {
@@ -496,10 +500,8 @@ final class MacHostBackend {
                   candidates.contains(where: { $0.url == url }) else { reportCandidate("other_app"); continue }
             guard let app = candidates.first(where: { $0.url == url && model.policy.shares($0.id) }),
                   app.launchURL != nil else { reportCandidate("sharing_policy"); continue }
-            guard let instance = instanceID(for: process) else { reportCandidate("process_identity"); continue }
-            let id: UInt64
-            if let entry = previous[window.windowID], entry.instance == instance { id = entry.id }
-            else { nextID += 1; id = nextID }
+            guard let instance = instanceID(for: process),
+                  let id = Self.windowID(window.windowID, instance: instance) else { reportCandidate("process_identity"); continue }
             let surface = Surface(id: id, instance: instance, app: app, pid: owner.processID, window: window)
             guard placeOnVirtualDisplay(surface, process: process) else { reportCandidate("virtual_display"); continue }
             next[id] = surface
