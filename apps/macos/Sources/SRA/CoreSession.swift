@@ -95,6 +95,7 @@ final class CoreSession: ObservableObject {
     @Published private(set) var prompt: PairingPrompt?
     @Published private(set) var connected: String?
     @Published private(set) var connectionRoute: ConnectionRoute?
+    @Published private(set) var stageLatency: StageLatency?
     @Published private(set) var reconnecting = false
     @Published private(set) var deviceID: String?
     @Published private(set) var hostPort: UInt16?
@@ -125,7 +126,7 @@ final class CoreSession: ObservableObject {
         }
     }
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
-    private var pendingWindows: [UInt64: (surface: RemoteSurface, frame: RemoteFrameInbox.Frame?)] = [:]
+    private var pendingWindows: [UInt64: (surface: RemoteSurface, frame: RemoteFrameInbox.Frame?, latency: StageLatency?)] = [:]
     private var windowSurfaces: [UInt64: RemoteSurface] = [:]
     private var detachedWindows = DetachedProxyWindows()
     private var remoteWindows: [UInt64: String] = [:]
@@ -410,6 +411,7 @@ final class CoreSession: ObservableObject {
             return
         }
         disconnecting = true
+        stageLatency = nil
         stopRemoteAudio()
         if pauseAutomaticConnections { automaticHosts.enabled = false }
         if prompt?.host == false { answer(false) }
@@ -506,7 +508,7 @@ final class CoreSession: ObservableObject {
         let detached = detachedWindows.take(appID: app.id)
         if !detached.isEmpty {
             for surface in detached {
-                pendingWindows[surface.id] = (surface, nil)
+                pendingWindows[surface.id] = (surface, nil, nil)
                 sendRemoteCommand(["command": "restore", "window": surface.id])
             }
             return
@@ -629,7 +631,7 @@ final class CoreSession: ObservableObject {
            let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data),
            remoteWindows[surface.id] == nil, pendingWindows.count < 8 {
             windowSurfaces[surface.id] = surface
-            pendingWindows[surface.id] = (surface, nil)
+            pendingWindows[surface.id] = (surface, nil, nil)
         } else if let destroy = payload["WindowDestroy"] as? [String: Any],
                   let id = (destroy["window"] as? [String: NSNumber])?["value"]?.uint64Value {
             windowSurfaces.removeValue(forKey: id)
@@ -692,7 +694,7 @@ final class CoreSession: ObservableObject {
 
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
     private func openPendingWindow(_ id: UInt64) {
-        guard let (surface, pendingFrame) = pendingWindows[id], let frame = pendingFrame,
+        guard let (surface, pendingFrame, latency) = pendingWindows[id], let frame = pendingFrame,
               let app = activeApplications.first(where: { $0.id == surface.app?.value }) else { return }
         pendingWindows.removeValue(forKey: id)
         do {
@@ -715,7 +717,8 @@ final class CoreSession: ObservableObject {
             }
             remoteWindows[id] = app.id
             if let channel = proxies[app.id]?.proxy.channel {
-                channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext, paused: remoteInputPaused))
+                channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
+                                   paused: remoteInputPaused, latency: latency))
                 channel.display(frame, id: id)
                 activeProxyWindows.insert(id)
                 sendRemoteCommand(["command": "restore", "window": id])
@@ -784,6 +787,7 @@ final class CoreSession: ObservableObject {
     #endif
 
     private func closeRemoteWindows() {
+        stageLatency = nil
         stopRemoteAudio()
         remoteInputPaused = false
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
@@ -957,6 +961,19 @@ final class CoreSession: ObservableObject {
                     library.retainPaired((trust?.trustedIDs ?? []).subtracting([peer]))
                 }
             }
+        case "latency":
+            guard connected != nil, !disconnecting,
+                  let id = payload["window"] as? UInt64,
+                  let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let latency = try? JSONDecoder().decode(StageLatency.self, from: data) else { return }
+            if stageLatency != latency { stageLatency = latency }
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            if let app = remoteWindows[id] {
+                proxies[app]?.proxy.channel.send(.init(kind: .latency, id: id, latency: latency))
+            } else {
+                pendingWindows[id]?.latency = latency
+            }
+            #endif
         case "protocol":
             if connected != nil { applyFileEvent(payload) }
             if Self.experimentalRemoteWindows, connected != nil { applyWindowEvent(payload) }

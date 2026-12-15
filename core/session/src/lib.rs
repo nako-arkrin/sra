@@ -293,6 +293,15 @@ impl Client {
         self.connection.close(0u32.into(), b"client closed");
     }
 
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+
+    pub fn rtt_sampler(&self) -> impl Fn() -> Duration + use<> {
+        let connection = self.connection.clone();
+        move || connection.rtt()
+    }
+
     pub fn audio_receiver(&self) -> AudioReceiver {
         AudioReceiver(self.connection.clone())
     }
