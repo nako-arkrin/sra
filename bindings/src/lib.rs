@@ -40,6 +40,12 @@ pub type SraFrameCallback = Option<
 pub type SraAudioCallback =
     Option<extern "C" fn(context: *mut c_void, instance: u64, pcm: *const u8, length: usize)>;
 pub type SraReply = extern "C" fn(context: *mut c_void, bytes: *const u8, length: usize) -> i32;
+/// Host operation callback with UTF-8 JSON requests.
+/// `capture` receives `{"window":1,"refresh":false}` (u64 window ID, boolean refresh),
+/// not a bare window ID. With refresh true, return the latest frame even if already
+/// delivered, when available. Reply with no bytes for unavailable, one 0x00 byte for
+/// no new frame, or big-endian u32 width and height followed by packed RGBA8.
+/// `stop_capture` receives a bare u64 window ID and returns no bytes.
 pub type SraPlatformCallback = Option<
     extern "C" fn(
         context: *mut c_void,

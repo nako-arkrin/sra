@@ -1,0 +1,158 @@
+import ScreenCaptureKit
+import XCTest
+@testable import SRA
+
+@MainActor
+final class WindowCaptureTests: XCTestCase {
+    private let size = WindowCaptureSize(width: 2, height: 1)
+
+    func testCaptureRequestAcceptsDocumentedObjectAndLegacyWindowID() throws {
+        let decoder = JSONDecoder()
+        let current = try decoder.decode(WindowCaptureRequest.self, from: Data(#"{"window":7,"refresh":false}"#.utf8))
+        XCTAssertEqual(current.window, 7)
+        XCTAssertFalse(current.refresh)
+        XCTAssertFalse(current.legacy)
+        let legacy = try decoder.decode(WindowCaptureRequest.self, from: Data("7".utf8))
+        XCTAssertEqual(legacy.window, 7)
+        XCTAssertTrue(legacy.refresh)
+        XCTAssertTrue(legacy.legacy)
+    }
+
+    func testStreamKeepsNewestFrameAndSkipsIdleWithoutScreenshots() async {
+        let capture = Fixture()
+        let initial = await capture.poll(size)
+        XCTAssertEqual(initial, .unchanged)
+        await capture.source.waitForStart()
+        capture.source.output.receive(status: .complete, size: size) { Data([1]) }
+        capture.source.output.receive(status: .complete, size: size) { Data([2]) }
+        capture.source.output.receive(status: .idle, size: size) {
+            XCTFail("Idle frames must not read pixels")
+            return Data([3])
+        }
+        let newest = await capture.poll(size)
+        let idle = await capture.poll(size)
+        let refresh = await capture.poll(size, refresh: true)
+        XCTAssertEqual(newest, .frame(Data([2])))
+        XCTAssertEqual(idle, .unchanged)
+        XCTAssertEqual(refresh, newest)
+        XCTAssertEqual(capture.sourceCount, 1)
+        XCTAssertEqual(capture.screenshots, 0)
+    }
+
+    func testResizeUpdatesExistingStreamAndDropsOldSizeFrames() async {
+        let capture = Fixture()
+        _ = await capture.poll(size)
+        await capture.source.waitForStart()
+        capture.source.output.receive(status: .complete, size: size) { Data([1]) }
+        let resized = WindowCaptureSize(width: 3, height: 2)
+        let during = await capture.poll(resized)
+        XCTAssertEqual(during, .unchanged)
+        await capture.source.waitForResize()
+        capture.source.output.receive(status: .complete, size: size) { Data([1]) }
+        let old = await capture.poll(resized, refresh: true)
+        capture.source.output.receive(status: .complete, size: resized) { Data([2]) }
+        let new = await capture.poll(resized)
+        XCTAssertEqual(old, .unchanged)
+        XCTAssertEqual(new, .frame(Data([2])))
+        XCTAssertEqual(capture.source.resizes, [resized])
+        XCTAssertEqual(capture.sourceCount, 1)
+    }
+
+    func testStopOnWindowRemovalAndStopSharing() async {
+        let pool = WindowCapturePool()
+        let first = Fixture(pool: pool, window: 1)
+        let second = Fixture(pool: pool, window: 2)
+        _ = await first.poll(size)
+        _ = await second.poll(size)
+        await first.source.waitForStart()
+        await second.source.waitForStart()
+        pool.retain(windows: [2])
+        await first.source.waitForStop()
+        XCTAssertFalse(second.source.stopped)
+        pool.retain(windows: [])
+        await second.source.waitForStop()
+        XCTAssertTrue(first.source.stopped)
+        XCTAssertTrue(second.source.stopped)
+    }
+
+    func testStreamFailureStopsStreamAndFallsBackToScreenshot() async {
+        let capture = Fixture()
+        _ = await capture.poll(size)
+        await capture.source.waitForStart()
+        capture.source.failed = true
+        let fallback = await capture.poll(size)
+        XCTAssertEqual(fallback, .frame(Data([9])))
+        XCTAssertTrue(capture.source.stopped)
+        XCTAssertEqual(capture.screenshots, 1)
+        XCTAssertEqual(capture.sourceCount, 1)
+    }
+
+    func testPaddedBGRAConvertsToPackedRGBAWithDimensions() throws {
+        var pixelBuffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 2, 1, kCVPixelFormatType_32BGRA, nil, &pixelBuffer), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixelBuffer)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+        let pixels: [UInt8] = [10, 20, 30, 40, 50, 60, 70, 80]
+        pixels.withUnsafeBytes { CVPixelBufferGetBaseAddress(buffer)?.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        XCTAssertEqual(WindowStreamOutput.rgba(buffer, size: size),
+                       Data([0, 0, 0, 2, 0, 0, 0, 1, 30, 20, 10, 40, 70, 60, 50, 80]))
+    }
+
+    @MainActor
+    private final class Fixture {
+        let source = Source()
+        let pool: WindowCapturePool
+        let window: UInt64
+        var sourceCount = 0
+        var screenshots = 0
+
+        init(pool: WindowCapturePool? = nil, window: UInt64 = 1) {
+            self.pool = pool ?? WindowCapturePool()
+            self.window = window
+        }
+
+        func poll(_ size: WindowCaptureSize, refresh: Bool = false) async -> WindowCaptureFrame {
+            await pool.frame(window: window, size: size, refresh: refresh, makeSource: {
+                sourceCount += 1
+                return source
+            }, screenshot: {
+                screenshots += 1
+                return Data([9])
+            })
+        }
+    }
+
+    @MainActor
+    private final class Source: WindowFrameSource {
+        let output = WindowStreamOutput()
+        let started = XCTestExpectation(description: "started")
+        let resized = XCTestExpectation(description: "resized")
+        let finished = XCTestExpectation(description: "stopped")
+        var resizes: [WindowCaptureSize] = []
+        var stopped = false
+        var failed = false
+
+        func start(size: WindowCaptureSize) async throws {
+            output.expect(size)
+            started.fulfill()
+        }
+
+        func resize(to size: WindowCaptureSize) async throws {
+            output.expect(size)
+            resizes.append(size)
+            resized.fulfill()
+        }
+
+        func stop() async {
+            stopped = true
+            output.clear()
+            finished.fulfill()
+        }
+
+        func frame(refresh: Bool) -> WindowCaptureFrame { failed ? .failed : output.frame(refresh: refresh) }
+        func waitForStart() async { await XCTWaiter.fulfillment(of: [started], timeout: 2) }
+        func waitForResize() async { await XCTWaiter.fulfillment(of: [resized], timeout: 2) }
+        func waitForStop() async { await XCTWaiter.fulfillment(of: [finished], timeout: 2) }
+    }
+}
