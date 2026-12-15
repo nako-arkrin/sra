@@ -61,7 +61,7 @@ struct Launcher: View {
             if role.connects { clientLauncher } else { hostStatus }
         }
         .sheet(item: Binding(get: { core.prompt }, set: { value in
-            if value == nil { core.answer(false) }
+            if value == nil { core.cancelPairing() }
         })) { prompt in
             pairingSheet(prompt)
         }
@@ -383,7 +383,10 @@ struct Launcher: View {
                 .accessibilityHidden(true)
             Text("Pair with \(prompt.device)").font(.title2.bold())
                 .accessibilityAddTraits(.isHeader)
-            Text("Verify that the same code appears on both Macs before continuing.")
+            let instructions: LocalizedStringKey = prompt.host
+                ? "Verify that the same code appears on both Macs before continuing."
+                : "Check the code and approve pairing on the remote Mac."
+            Text(instructions)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Text(prompt.code)
@@ -394,11 +397,13 @@ struct Launcher: View {
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
             HStack {
-                Button("Cancel", role: .cancel) { core.answer(false) }
+                Button("Cancel", role: .cancel) { core.cancelPairing() }
                     .keyboardShortcut(.cancelAction)
-                Button(prompt.host ? "Approve Pairing" : "Codes Match") { core.answer(true) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(seconds == 0)
+                if prompt.host {
+                    Button("Approve Pairing") { core.answer(true) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(seconds == 0)
+                }
             }
         }
         .frame(width: 390)

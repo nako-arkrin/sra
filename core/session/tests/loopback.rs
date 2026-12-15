@@ -12,9 +12,13 @@ use sra_protocol::{
     InputEvent, Key, WindowId, WindowRef, input_event,
 };
 use sra_security::{AppAccessPolicy, Identity, PeerPolicy};
-use sra_session::{Approval, Client, Host, Trust};
+use sra_session::{Approval, Client, Host, PairingCode, Trust};
 
 const WAIT: Duration = Duration::from_secs(5);
+
+fn display_code(code: Arc<AtomicU32>) -> PairingCode {
+    Arc::new(move |_, value| code.store(value, Ordering::Relaxed))
+}
 
 fn approve(code: Arc<AtomicU32>) -> Approval {
     Arc::new(move |request| {
@@ -132,7 +136,7 @@ impl CatalogLoopback {
             host_id,
             &fixture.catalog_key,
             &fixture.catalog_trust,
-            approval.clone(),
+            Arc::new(|_, _| {}),
             None,
         )
         .await?;
@@ -149,7 +153,7 @@ impl CatalogLoopback {
             host_id,
             &fixture.interactive_key,
             &fixture.interactive_trust,
-            approval,
+            Arc::new(|_, _| {}),
             None,
         )
         .await?;
@@ -475,14 +479,14 @@ async fn scenario() -> Result<()> {
     );
     let client_code = Arc::new(AtomicU32::new(u32::MAX));
     let trust = Trust::default();
-    let approval = approve(client_code.clone());
+    let show_code = display_code(client_code.clone());
     let mut client = Client::connect(
         &endpoint,
         peer.address,
         peer.id,
         &client_key,
         &trust,
-        approval.clone(),
+        show_code.clone(),
         None,
     )
     .await?;
@@ -861,7 +865,7 @@ async fn scenario() -> Result<()> {
         peer.id,
         &client_key,
         &trust,
-        approval,
+        show_code,
         Some(session.clone()),
     )
     .await?;
@@ -988,7 +992,7 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
         host_key.id(),
         &client_key,
         &client_trust,
-        approve,
+        Arc::new(|_, _| {}),
         None,
         &[
             sra_protocol::Capability::Qoi,
@@ -1188,7 +1192,7 @@ async fn stream_resync_resends_full_frame_for_visible_window_only() -> Result<()
         host_id,
         &client_key,
         &Trust::default(),
-        approve(client_code),
+        display_code(client_code),
         None,
     )
     .await?;

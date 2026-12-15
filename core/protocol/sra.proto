@@ -19,6 +19,7 @@ message DevicePair {
   bytes commitment = 6;
   optional bool known = 7;
   bool known_only = 8;
+  bool host_approval_only = 9;
 }
 message SessionOpen { SessionId session = 1; }
 message SessionResume { SessionId session = 1; }

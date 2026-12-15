@@ -19,7 +19,9 @@ use sra_platform_api::{HostPlatform, MockPlatform};
 use sra_protocol::SessionId;
 use sra_relay::{Bridges, Relay};
 use sra_security::{DeviceId, Identity, PeerPolicy, SecurityError};
-use sra_session::{Approval, ApprovalRequest, Host, HostBusy, HostSessionPhase, NotPaired, Trust};
+use sra_session::{
+    Approval, ApprovalRequest, Host, HostBusy, HostSessionPhase, NotPaired, PairingFailure, Trust,
+};
 use tokio::{
     runtime::Runtime,
     sync::{oneshot, watch},
@@ -144,16 +146,29 @@ struct PendingApproval {
     reply: oneshot::Sender<bool>,
 }
 
-struct Pending(Arc<Approvals>, u64);
+struct Pending {
+    approvals: Arc<Approvals>,
+    token: u64,
+    callbacks: Callbacks,
+    generation: u64,
+}
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.0.pending.lock().unwrap().remove(&self.1);
+        let removed = self.approvals.pending.lock().unwrap().remove(&self.token);
+        if removed.is_some() {
+            self.callbacks.event(
+                "pairing_closed",
+                json!({
+                    "token": self.token, "host_generation": self.generation,
+                }),
+            );
+        }
     }
 }
 
 impl SraHandle {
-    fn approval(&self, role: &'static str, generation: u64) -> Approval {
+    fn host_approval(&self, generation: u64) -> Approval {
         let approvals = self.approval.clone();
         let callbacks = self.callbacks;
         Arc::new(move |request| {
@@ -173,9 +188,14 @@ impl SraHandle {
                     .lock()
                     .unwrap()
                     .insert(token, PendingApproval { request, reply: tx });
-                let _pending = Pending(approvals, token);
+                let _pending = Pending {
+                    approvals,
+                    token,
+                    callbacks,
+                    generation,
+                };
                 callbacks.event("pairing", json!({
-                    "token": token, "peer": hex::encode(peer), "code": format!("{:06}", code), "role": role,
+                    "token": token, "peer": hex::encode(peer), "code": format!("{:06}", code), "role": "host",
                     "host_generation": generation,
                 }));
                 rx.await.unwrap_or(false)
@@ -414,7 +434,7 @@ pub unsafe extern "C" fn sra_start_host(
         return -1;
     }
     let generation = handle.next_host.fetch_add(1, Ordering::Relaxed);
-    let approval = handle.approval("host", generation);
+    let approval = handle.host_approval(generation);
     let callbacks = handle.callbacks;
     let listener = endpoint.clone();
     let serving_host = host.clone();
@@ -473,6 +493,12 @@ pub unsafe extern "C" fn sra_start_host(
                             "busy"
                         } else if error.is::<NotPaired>() {
                             "unpaired"
+                        } else if let Some(reason) = error.downcast_ref::<PairingFailure>() {
+                            match reason {
+                                PairingFailure::Declined => "declined",
+                                PairingFailure::Expired => "expired",
+                                PairingFailure::Incompatible => "unavailable",
+                            }
                         } else if error.is::<tokio::time::error::Elapsed>() {
                             "timeout"
                         } else if matches!(error.downcast_ref::<SecurityError>(), Some(SecurityError::Io(_))) {
@@ -610,6 +636,9 @@ pub unsafe extern "C" fn sra_start_client(
 
 pub const SRA_ERR_NOT_PAIRED: i32 = -2;
 pub const SRA_ERR_HOST_BUSY: i32 = -3;
+pub const SRA_ERR_PAIRING_DECLINED: i32 = -4;
+pub const SRA_ERR_PAIRING_EXPIRED: i32 = -5;
+pub const SRA_ERR_PAIRING_INCOMPATIBLE: i32 = -6;
 
 /// Request a catalog from a paired host without changing the interactive client.
 /// Completion arrives as a `catalog` event carrying the peer and either apps or an error code.
@@ -869,7 +898,7 @@ fn start_client(
     let node = client::Node {
         identity: handle.identity.clone(),
         trust: handle.trust.clone(),
-        approval: (!trusted_only).then(|| handle.approval("client", 0)),
+        allow_pairing: !trusted_only,
         callbacks: Callbacks {
             audio: *handle.audio.lock().unwrap(),
             ..handle.callbacks
@@ -887,7 +916,13 @@ fn start_client(
             } else if error.is::<HostBusy>() {
                 Some(SRA_ERR_HOST_BUSY)
             } else {
-                None
+                error
+                    .downcast_ref::<PairingFailure>()
+                    .map(|reason| match reason {
+                        PairingFailure::Declined => SRA_ERR_PAIRING_DECLINED,
+                        PairingFailure::Expired => SRA_ERR_PAIRING_EXPIRED,
+                        PairingFailure::Incompatible => SRA_ERR_PAIRING_INCOMPATIBLE,
+                    })
             };
             if let Some(code) = code {
                 node.callbacks.event(
@@ -905,7 +940,7 @@ fn start_client(
     0
 }
 
-/// Approve only after the user matches both displayed six-digit codes.
+/// Respond to a Host pairing prompt. Approve only after the user matches both six-digit codes.
 ///
 /// # Safety
 /// Handle must be live.

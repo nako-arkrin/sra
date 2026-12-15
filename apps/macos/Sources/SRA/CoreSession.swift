@@ -6,12 +6,20 @@ import OSLog
 struct PairingPrompt: Identifiable {
     static let lifetime: Duration = .seconds(30)
 
-    let id: UInt64
+    enum ID: Hashable { case host(UInt64), client }
+
+    let id: ID
     let peer: String
     let device: String
     let code: String
-    let host: Bool
     let deadline: ContinuousClock.Instant
+
+    var hostToken: UInt64? {
+        if case .host(let token) = id { return token }
+        return nil
+    }
+
+    var host: Bool { hostToken != nil }
 
     func secondsRemaining(at now: ContinuousClock.Instant = .now) -> Int {
         guard now < deadline else { return 0 }
@@ -471,8 +479,8 @@ final class CoreSession: ObservableObject {
     }
 
     private func stopHost(_ handle: OpaquePointer) {
-        if let prompt, prompt.host { _ = sra_pair_approve(handle, prompt.id, false) }
-        for pending in promptQueue where pending.host { _ = sra_pair_approve(handle, pending.id, false) }
+        if let token = prompt?.hostToken { _ = sra_pair_approve(handle, token, false) }
+        for token in promptQueue.compactMap(\.hostToken) { _ = sra_pair_approve(handle, token, false) }
         promptQueue.removeAll { $0.host }
         if prompt?.host == true { prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst() }
         _ = sra_stop_host(handle)
@@ -524,23 +532,32 @@ final class CoreSession: ObservableObject {
         stageLatency = nil
         stopRemoteAudio()
         if pauseAutomaticConnections { automaticHosts.enabled = false }
-        if prompt?.host == false { answer(false) }
-        promptQueue.removeAll { !$0.host }
+        clearPairingPrompt(.client)
+    }
+
+    func cancelPairing() {
+        guard let prompt else { return }
+        if prompt.host {
+            answer(false)
+        } else {
+            StageDiagnostics.record(.client, .pairingDecision, .stopped)
+            disconnect(pauseAutomaticConnections: false)
+        }
     }
 
     func answer(_ approved: Bool) {
-        guard let handle, let prompt else { return }
+        guard let handle, let prompt, let token = prompt.hostToken else { return }
         guard prompt.secondsRemaining() > 0 else {
             expirePairingPrompts()
             return
         }
-        if approved && prompt.host {
+        if approved {
             approvedHostPeers[prompt.peer] = .now.advanced(by: PairingPrompt.lifetime)
             updateHostPolicy(for: prompt.peer)
         }
-        self.prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
-        let result = sra_pair_approve(handle, prompt.id, approved)
-        StageDiagnostics.record(prompt.host ? .host : .client, .pairingDecision, approved ? .accepted : .declined,
+        clearPairingPrompt(prompt.id)
+        let result = sra_pair_approve(handle, token, approved)
+        StageDiagnostics.record(.host, .pairingDecision, approved ? .accepted : .declined,
                                 code: Int(result))
         if result != 0 {
             approvedHostPeers.removeValue(forKey: prompt.peer)
@@ -548,24 +565,21 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    private func clearPairingPrompt(_ id: PairingPrompt.ID) {
+        promptQueue.removeAll { $0.id == id }
+        if prompt?.id == id { prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst() }
+    }
+
     private func expirePairingPrompts() {
-        guard let handle else { return }
         let now = ContinuousClock.now
-        promptQueue.removeAll { pending in
-            guard pending.secondsRemaining(at: now) == 0 else { return false }
-            _ = sra_pair_approve(handle, pending.id, false)
-            StageDiagnostics.record(pending.host ? .host : .client, .pairingDecision, .expired)
-            return true
+        let expiredHosts = ([prompt].compactMap { $0 } + promptQueue).filter {
+            $0.host && $0.secondsRemaining(at: now) == 0
         }
-        guard let prompt, prompt.secondsRemaining(at: now) == 0 else { return }
-        self.prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
-        if !prompt.host {
-            allowsPairing = false
-            manualConnection = false
+        for expired in expiredHosts {
+            clearPairingPrompt(expired.id)
+            StageDiagnostics.record(.host, .pairingDecision, .expired)
+            showPairingExpired()
         }
-        _ = sra_pair_approve(handle, prompt.id, false)
-        StageDiagnostics.record(prompt.host ? .host : .client, .pairingDecision, .expired)
-        showPairingExpired()
     }
 
     private func showPairingExpired() {
@@ -1377,22 +1391,32 @@ final class CoreSession: ObservableObject {
                 _ = sra_discover(handle, 1_500)
             }
         case "pairing":
-            guard let token = (payload["token"] as? NSNumber)?.uint64Value,
-                  let peer = payload["peer"] as? String, let code = payload["code"] as? String,
+            guard let peer = payload["peer"] as? String, let code = payload["code"] as? String,
                   let role = payload["role"] as? String else { return }
-            let host = role == "host"
-            StageDiagnostics.record(host ? .host : .client, .pairingRequested)
-            if !host && !allowsPairing && connecting == peer {
-                automaticHosts.manualHosts.insert(peer)
-            }
-            if (!host && (!allowsPairing || disconnecting)) || promptQueue.count >= 3 {
-                _ = sra_pair_approve(handle, token, false)
-                StageDiagnostics.record(host ? .host : .client, .pairingDecision, .blocked)
+            let id: PairingPrompt.ID
+            switch role {
+            case "host":
+                guard let token = (payload["token"] as? NSNumber)?.uint64Value else { return }
+                StageDiagnostics.record(.host, .pairingRequested)
+                guard promptQueue.count < 3 else {
+                    _ = sra_pair_approve(handle, token, false)
+                    StageDiagnostics.record(.host, .pairingDecision, .blocked)
+                    return
+                }
+                id = .host(token)
+            case "client":
+                guard allowsPairing, !disconnecting, connecting == peer else { return }
+                StageDiagnostics.record(.client, .pairingRequested)
+                id = .client
+            default:
                 return
             }
-            let request = PairingPrompt(id: token, peer: peer, device: displayName(peer), code: code, host: host,
+            let request = PairingPrompt(id: id, peer: peer, device: displayName(peer), code: code,
                                         deadline: .now.advanced(by: PairingPrompt.lifetime))
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
+        case "pairing_closed":
+            guard let token = (payload["token"] as? NSNumber)?.uint64Value else { return }
+            clearPairingPrompt(.host(token))
         case "connected":
             let resumed = payload["resumed"] as? Bool == true
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
@@ -1526,11 +1550,21 @@ final class CoreSession: ObservableObject {
             connectionRoute = nil
             resetConnectionAttempt()
         case "error":
-            let notPaired = payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED
-            let hostBusy = payload["code"] as? Int32 == SRA_ERR_HOST_BUSY
+            let code = payload["code"] as? Int32
+            let notPaired = code == SRA_ERR_NOT_PAIRED
+            let hostBusy = code == SRA_ERR_HOST_BUSY
+            let result: StageDiagnostics.Detail
+            switch code {
+            case SRA_ERR_NOT_PAIRED: result = .unpaired
+            case SRA_ERR_HOST_BUSY: result = .busy
+            case SRA_ERR_PAIRING_DECLINED: result = .declined
+            case SRA_ERR_PAIRING_EXPIRED: result = .expired
+            case SRA_ERR_PAIRING_INCOMPATIBLE: result = .unavailable
+            default: result = .failed
+            }
             if let start = connectStarted, connecting != nil {
                 let elapsed = start.duration(to: .now).components
-                StageDiagnostics.record(.client, .connectionError, notPaired ? .unpaired : hostBusy ? .busy : .failed,
+                StageDiagnostics.record(.client, .connectionError, result,
                                         elapsedMs: Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000))
             }
             if notPaired,
@@ -1542,14 +1576,16 @@ final class CoreSession: ObservableObject {
                 finishFailedTailscaleAttempt()
             }
             if manualConnection && !disconnecting {
-                if prompt?.host == false {
-                    prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
-                }
-                promptQueue.removeAll { !$0.host }
                 if notPaired {
                     error = String(localized: "This Mac is no longer paired. Forget it in Settings, then pair again.")
                 } else if hostBusy {
                     error = String(localized: "The Host is already sharing with another client. Try again after it disconnects.")
+                } else if code == SRA_ERR_PAIRING_DECLINED {
+                    error = String(localized: "The remote Mac declined pairing.")
+                } else if code == SRA_ERR_PAIRING_EXPIRED {
+                    showPairingExpired()
+                } else if code == SRA_ERR_PAIRING_INCOMPATIBLE {
+                    error = String(localized: "Update both Macs before pairing.")
                 } else {
                     error = envelope["data"] as? String ?? CoreError.failed.localizedDescription
                 }
@@ -1568,6 +1604,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func resetConnectionAttempt(keepReconnecting: Bool = false) {
+        clearPairingPrompt(.client)
         connecting = nil
         connectStarted = nil
         if !keepReconnecting { reconnecting = false }
