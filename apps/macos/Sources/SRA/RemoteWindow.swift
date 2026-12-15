@@ -175,12 +175,29 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let size = Self.contentSize(surface.bounds)
         canvas = RemoteCanvas(id: surface.id, localIME: localIME, onDropFiles: onDropFiles, deliver: deliver)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                              styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         super.init(window: window)
         window.delegate = self
         window.title = surface.title
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(button)?.isHidden = true
+        }
         window.contentView = canvas
+        let controls = RemoteWindowControls { [weak self] in
+            guard let self, let window = self.window, self.windowShouldClose(window) else { return }
+            window.close()
+        }
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        canvas.addSubview(controls)
+        NSLayoutConstraint.activate([
+            controls.topAnchor.constraint(equalTo: canvas.topAnchor),
+            controls.leadingAnchor.constraint(equalTo: canvas.leadingAnchor),
+            controls.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
+            controls.heightAnchor.constraint(equalToConstant: 46)
+        ])
         window.acceptsMouseMovedEvents = true
         window.center()
         window.makeFirstResponder(canvas)
@@ -242,6 +259,99 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         canvas.layer?.contents = image
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
+}
+
+@MainActor
+final class RemoteWindowControls: NSView {
+    private let capsule = NSVisualEffectView()
+    private var hoverArea: NSTrackingArea?
+    private(set) var isRevealed = false
+    private let requestClose: () -> Void
+
+    init(requestClose: @escaping () -> Void) {
+        self.requestClose = requestClose
+        super.init(frame: .zero)
+
+        capsule.material = .popover
+        capsule.blendingMode = .withinWindow
+        capsule.state = .active
+        capsule.wantsLayer = true
+        capsule.layer?.cornerRadius = 16
+        capsule.layer?.masksToBounds = true
+        capsule.alphaValue = 0
+        capsule.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(capsule)
+
+        let items = NSStackView(views: [
+            button("line.3.horizontal", String(localized: "Move Window"), nil),
+            button("minus", String(localized: "Minimize Window"), #selector(minimizeWindow)),
+            button("arrow.up.left.and.arrow.down.right", String(localized: "Zoom Window"), #selector(zoomWindow)),
+            button("xmark", String(localized: "Close Window"), #selector(closeWindow))
+        ])
+        items.spacing = 2
+        items.translatesAutoresizingMaskIntoConstraints = false
+        capsule.addSubview(items)
+        NSLayoutConstraint.activate([
+            capsule.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            capsule.centerXAnchor.constraint(equalTo: centerXAnchor),
+            capsule.heightAnchor.constraint(equalToConstant: 32),
+            items.centerYAnchor.constraint(equalTo: capsule.centerYAnchor),
+            items.leadingAnchor.constraint(equalTo: capsule.leadingAnchor, constant: 5),
+            items.trailingAnchor.constraint(equalTo: capsule.trailingAnchor, constant: -5)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func button(_ symbol: String, _ label: String, _ action: Selector?) -> NSView {
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium)) ?? NSImage()
+        let view: NSView
+        if let action {
+            let button = NSButton(image: image, target: self, action: action)
+            button.isBordered = false
+            button.setAccessibilityLabel(label)
+            view = button
+        } else {
+            view = NSImageView(image: image)
+        }
+        view.toolTip = label
+        view.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        view.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        return view
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { reveal(true) }
+    override func mouseExited(with event: NSEvent) { reveal(false) }
+
+    private func reveal(_ revealed: Bool) {
+        guard isRevealed != revealed else { return }
+        isRevealed = revealed
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.15
+            capsule.animator().alphaValue = revealed ? 1 : 0
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isRevealed, let superview, capsule.frame.contains(convert(point, from: superview)) else { return nil }
+        return (super.hitTest(point) as? NSButton) ?? self
+    }
+
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+
+    @objc private func minimizeWindow() { window?.miniaturize(nil) }
+    @objc private func zoomWindow() { window?.zoom(nil) }
+    @objc private func closeWindow() { requestClose() }
 }
 
 @MainActor
