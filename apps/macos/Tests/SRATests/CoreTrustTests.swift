@@ -12,6 +12,19 @@ final class CoreTrustTests: XCTestCase {
         XCTAssertThrowsError(try CoreTrust.peerIDs(Data("not a public key".utf8)))
     }
 
+    func testTrustDirectionFiltersPeerIDsAndPreservesLegacyEntries() throws {
+        let key = String(repeating: "00", count: 32)
+        let legacy = Data("\(key)\n".utf8)
+        let ids = try CoreTrust.peerIDs(legacy)
+        let directions: [(CoreTrust.Direction, CoreTrust.Direction)] = [(.inbound, .outbound), (.outbound, .inbound)]
+        for (direction, opposite) in directions {
+            let peers = Data("\(direction.rawValue)\(key)\n".utf8)
+            XCTAssertEqual(try CoreTrust.peerIDs(legacy, direction: direction), ids)
+            XCTAssertEqual(try CoreTrust.peerIDs(peers, direction: direction), ids)
+            XCTAssertTrue(try CoreTrust.peerIDs(peers, direction: opposite).isEmpty)
+        }
+    }
+
     func testSeedAndPeersPersistEncryptedWithPrivatePermissions() throws {
         try XCTSkipUnless(SecureEnclave.isAvailable)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -85,5 +98,9 @@ final class CoreTrustTests: XCTestCase {
         try reopened.savePeers(second)
         try reopened.saveEndpoint("192.0.2.20:4242", for: firstID, authenticatedPeer: firstID)
         XCTAssertEqual(try CoreTrust(profile: profile, root: root).lastEndpoints, [secondID: "192.0.2.30:4242"])
+        try reopened.savePeers(Data("in:".utf8) + second)
+        try reopened.saveEndpoint("192.0.2.30:4242", for: secondID, authenticatedPeer: secondID)
+        XCTAssertTrue(reopened.lastEndpoints.isEmpty)
+        XCTAssertTrue(try CoreTrust(profile: profile, root: root).lastEndpoints.isEmpty)
     }
 }

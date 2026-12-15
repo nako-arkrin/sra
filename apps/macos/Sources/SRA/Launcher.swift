@@ -119,8 +119,8 @@ struct Launcher: View {
                 }
             }
             Section("Paired Devices") {
-                if core.paired.isEmpty { Text("No paired devices").foregroundStyle(.secondary) }
-                ForEach(core.paired) { device in
+                if core.pairedClients.isEmpty { Text("No paired devices").foregroundStyle(.secondary) }
+                ForEach(core.pairedClients) { device in
                     Label(device.name, systemImage: "desktopcomputer")
                 }
             }

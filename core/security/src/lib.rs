@@ -147,9 +147,17 @@ pub fn sas(binding: &[u8; 32], client: (&[u8; 32], &Nonce), host: (&[u8; 32], &N
     u32::from_be_bytes(digest[..4].try_into().unwrap()) % 1_000_000
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+pub enum Direction {
+    Inbound = 1,
+    Outbound = 2,
+}
+
+const BOTH_DIRECTIONS: u8 = Direction::Inbound as u8 | Direction::Outbound as u8;
+
+#[derive(Clone, Default)]
 pub struct Allowlist {
-    peers: HashMap<DeviceId, [u8; 32]>,
+    peers: HashMap<DeviceId, ([u8; 32], u8)>,
 }
 
 impl Allowlist {
@@ -158,11 +166,36 @@ impl Allowlist {
     }
 
     pub fn approve(&mut self, public_key: [u8; 32]) {
-        self.peers.insert(device_id(&public_key), public_key);
+        self.grant(public_key, BOTH_DIRECTIONS);
+    }
+
+    pub fn approve_for(&mut self, public_key: [u8; 32], direction: Direction) {
+        self.grant(public_key, direction as u8);
+    }
+
+    fn grant(&mut self, public_key: [u8; 32], directions: u8) {
+        self.peers
+            .entry(device_id(&public_key))
+            .or_insert((public_key, 0))
+            .1 |= directions;
+    }
+
+    pub fn knows_for(&self, id: &DeviceId, direction: Direction) -> bool {
+        self.peers
+            .get(id)
+            .is_some_and(|(_, allowed)| allowed & direction as u8 != 0)
     }
 
     pub fn contains(&self, public_key: &[u8; 32]) -> bool {
-        self.peers.get(&device_id(public_key)) == Some(public_key)
+        self.peers
+            .get(&device_id(public_key))
+            .is_some_and(|(key, _)| key == public_key)
+    }
+
+    pub fn contains_for(&self, public_key: &[u8; 32], direction: Direction) -> bool {
+        self.peers
+            .get(&device_id(public_key))
+            .is_some_and(|(key, allowed)| key == public_key && allowed & direction as u8 != 0)
     }
 
     pub fn revoke(&mut self, id: &DeviceId) -> bool {
@@ -183,16 +216,34 @@ impl Allowlist {
     pub fn decode(text: &str) -> Result<Self, SecurityError> {
         let mut list = Self::default();
         for line in text.lines() {
+            let (line, directions) = if let Some(key) = line.strip_prefix("in:") {
+                (key, Direction::Inbound as u8)
+            } else if let Some(key) = line.strip_prefix("out:") {
+                (key, Direction::Outbound as u8)
+            } else {
+                (line, BOTH_DIRECTIONS)
+            };
             let mut key = [0; 32];
             hex::decode_to_slice(line, &mut key).map_err(|_| SecurityError::Allowlist)?;
             VerifyingKey::from_bytes(&key).map_err(|_| SecurityError::Allowlist)?;
-            list.approve(key);
+            list.grant(key, directions);
         }
         Ok(list)
     }
 
     pub fn encode(&self) -> String {
-        let mut entries: Vec<_> = self.peers.values().map(hex::encode).collect();
+        let mut entries: Vec<_> = self
+            .peers
+            .values()
+            .map(|(key, directions)| {
+                let prefix = match *directions {
+                    BOTH_DIRECTIONS => "",
+                    n if n == Direction::Inbound as u8 => "in:",
+                    _ => "out:",
+                };
+                format!("{prefix}{}", hex::encode(key))
+            })
+            .collect();
         entries.sort_unstable();
         entries.into_iter().map(|entry| entry + "\n").collect()
     }

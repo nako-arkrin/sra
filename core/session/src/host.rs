@@ -15,7 +15,7 @@ use sra_protocol::{
     FileTransferAction, FileTransferResult, RequestRejected, SessionId, SessionOpen, SessionReady,
     Stream, StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle, input_event,
 };
-use sra_security::{DeviceId, Identity, PeerPolicy};
+use sra_security::{DeviceId, Direction, Identity, PeerPolicy};
 use sra_transport::{Channels, Sender};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -339,7 +339,7 @@ impl Host {
         };
         self.platform.reset(runtime.input.reset());
         status(peer, false);
-        if self.trust.knows(&peer) {
+        if self.trust.knows_for(&peer, Direction::Inbound) {
             self.suspend(
                 peer,
                 Suspended {
@@ -373,7 +373,7 @@ impl Host {
     }
 
     async fn send_catalog(&self, peer: DeviceId, tx: &mut Sender) -> Result<()> {
-        ensure!(self.trust.knows(&peer), NotPaired);
+        ensure!(self.trust.knows_for(&peer, Direction::Inbound), NotPaired);
         let apps = self.platform.apps()?;
         let tailscale_address = self.listen_port.and_then(|port| {
             self.platform.tailscale_ipv4().map(|address| {
@@ -385,7 +385,7 @@ impl Host {
                     .unwrap_or_default()
             })
         });
-        ensure!(self.trust.knows(&peer), NotPaired);
+        ensure!(self.trust.knows_for(&peer, Direction::Inbound), NotPaired);
         let policy = self.policy(&peer);
         let apps = apps
             .into_iter()
@@ -605,7 +605,10 @@ impl Drop for Runtime<'_> {
 
 impl Runtime<'_> {
     fn policy(&self) -> Result<PeerPolicy> {
-        ensure!(self.host.trust.knows(&self.peer), "peer permission revoked");
+        ensure!(
+            self.host.trust.knows_for(&self.peer, Direction::Inbound),
+            "peer permission revoked"
+        );
         Ok(self.host.policy(&self.peer))
     }
 
@@ -999,7 +1002,7 @@ impl Runtime<'_> {
                     self.launched.get(&id.value).is_some_and(|launched| {
                         launched.quit_owned
                             && policy.apps.allows(&launched.app.value)
-                            && self.host.trust.knows(&self.peer)
+                            && self.host.trust.knows_for(&self.peer, Direction::Inbound)
                             && self
                                 .host
                                 .platform
@@ -1455,7 +1458,7 @@ impl Runtime<'_> {
             return;
         }
         let visible = !self.paused.contains(&window)
-            && self.host.trust.knows(&self.peer)
+            && self.host.trust.knows_for(&self.peer, Direction::Inbound)
             && self
                 .windows
                 .get(&window)
@@ -1786,7 +1789,11 @@ mod tests {
     ) -> Runtime<'a> {
         let identity = Identity::generate();
         host.trust
-            .attempt(identity.public_key(), host.trust.epoch())
+            .attempt(
+                identity.public_key(),
+                host.trust.epoch(),
+                Direction::Inbound,
+            )
             .unwrap()
             .0
             .finish()

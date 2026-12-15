@@ -18,7 +18,7 @@ use sra_graphics::VideoDecoder;
 use sra_platform_api::{HostPlatform, MockPlatform};
 use sra_protocol::SessionId;
 use sra_relay::{Bridges, Relay};
-use sra_security::{DeviceId, Identity, PeerPolicy, SecurityError};
+use sra_security::{DeviceId, Direction, Identity, PeerPolicy, SecurityError};
 use sra_session::{
     Approval, ApprovalRequest, Host, HostBusy, HostSessionPhase, NotPaired, PairingFailure, Trust,
 };
@@ -686,7 +686,7 @@ pub unsafe extern "C" fn sra_fetch_catalog(
     else {
         return -1;
     };
-    if !handle.trust.knows(&host) {
+    if !handle.trust.knows_for(&host, Direction::Outbound) {
         return SRA_ERR_NOT_PAIRED;
     }
     let identity = handle.identity.clone();
@@ -896,7 +896,7 @@ fn start_client(
     if current.as_ref().is_some_and(|sender| !sender.is_closed()) {
         return -1;
     }
-    if trusted_only && !handle.trust.knows(&host) {
+    if trusted_only && !handle.trust.knows_for(&host, Direction::Outbound) {
         return SRA_ERR_NOT_PAIRED;
     }
     if let Some(tailscale) = addresses.tailscale
@@ -1001,6 +1001,29 @@ pub unsafe extern "C" fn sra_peer_is_trusted(
     (unsafe { string(peer_hex) })
         .and_then(parse_id)
         .is_some_and(|peer| handle.trust.knows(&peer))
+}
+
+/// Check trust for this Mac receiving a connection (`inbound`) or initiating one.
+///
+/// # Safety
+/// Handle must be live and peer_hex a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_peer_is_trusted_for(
+    handle: *const SraHandle,
+    peer_hex: *const c_char,
+    inbound: bool,
+) -> bool {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    let direction = if inbound {
+        Direction::Inbound
+    } else {
+        Direction::Outbound
+    };
+    (unsafe { string(peer_hex) })
+        .and_then(parse_id)
+        .is_some_and(|peer| handle.trust.knows_for(&peer, direction))
 }
 
 /// # Safety

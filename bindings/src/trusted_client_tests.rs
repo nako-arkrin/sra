@@ -384,6 +384,87 @@ fn host_decline_and_timeout_leave_pairing_untrusted() -> anyhow::Result<()> {
 }
 
 #[test]
+fn outbound_pairing_does_not_approve_inbound_pairing() -> anyhow::Result<()> {
+    with_event_handle(|a, a_events| {
+        with_event_handle(|b, b_events| {
+            let start_host = |handle, events: &mpsc::Receiver<Value>| -> anyhow::Result<_> {
+                assert_eq!(
+                    unsafe {
+                        sra_start_host(handle, 0, c"Pairing".as_ptr(), None, std::ptr::null_mut())
+                    },
+                    0
+                );
+                let started = until(events, "host_started")?;
+                let address = CString::new(format!("127.0.0.1:{}", started["data"]["port"]))?;
+                let peer = CString::new(hex::encode(unsafe { (*handle).identity.id() }))?;
+                Ok((address, peer))
+            };
+            let (a_address, a_peer) = start_host(a, &a_events)?;
+            let (b_address, b_peer) = start_host(b, &b_events)?;
+            assert_eq!(
+                unsafe { sra_start_client(a, b_address.as_ptr(), b_peer.as_ptr()) },
+                0
+            );
+            let b_prompt = until(&b_events, "pairing")?;
+            let a_code = until(&a_events, "pairing")?;
+            assert_eq!(b_prompt["data"]["code"], a_code["data"]["code"]);
+            let b_token = b_prompt["data"]["token"].as_u64().unwrap();
+            assert_eq!(unsafe { sra_pair_approve(b, b_token, true) }, 0);
+            until(&a_events, "connected")?;
+
+            assert!(unsafe { sra_peer_is_trusted_for(a, b_peer.as_ptr(), false) });
+            assert!(!unsafe { sra_peer_is_trusted_for(a, b_peer.as_ptr(), true) });
+            assert!(unsafe { sra_peer_is_trusted_for(b, a_peer.as_ptr(), true) });
+            assert!(!unsafe { sra_peer_is_trusted_for(b, a_peer.as_ptr(), false) });
+            assert_eq!(
+                unsafe { sra_start_client_trusted(b, a_address.as_ptr(), a_peer.as_ptr()) },
+                SRA_ERR_NOT_PAIRED
+            );
+
+            let host = unsafe { &*a };
+            let client = unsafe { &*b };
+            let legacy_trust =
+                Trust::with_persistence(&hex::encode(host.identity.public_key()), |_| Ok(()))?;
+            let refused = client.runtime.block_on(async {
+                let endpoint = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
+                let result = sra_session::Client::connect_trusted(
+                    &endpoint,
+                    a_address.to_str()?.parse()?,
+                    host.identity.id(),
+                    &client.identity,
+                    &legacy_trust,
+                    None,
+                )
+                .await;
+                anyhow::Ok(result.err().is_some_and(|err| err.is::<NotPaired>()))
+            })?;
+            assert!(
+                refused,
+                "A must require local approval even if B already trusts A"
+            );
+
+            assert_eq!(
+                unsafe { sra_start_client(b, a_address.as_ptr(), a_peer.as_ptr()) },
+                0
+            );
+            let a_prompt = until(&a_events, "pairing")?;
+            let b_code = until(&b_events, "pairing")?;
+            assert_eq!(a_prompt["data"]["role"], "host");
+            assert_eq!(a_prompt["data"]["code"], b_code["data"]["code"]);
+            let a_token = a_prompt["data"]["token"].as_u64().unwrap();
+            assert_eq!(unsafe { sra_pair_approve(a, a_token, false) }, 0);
+            assert_eq!(
+                until(&b_events, "error")?["data"]["code"],
+                SRA_ERR_PAIRING_DECLINED
+            );
+            assert!(unsafe { sra_peer_is_trusted_for(a, b_peer.as_ptr(), false) });
+            assert!(!unsafe { sra_peer_is_trusted_for(a, b_peer.as_ptr(), true) });
+            Ok(())
+        })
+    })
+}
+
+#[test]
 fn stopping_host_releases_its_udp_port_with_a_live_connection() -> anyhow::Result<()> {
     with_event_handle(|handle, events| {
         let name = c"Port reuse test";

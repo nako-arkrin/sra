@@ -150,6 +150,12 @@ final class CoreSession: ObservableObject {
     var isHostStopping: Bool { pendingHostTeardowns > 0 }
     @Published private(set) var hostPeers: [RemoteDevice] = []
     @Published private(set) var paired: [RemoteDevice] = []
+    @Published private(set) var pairedClients: [RemoteDevice] = []
+    var pairedDevices: [RemoteDevice] {
+        let hosts = Set(paired.map(\.id))
+        return (paired + pairedClients.filter { !hosts.contains($0.id) })
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
     @Published private(set) var prompt: PairingPrompt?
     @Published private(set) var connected: String?
     @Published private(set) var connectionRoute: ConnectionRoute?
@@ -436,7 +442,7 @@ final class CoreSession: ObservableObject {
             self?.shareAppAudio == true
         }, virtualDisplayEnabled: Self.experimentalRemoteWindows && useVirtualDisplay, peerIsTrusted: { [weak self] peer in
             guard let self, self.generation == generation, let handle = self.handle else { return false }
-            return sra_peer_is_trusted(handle, peer)
+            return sra_peer_is_trusted_for(handle, peer, true)
         })
         let platform: SraPlatformCallback = { context, op, opSize, body, bodySize, reply, replyContext in
             guard let context, let op, let body, opSize <= 128,
@@ -611,7 +617,7 @@ final class CoreSession: ObservableObject {
 
     func updateHostPolicies() {
         approvedHostPeers = approvedHostPeers.filter { $0.value > .now }
-        for peer in Set(paired.map(\.id)).union(approvedHostPeers.keys) {
+        for peer in Set(pairedClients.map(\.id)).union(approvedHostPeers.keys) {
             updateHostPolicy(for: peer)
         }
     }
@@ -629,7 +635,7 @@ final class CoreSession: ObservableObject {
 
     private func refreshLibrary() {
         guard let handle else { return }
-        let trusted = trust?.trustedIDs ?? []
+        let trusted = trust?.trustedIDs(for: .outbound) ?? []
         let now = ContinuousClock.now
         for device in devices where trusted.contains(device.id) && allowsCatalog(for: device.id) {
             let peer = device.id
@@ -1303,7 +1309,7 @@ final class CoreSession: ObservableObject {
 
     func canRefreshConnection(to peer: String) -> Bool {
         guard let handle, role?.connects == true, !disconnecting, !reconnecting,
-              sra_peer_is_trusted(handle, peer) else { return false }
+              sra_peer_is_trusted_for(handle, peer, false) else { return false }
         if connected == peer { return true }
         return connected == nil && connecting == nil && catalogRequests[peer] == nil && hasManualRoute(to: peer)
     }
@@ -1422,7 +1428,7 @@ final class CoreSession: ObservableObject {
                         && networkAddresses(for: $0.id, manual: false, trustedOnly: true,
                                             tailscaleAvailable: tailscaleAvailable).hasPath(relay: nil)
                 }
-                if let known = automaticHosts.nextHost(in: nearby, trusted: trust?.trustedIDs ?? [],
+                if let known = automaticHosts.nextHost(in: nearby, trusted: trust?.trustedIDs(for: .outbound) ?? [],
                                                        remembered: remembered,
                                                        preferred: lastDisconnectedHost.flatMap {
                                                            let knownEndpoint = lastEndpoints[$0] != nil
@@ -1507,7 +1513,7 @@ final class CoreSession: ObservableObject {
         case "catalog":
             guard let peer = payload["peer"] as? String,
                   let device = catalogRequests.removeValue(forKey: peer),
-                  sra_peer_is_trusted(handle, peer) else { return }
+                  sra_peer_is_trusted_for(handle, peer, false) else { return }
             if let list = payload["list"] as? [String: Any], let apps = RemoteApp.catalog(from: list, device: device) {
                 rememberEndpoint(payload, for: device.id)
                 guard addresses[peer] != nil, allowsCatalog(for: peer) else {
@@ -1523,7 +1529,7 @@ final class CoreSession: ObservableObject {
                 if payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED {
                     automaticHosts.forget(peer)
                     tailscaleAddresses.forget(peer)
-                    library.retainPaired((trust?.trustedIDs ?? []).subtracting([peer]))
+                    library.retainPaired((trust?.trustedIDs(for: .outbound) ?? []).subtracting([peer]))
                 }
             }
         case "latency":
@@ -1547,7 +1553,7 @@ final class CoreSession: ObservableObject {
         case "protocol":
             if connected != nil { applyFileEvent(payload) }
             if Self.experimentalRemoteWindows, connected != nil { applyWindowEvent(payload) }
-            if let id = connected, !disconnecting, sra_peer_is_trusted(handle, id),
+            if let id = connected, !disconnecting, sra_peer_is_trusted_for(handle, id, false),
                let list = payload["AppList"] as? [String: Any],
                let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))) {
                 tailscaleAddresses.record(list["tailscale_address"] as? String, for: id, trusted: true)
@@ -1625,7 +1631,7 @@ final class CoreSession: ObservableObject {
                let peer = connecting ?? lastDisconnectedHost {
                 automaticHosts.forget(peer)
                 tailscaleAddresses.forget(peer)
-                library.retainPaired((trust?.trustedIDs ?? []).subtracting([peer]))
+                library.retainPaired((trust?.trustedIDs(for: .outbound) ?? []).subtracting([peer]))
             } else {
                 finishFailedTailscaleAttempt()
             }
@@ -1675,18 +1681,23 @@ final class CoreSession: ObservableObject {
     private func pollTrust() {
         guard let snapshot = trust?.peers, snapshot != publishedTrustSnapshot else { return }
         publishedTrustSnapshot = snapshot
-        publishPaired((try? CoreTrust.peerIDs(snapshot)) ?? [])
+        publishPaired((try? CoreTrust.peerIDs(snapshot, direction: .outbound)) ?? [],
+                      clients: (try? CoreTrust.peerIDs(snapshot, direction: .inbound)) ?? [])
     }
 
-    private func publishPaired(_ trusted: Set<String>) {
+    private func publishPaired(_ trusted: Set<String>, clients: Set<String>) {
         lastEndpoints = trust?.lastEndpoints ?? [:]
         tailscaleAddresses.retain(trusted)
         library.retainPaired(trusted)
         catalogRefresh = catalogRefresh.filter { trusted.contains($0.key) }
-        paired = trusted.map { RemoteDevice(id: $0, name: displayName($0)) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        func devices(for peers: Set<String>) -> [RemoteDevice] {
+            peers.map { RemoteDevice(id: $0, name: displayName($0)) }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        paired = devices(for: trusted)
+        pairedClients = devices(for: clients)
         updateHostPolicies()
-        for peer in paired { approvedHostPeers.removeValue(forKey: peer.id) }
+        for peer in clients { approvedHostPeers.removeValue(forKey: peer) }
     }
 
     private func rememberEndpoint(_ payload: [String: Any], for peer: String) {
@@ -1722,6 +1733,7 @@ final class CoreSession: ObservableObject {
         lastEndpoints = [:]
         publishedTrustSnapshot = nil
         paired = []
+        pairedClients = []
         prompt = nil
         promptQueue = []
         approvedHostPeers = [:]
