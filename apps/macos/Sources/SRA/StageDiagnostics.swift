@@ -50,6 +50,11 @@ struct LaunchStageWatch {
 
     func isWaiting(for window: UInt64) -> Bool { frames[window] != nil }
 
+    func reportFrameTimeout(window: UInt64, token: UUID, report: () -> Void) {
+        guard missingFrame(window: window, token: token) else { return }
+        report()
+    }
+
     mutating func keepFrameWaits(for windows: Set<UInt64>) {
         launches.removeAll()
         frames = frames.filter { windows.contains($0.key) }

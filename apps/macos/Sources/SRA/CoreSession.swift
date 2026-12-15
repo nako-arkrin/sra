@@ -952,10 +952,11 @@ final class CoreSession: ObservableObject {
             }
             try? await Task.sleep(for: LaunchStageWatch.firstFrameTimeoutRemainder)
             guard let self, self.generation == currentGeneration, !self.reconnecting,
-                  self.activeProxyWindows.contains(id),
-                  self.launchWatch.missingFrame(window: id, token: token) else { return }
-            StageDiagnostics.log.notice("client first_frame_timeout window=\(id, privacy: .public)")
-            self.error = String(localized: "A window was found, but no picture has arrived yet.")
+                  self.activeProxyWindows.contains(id) else { return }
+            self.launchWatch.reportFrameTimeout(window: id, token: token) {
+                StageDiagnostics.log.notice("client first_frame_timeout window=\(id, privacy: .public)")
+                self.error = String(localized: "A window was found, but no picture has arrived yet.")
+            }
         }
     }
 

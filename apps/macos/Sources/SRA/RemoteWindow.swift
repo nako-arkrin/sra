@@ -204,7 +204,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let size = Self.contentSize(surface.bounds, synchronized: requestResize != nil)
         self.requestResize = requestResize
         hostContentSize = size
-        canvas = RemoteCanvas(id: surface.id, localIME: localIME, onDropFiles: onDropFiles, deliver: deliver)
+        canvas = RemoteCanvas(id: surface.id, localIME: localIME, waitingForFrame: true,
+                              onDropFiles: onDropFiles, deliver: deliver)
         let style: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
         let screen = requestResize == nil ? nil : NSScreen.main ?? NSScreen.screens.first
         let initialSize: NSSize
@@ -217,7 +218,6 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
                               styleMask: style, backing: .buffered, defer: false, screen: screen)
         super.init(window: window)
-        canvas.setWaitingForFrame(true)
         window.delegate = self
         window.title = surface.title
         window.titleVisibility = .hidden
@@ -577,7 +577,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         String(localized: "Waiting for picture…", bundle: bundle)
     }
 
-    private(set) var isWaitingForFrame = false
+    private(set) var isWaitingForFrame: Bool
     var showsWaitingForFrame: Bool { !waitingLabel.isHidden }
     var acceptsRemoteInteraction: Bool { !isWaitingForFrame && !reconnecting }
 
@@ -671,9 +671,11 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
-    init(id: UInt64, localIME: Bool = false, onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
+    init(id: UInt64, localIME: Bool = false, waitingForFrame: Bool = false,
+         onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
          deliver: @escaping (RemoteInput) -> Void) {
         self.id = id
+        self.isWaitingForFrame = waitingForFrame
         self.deliver = deliver
         self.localIME = localIME
         self.onDropFiles = onDropFiles
@@ -692,7 +694,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         waitingLabel.isEditable = false
         waitingLabel.isSelectable = false
         waitingLabel.translatesAutoresizingMaskIntoConstraints = false
-        waitingLabel.isHidden = true
+        waitingLabel.isHidden = !waitingForFrame
         addSubview(waitingLabel, positioned: .below, relativeTo: composition)
         NSLayoutConstraint.activate([
             waitingLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
@@ -889,6 +891,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
     override func mouseUp(with event: NSEvent) {
         buttons &= ~1
+        guard acceptsRemoteInteraction else { return }
         move(event, clickCount: UInt32(clamping: event.clickCount))
         refreshTextContext()
     }
@@ -900,6 +903,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
     override func rightMouseUp(with event: NSEvent) {
         buttons &= ~2
+        guard acceptsRemoteInteraction else { return }
         move(event, clickCount: UInt32(clamping: event.clickCount))
         refreshTextContext()
     }
