@@ -6,14 +6,48 @@ final class DockAppStackTests: XCTestCase {
     func testPanelHeightFitsRowsAndCapsTheScrollingGrid() {
         let available = CGSize(width: 1000, height: 700)
         XCTAssertEqual(DockStackLayout.columns(width: 390), 4)
-        XCTAssertEqual(DockStackLayout.size(appCount: 0, available: available).height, 106)
-        XCTAssertEqual(DockStackLayout.size(appCount: 4, available: available).height, 140)
-        XCTAssertEqual(DockStackLayout.size(appCount: 5, available: available).height, 224)
-        XCTAssertEqual(DockStackLayout.size(appCount: 12, available: available).height, 308)
-        XCTAssertEqual(DockStackLayout.size(appCount: 13, available: available).height, 308)
+        XCTAssertEqual(DockStackLayout(appCount: 0).size(available: available).height, 106)
+        XCTAssertEqual(DockStackLayout(appCount: 4).size(available: available).height, 140)
+        XCTAssertEqual(DockStackLayout(appCount: 5).size(available: available).height, 224)
+        XCTAssertEqual(DockStackLayout(appCount: 12).size(available: available).height, 308)
+        XCTAssertEqual(DockStackLayout(appCount: 13).size(available: available).height, 308)
+        XCTAssertEqual(DockStackLayout(appCount: 4, browseOnly: true).size(available: available).height, 166)
         let small = CGSize(width: 280, height: 180)
         XCTAssertEqual(DockStackLayout.columns(width: small.width), 3)
-        XCTAssertEqual(DockStackLayout.size(appCount: 4, available: small), small)
+        XCTAssertEqual(DockStackLayout(appCount: 4).size(available: small), small)
+    }
+
+    func testSelectingAPairedHostShowsItsCatalogWithoutGivingItAppControls() {
+        let current = RemoteDevice(id: "current", name: "Desk")
+        let other = RemoteDevice(id: "other", name: "Studio")
+        let discovered = RemoteDevice(id: other.id, name: "Studio Mac")
+        let unpaired = RemoteDevice(id: "unknown", name: "Nearby Mac")
+        let currentApp = RemoteApp(id: "editor", name: "Notes", icon: nil, device: current)
+        let otherApp = RemoteApp(id: "editor", name: "TextEdit", icon: nil, device: other)
+        var library = RemoteAppLibrary()
+        library.replace([currentApp], for: current.id)
+        library.replace([otherApp], for: other.id)
+        library.markUnavailable(other.id)
+        library.replace([RemoteApp(id: "editor", name: "Hidden", icon: nil, device: unpaired)], for: unpaired.id)
+
+        func catalog(_ selection: String?, disconnecting: Bool = false) -> DockHostCatalog {
+            DockHostCatalog(selection: selection, paired: [other, current], discovered: [discovered, unpaired],
+                            current: current, activeApps: [currentApp], disconnecting: disconnecting, library: library)
+        }
+
+        let active = catalog(nil)
+        XCTAssertEqual(active.hosts, [current, discovered])
+        XCTAssertEqual(active.host, current)
+        XCTAssertEqual(active.apps, [currentApp])
+        XCTAssertTrue(active.canUseApps)
+
+        let browsing = catalog(other.id)
+        XCTAssertEqual(browsing.host, discovered)
+        XCTAssertEqual(browsing.apps, [otherApp])
+        XCTAssertFalse(browsing.canUseApps)
+        XCTAssertTrue(browsing.layout.browseOnly)
+        XCTAssertEqual(catalog(unpaired.id).host, current)
+        XCTAssertFalse(catalog(current.id, disconnecting: true).canUseApps)
     }
 
     func testMissingIconUsesLocalizedMonogramAndStableTint() {
