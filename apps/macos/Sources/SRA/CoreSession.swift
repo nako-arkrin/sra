@@ -42,10 +42,20 @@ struct AutomaticHostSelection {
     func nextHost(in devices: [RemoteDevice], trusted: Set<String>, remembered: [RemoteDevice] = [],
                   preferred: String? = nil, now: ContinuousClock.Instant = .now) -> RemoteDevice? {
         guard enabled else { return nil }
-        let candidates = (devices + remembered).filter {
-            trusted.contains($0.id) && !manualHosts.contains($0.id) && (retryAfter[$0.id].map { $0 <= now } ?? true)
+        func eligible(_ device: RemoteDevice) -> Bool {
+            trusted.contains(device.id) && !manualHosts.contains(device.id)
+                && (retryAfter[device.id].map { $0 <= now } ?? true)
         }
-        return candidates.first { $0.id == preferred } ?? candidates.first
+        let nearby = devices.filter(eligible)
+        let away = remembered.filter(eligible)
+        return nearby.first { $0.id == preferred } ?? away.first { $0.id == preferred }
+            ?? nearby.first ?? away.min { first, second in
+                switch (retryAfter[first.id], retryAfter[second.id]) {
+                case let (first?, second?): first < second
+                case (nil, _?): true
+                default: false
+                }
+            }
     }
 
     func allowsCatalog(for peer: String, disconnectedHost: String?) -> Bool {
@@ -188,6 +198,7 @@ final class CoreSession: ObservableObject {
     private var manualConnection = false
     private var allowsPairing = false
     private var pendingDirectAddress: (address: String, lan: String?, tailscale: String?)?
+    private var automaticTailscaleAttempt: String?
     private var resumableSessions: ResumableSessions {
         didSet {
             if oldValue != resumableSessions { defaults.set(resumableSessions.sessions, forKey: "resumableSessions") }
@@ -355,7 +366,7 @@ final class CoreSession: ObservableObject {
             guard let self, self.generation == generation, let handle = self.handle else { return false }
             return sra_peer_is_trusted(handle, peer)
         })
-        let result = sra_start_host(handle, 0, name, { context, op, opSize, body, bodySize, reply, replyContext in
+        let platform: SraPlatformCallback = { context, op, opSize, body, bodySize, reply, replyContext in
             guard let context, let op, let body, opSize <= 128,
                   !Thread.isMainThread else { return -1 }
             let eventContext = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
@@ -385,7 +396,12 @@ final class CoreSession: ObservableObject {
             if bytes.isEmpty { return 0 }
             guard let reply else { return -1 }
             return bytes.withUnsafeBytes { reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count)) }
-        }, context)
+        }
+        let preferredPort = UInt16(exactly: defaults.integer(forKey: "lastHostUDPPort")) ?? 0
+        var result = sra_start_host(handle, preferredPort, name, platform, context)
+        if result != 0 && preferredPort != 0 {
+            result = sra_start_host(handle, 0, name, platform, context)
+        }
         guard result == 0 else {
             hostBackend = nil
             error = CoreError.failed.localizedDescription
@@ -866,15 +882,26 @@ final class CoreSession: ObservableObject {
         pollTrust()
     }
 
+    func hasManualRoute(to peer: String) -> Bool {
+        let pairedPeer = paired.contains { $0.id == peer }
+        return networkAddresses(for: peer, manual: true, trustedOnly: pairedPeer).hasPath(relay: relay)
+    }
+
+    private func networkAddresses(for peer: String, manual: Bool, trustedOnly: Bool,
+                                  directAddress: String? = nil, tailscaleAvailable: Bool? = nil) -> NetworkAddresses {
+        let direct = directAddress ?? directAddresses[peer]
+        let tailscale = trustedOnly
+            ? tailscaleAddresses.endpoints[peer].flatMap { (tailscaleAvailable ?? (localTailscaleIPv4() != nil)) ? $0 : nil }
+            : nil
+        return NetworkAddresses(lan: addresses[peer], direct: direct.map { [$0] } ?? [],
+                                tailscale: tailscale, allowsFallback: manual)
+    }
+
     private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil,
                          tailscaleAvailable: Bool? = nil) {
-        let direct = directAddress ?? directAddresses[device.id]
         let trustedOnly = !manual || paired.contains { $0.id == device.id }
-        let tailscale = trustedOnly
-            ? tailscaleAddresses.endpoints[device.id].flatMap { (tailscaleAvailable ?? (localTailscaleIPv4() != nil)) ? $0 : nil }
-            : nil
-        let routes = NetworkAddresses(lan: addresses[device.id], direct: direct.map { [$0] } ?? [],
-                                      tailscale: tailscale, allowsFallback: manual)
+        let routes = networkAddresses(for: device.id, manual: manual, trustedOnly: trustedOnly,
+                                      directAddress: directAddress, tailscaleAvailable: tailscaleAvailable)
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
               connecting == nil, connected == nil, !disconnecting, catalogRequests[device.id] == nil else {
@@ -882,10 +909,11 @@ final class CoreSession: ObservableObject {
             return
         }
         let session = trustedOnly ? resumableSessions.session(for: device.id) : nil
-        if !manual && tailscale != nil { automaticHosts.triedTailscale(device.id) }
+        let automaticTailscale = !manual && routes.tailscale != nil
         let result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
         if result == 0 {
             connecting = device.id
+            automaticTailscaleAttempt = automaticTailscale ? device.id : nil
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
             allowsPairing = !trustedOnly
@@ -896,6 +924,8 @@ final class CoreSession: ObservableObject {
             if result == SRA_ERR_NOT_PAIRED {
                 automaticHosts.forget(device.id)
                 tailscaleAddresses.forget(device.id)
+            } else if automaticTailscale {
+                automaticHosts.triedTailscale(device.id)
             }
             if manual {
                 error = result == SRA_ERR_NOT_PAIRED
@@ -916,6 +946,7 @@ final class CoreSession: ObservableObject {
         case "host_started":
             hosting = true
             hostPort = (payload["port"] as? NSNumber)?.uint16Value
+            if let hostPort { defaults.set(Int(hostPort), forKey: "lastHostUDPPort") }
         case "host_peer":
             guard let peer = payload["peer"] as? String, let connected = payload["connected"] as? Bool else { return }
             hostPeers.removeAll { $0.id == peer }
@@ -1057,6 +1088,7 @@ final class CoreSession: ObservableObject {
             connectionRoute = nil
             reconnecting = true
         case "disconnected":
+            finishFailedTailscaleAttempt()
             closeRemoteWindows()
             filesAllowed = false
             fileTransferStatus = nil
@@ -1074,6 +1106,8 @@ final class CoreSession: ObservableObject {
                 automaticHosts.forget(peer)
                 tailscaleAddresses.forget(peer)
                 library.retainPaired((trust?.trustedIDs ?? []).subtracting([peer]))
+            } else {
+                finishFailedTailscaleAttempt()
             }
             if manualConnection && !disconnecting {
                 if prompt?.host == false {
@@ -1091,12 +1125,19 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    private func finishFailedTailscaleAttempt() {
+        if let peer = automaticTailscaleAttempt, !disconnecting {
+            automaticHosts.triedTailscale(peer)
+        }
+    }
+
     private func resetConnectionAttempt() {
         connecting = nil
         reconnecting = false
         manualConnection = false
         allowsPairing = false
         pendingDirectAddress = nil
+        automaticTailscaleAttempt = nil
     }
 
     func displayName(_ id: String) -> String {
