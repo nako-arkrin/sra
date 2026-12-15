@@ -482,6 +482,48 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testRevealedRemoteWindowControlsPassClicksThroughTransparentCorners() throws {
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 9), app: nil,
+                                    title: "SIMULATED", bounds: .init(width: 500, height: 300))
+        var inputs: [RemoteInput] = []
+        let controller = RemoteWindow(surface: surface) { inputs.append($0) }
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(window.contentView)
+        canvas.layoutSubtreeIfNeeded()
+        let controls = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteWindowControls }.first)
+        let capsule = try XCTUnwrap(controls.subviews.first as? NSVisualEffectView)
+        let stack = try XCTUnwrap(capsule.subviews.first as? NSStackView)
+        let close = try XCTUnwrap(stack.arrangedSubviews.last as? NSButton)
+
+        func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil),
+                                            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                            context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+        }
+
+        let revealPoint = NSPoint(x: controls.frame.midX, y: controls.frame.maxY - 2)
+        controls.mouseMoved(with: try mouseEvent(.mouseMoved, at: revealPoint))
+        XCTAssertTrue(controls.isRevealed)
+
+        let corner = capsule.convert(NSPoint(x: capsule.bounds.minX + 1, y: capsule.bounds.maxY - 1), to: canvas)
+        let remoteTarget = try XCTUnwrap(canvas.hitTest(canvas.convert(corner, to: canvas.superview)))
+        XCTAssertTrue(remoteTarget === canvas)
+        remoteTarget.mouseDown(with: try mouseEvent(.leftMouseDown, at: corner))
+        remoteTarget.mouseUp(with: try mouseEvent(.leftMouseUp, at: corner))
+        XCTAssertEqual(inputs.compactMap { $0.event.pointer?.buttons }, [1, 0])
+
+        let closeCenter = close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: canvas.superview)
+        let localTarget = try XCTUnwrap(canvas.hitTest(closeCenter) as? NSButton)
+        XCTAssertTrue(localTarget === close)
+        var requestedClose = false
+        controller.requestClose = { requestedClose = true }
+        localTarget.performClick(nil)
+        XCTAssertTrue(requestedClose)
+        XCTAssertEqual(inputs.compactMap { $0.event.pointer?.buttons }, [1, 0])
+    }
+
+    @MainActor
     func testSimulatedChannelRoundTripsFramesAndInput() async throws {
         let (a, b) = try ProxyChannel.pair()
         let parent = ProxyChannel(input: a, output: a)
