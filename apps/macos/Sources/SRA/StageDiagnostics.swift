@@ -23,6 +23,10 @@ struct LaunchStageWatch {
         return token
     }
 
+    mutating func cancel(instance: UInt64?) {
+        if let instance { launches.removeValue(forKey: instance) }
+    }
+
     mutating func found(window: UInt64, instance: UInt64?) -> UUID {
         if let instance { launches.removeValue(forKey: instance) }
         let token = UUID()

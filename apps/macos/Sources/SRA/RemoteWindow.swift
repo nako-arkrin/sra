@@ -151,8 +151,8 @@ struct DetachedProxyWindows {
     mutating func remove(_ id: UInt64) { surfaces.removeValue(forKey: id) }
     mutating func resize(_ id: UInt64, bounds: RemoteSurface.Bounds) { surfaces[id]?.bounds = bounds }
 
-    mutating func take(appID: String) -> [RemoteSurface] {
-        let matches = surfaces.values.filter { $0.app?.value == appID }
+    mutating func take(appID: String, instance: UInt64? = nil) -> [RemoteSurface] {
+        let matches = surfaces.values.filter { $0.app?.value == appID && (instance == nil || $0.instance?.value == instance) }
         for surface in matches { remove(surface.id) }
         return matches
     }
