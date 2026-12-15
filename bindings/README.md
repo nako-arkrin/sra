@@ -48,10 +48,13 @@ Requests use operation names below and JSON arguments. Call the provided sink sy
 | `activate`, `terminate` | app-instance ID | no response |
 | `is_running` | app-instance ID | boolean, independent of window count; an unavailable response is treated as still running |
 | `focus` | window ID | no response |
-| `capture` | window ID | no bytes for no image; otherwise two big-endian u32 values (width and height), then tightly packed RGBA8 |
+| `capture` | `{"window":1,"refresh":false}` (`window`: u64 ID; `refresh`: boolean). If `refresh` is true, return the latest frame even if already delivered, when available. | Empty for unavailable; a single byte `0x00` for no new frame; otherwise two big-endian u32 values (width and height), then tightly packed RGBA8. |
+| `stop_capture` | window ID (u64) | No bytes. Release any capture resources for that window. |
 | `input`, `reset_input` | input event, or keys/modifiers/buttons state to release | no response |
 | `read_clipboard` | null | ClipboardSync or null |
 | `audio` | `{"peer":"<device ID hex>","windows":[1,2]}` | Zero or more records of a little-endian uint64 app-instance ID followed by 960 PCM bytes. An empty window list stops capture. |
 | `write_clipboard` | ClipboardSync | no response |
+
+The current library sends the object form of `capture` only. When upgrading from a library that sent a bare window ID, update the callback alongside the library; a callback supporting both may treat the bare ID as `refresh: true`.
 
 Copy callback buffers before returning. Callbacks can arrive on background threads; dispatch UI work to the main actor. Do not block callbacks on user interaction. Keep all contexts alive until `sra_destroy` returns; do not destroy the handle inside a callback or race it with another operation. Return code `-1` is a synchronous argument/state error; asynchronous failures use an `error` event.

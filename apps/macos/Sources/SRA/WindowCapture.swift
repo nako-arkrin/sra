@@ -2,6 +2,27 @@ import Accelerate
 import CoreMedia
 import ScreenCaptureKit
 
+struct WindowCaptureRequest: Decodable {
+    let window: UInt64
+    let refresh: Bool
+    let legacy: Bool
+
+    private enum CodingKeys: CodingKey { case window, refresh }
+
+    init(from decoder: Decoder) throws {
+        if let window = try? decoder.singleValueContainer().decode(UInt64.self) {
+            self.window = window
+            refresh = true
+            legacy = true
+        } else {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            window = try values.decode(UInt64.self, forKey: .window)
+            refresh = try values.decode(Bool.self, forKey: .refresh)
+            legacy = false
+        }
+    }
+}
+
 struct WindowCaptureSize: Equatable {
     let width: Int
     let height: Int

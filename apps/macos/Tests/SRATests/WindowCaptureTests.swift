@@ -6,6 +6,18 @@ import XCTest
 final class WindowCaptureTests: XCTestCase {
     private let size = WindowCaptureSize(width: 2, height: 1)
 
+    func testCaptureRequestAcceptsDocumentedObjectAndLegacyWindowID() throws {
+        let decoder = JSONDecoder()
+        let current = try decoder.decode(WindowCaptureRequest.self, from: Data(#"{"window":7,"refresh":false}"#.utf8))
+        XCTAssertEqual(current.window, 7)
+        XCTAssertFalse(current.refresh)
+        XCTAssertFalse(current.legacy)
+        let legacy = try decoder.decode(WindowCaptureRequest.self, from: Data("7".utf8))
+        XCTAssertEqual(legacy.window, 7)
+        XCTAssertTrue(legacy.refresh)
+        XCTAssertTrue(legacy.legacy)
+    }
+
     func testStreamKeepsNewestFrameAndSkipsIdleWithoutScreenshots() async {
         let capture = Fixture()
         let initial = await capture.poll(size)
