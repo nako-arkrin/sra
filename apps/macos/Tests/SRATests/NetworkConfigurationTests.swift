@@ -182,6 +182,20 @@ final class NetworkConfigurationTests: XCTestCase {
         }
         XCTAssertTrue(portChanges.isEmpty, "The Host must not stop or bind a new port")
         XCTAssertTrue(connectionChanges.isEmpty, "The established direct connection must stay active")
+        let routeProfile = "SRATailscaleRoute-\(UUID())"
+        let routeDefaults = try XCTUnwrap(UserDefaults(suiteName: routeProfile))
+        defer { routeDefaults.removePersistentDomain(forName: routeProfile) }
+        routeDefaults.set([hostID: tailscale], forKey: "pairedTailscaleAddresses")
+        var localTailscale: String?
+        let routeSession = CoreSession(profile: clientProfile, name: "Offline Client", defaults: routeDefaults,
+                                       localTailscaleIPv4: { localTailscale })
+        defer { routeSession.start(role: nil, keepTrustWhenInactive: false) }
+        routeSession.start(role: nil, keepTrustWhenInactive: true)
+        XCTAssertTrue(routeSession.paired.contains { $0.id == hostID })
+        XCTAssertFalse(routeSession.hasManualRoute(to: hostID))
+        localTailscale = "100.64.0.43"
+        XCTAssertTrue(routeSession.hasManualRoute(to: hostID))
+
         client.forget(RemoteDevice(id: hostID, name: "Relay Test Host"))
         XCTAssertNil(client.tailscaleAddresses.endpoints[hostID])
         XCTAssertNil(CoreSession(profile: clientProfile, name: "Reloaded", defaults: clientDefaults)

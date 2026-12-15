@@ -858,15 +858,26 @@ final class CoreSession: ObservableObject {
         pollTrust()
     }
 
+    func hasManualRoute(to peer: String) -> Bool {
+        let pairedPeer = paired.contains { $0.id == peer }
+        return networkAddresses(for: peer, manual: true, trustedOnly: pairedPeer).hasPath(relay: relay)
+    }
+
+    private func networkAddresses(for peer: String, manual: Bool, trustedOnly: Bool,
+                                  directAddress: String? = nil, tailscaleAvailable: Bool? = nil) -> NetworkAddresses {
+        let direct = directAddress ?? directAddresses[peer]
+        let tailscale = trustedOnly
+            ? tailscaleAddresses.endpoints[peer].flatMap { (tailscaleAvailable ?? (localTailscaleIPv4() != nil)) ? $0 : nil }
+            : nil
+        return NetworkAddresses(lan: addresses[peer], direct: direct.map { [$0] } ?? [],
+                                tailscale: tailscale, allowsFallback: manual)
+    }
+
     private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil,
                          tailscaleAvailable: Bool? = nil) {
-        let direct = directAddress ?? directAddresses[device.id]
         let trustedOnly = !manual || paired.contains { $0.id == device.id }
-        let tailscale = trustedOnly
-            ? tailscaleAddresses.endpoints[device.id].flatMap { (tailscaleAvailable ?? (localTailscaleIPv4() != nil)) ? $0 : nil }
-            : nil
-        let routes = NetworkAddresses(lan: addresses[device.id], direct: direct.map { [$0] } ?? [],
-                                      tailscale: tailscale, allowsFallback: manual)
+        let routes = networkAddresses(for: device.id, manual: manual, trustedOnly: trustedOnly,
+                                      directAddress: directAddress, tailscaleAvailable: tailscaleAvailable)
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
               connecting == nil, connected == nil, !disconnecting, catalogRequests[device.id] == nil else {
@@ -874,7 +885,7 @@ final class CoreSession: ObservableObject {
             return
         }
         let session = trustedOnly ? resumableSessions.session(for: device.id) : nil
-        let automaticTailscale = !manual && tailscale != nil
+        let automaticTailscale = !manual && routes.tailscale != nil
         let result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
         if result == 0 {
             connecting = device.id
