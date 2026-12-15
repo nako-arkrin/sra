@@ -1296,29 +1296,32 @@ final class CoreSession: ObservableObject {
         pollTrust()
     }
 
-    func hasManualRoute(to peer: String) -> Bool {
+    func hasManualRoute(to peer: String, allowsLocalNetwork: Bool = true) -> Bool {
         let pairedPeer = paired.contains { $0.id == peer }
-        return networkAddresses(for: peer, manual: true, trustedOnly: pairedPeer).hasPath(relay: relay)
+        return networkAddresses(for: peer, manual: true, trustedOnly: pairedPeer,
+                                allowsLocalNetwork: allowsLocalNetwork).hasPath(relay: relay)
     }
 
-    func canRefreshConnection(to peer: String) -> Bool {
+    func canRefreshConnection(to peer: String, allowsLocalNetwork: Bool = true) -> Bool {
         guard let handle, role?.connects == true, !disconnecting, !reconnecting,
               sra_peer_is_trusted(handle, peer) else { return false }
         if connected == peer { return true }
-        return connected == nil && connecting == nil && catalogRequests[peer] == nil && hasManualRoute(to: peer)
+        return connected == nil && connecting == nil && catalogRequests[peer] == nil
+            && hasManualRoute(to: peer, allowsLocalNetwork: allowsLocalNetwork)
     }
 
-    func refreshConnection(to device: RemoteDevice) {
-        guard canRefreshConnection(to: device.id) else { return }
+    func refreshConnection(to device: RemoteDevice, allowsLocalNetwork: Bool = true) {
+        guard canRefreshConnection(to: device.id, allowsLocalNetwork: allowsLocalNetwork) else { return }
         if connected == device.id {
             requestCatalog()
         } else {
-            connect(device, manual: true, requirePaired: true)
+            connect(device, manual: true, requirePaired: true, allowsLocalNetwork: allowsLocalNetwork)
         }
     }
 
     private func networkAddresses(for peer: String, manual: Bool, trustedOnly: Bool,
-                                  directAddress: String? = nil, tailscaleAvailable: Bool? = nil) -> NetworkAddresses {
+                                  directAddress: String? = nil, tailscaleAvailable: Bool? = nil,
+                                  allowsLocalNetwork: Bool = true) -> NetworkAddresses {
         let direct = directAddress ?? directAddresses[peer]
         let hasTailscale = { tailscaleAvailable ?? (self.localTailscaleIPv4() != nil) }
         let tailscale = trustedOnly
@@ -1328,14 +1331,16 @@ final class CoreSession: ObservableObject {
             ? lastEndpoints[peer].flatMap { Tailscale.endpoint($0) == nil || hasTailscale() ? $0 : nil }
             : nil
         return NetworkAddresses(lan: addresses[peer], direct: direct.map { [$0] } ?? [],
-                                tailscale: tailscale, allowsFallback: manual, remembered: remembered)
+                                tailscale: tailscale, allowsFallback: manual, remembered: remembered,
+                                allowsLocalNetwork: allowsLocalNetwork)
     }
 
     private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil,
-                         tailscaleAvailable: Bool? = nil, requirePaired: Bool = false) {
+                         tailscaleAvailable: Bool? = nil, requirePaired: Bool = false, allowsLocalNetwork: Bool = true) {
         let trustedOnly = requirePaired || !manual || paired.contains { $0.id == device.id }
         let routes = networkAddresses(for: device.id, manual: manual, trustedOnly: trustedOnly,
-                                      directAddress: directAddress, tailscaleAvailable: tailscaleAvailable)
+                                      directAddress: directAddress, tailscaleAvailable: tailscaleAvailable,
+                                      allowsLocalNetwork: allowsLocalNetwork)
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
               connecting == nil, connected == nil, !disconnecting, catalogRequests[device.id] == nil else {
