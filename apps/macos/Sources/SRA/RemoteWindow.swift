@@ -217,6 +217,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
                               styleMask: style, backing: .buffered, defer: false, screen: screen)
         super.init(window: window)
+        canvas.setWaitingForFrame(true)
         window.delegate = self
         window.title = surface.title
         window.titleVisibility = .hidden
@@ -348,7 +349,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if requestResize != nil { applyHostSize() }
     }
     func windowWillStartLiveResize(_ notification: Notification) {
-        guard requestResize != nil, !canvas.reconnecting else { return }
+        guard requestResize != nil, canvas.acceptsRemoteInteraction else { return }
         liveResizeStart = LiveResize(clientSize: canvas.bounds.size, hostSize: hostContentSize, scale: displayScale)
         lastResizeRequest = nil
     }
@@ -389,6 +390,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     func updateLatency(_ latency: StageLatency?) { canvas.stageLatency = canvas.reconnecting ? nil : latency }
     func setLatencyOverlayVisible(_ visible: Bool) { canvas.showLatencyOverlay = visible }
 
+    var isWaitingForFrame: Bool { canvas.isWaitingForFrame }
+    var acceptsRemoteInteraction: Bool { canvas.acceptsRemoteInteraction }
+
     func display(_ data: Data, width: Int, height: Int) {
         guard width > 0, height > 0, width <= 4096, height <= 2160,
               data.count == width * height * 4,
@@ -415,6 +419,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         }
         pendingImage = nil
         canvas.layer?.contents = image
+        let wasWaiting = canvas.isWaitingForFrame
+        canvas.setWaitingForFrame(false)
+        if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
 }
@@ -553,12 +560,31 @@ final class RemoteWindowControls: NSView {
 }
 
 @MainActor
+private final class WaitingFrameLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
 final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let id: UInt64
     let deliver: (RemoteInput) -> Void
     var localIME: Bool
     private let composition = NSTextField(labelWithString: "")
+    private let waitingLabel = WaitingFrameLabel(labelWithString: "")
     private var latencyHUD: StageLatencyHUD?
+
+    static func waitingForFrameText(bundle: Bundle = .main) -> String {
+        String(localized: "Waiting for picture…", bundle: bundle)
+    }
+
+    private(set) var isWaitingForFrame = false
+    var showsWaitingForFrame: Bool { !waitingLabel.isHidden }
+    var acceptsRemoteInteraction: Bool { !isWaitingForFrame && !reconnecting }
+
+    func setWaitingForFrame(_ waiting: Bool) {
+        isWaitingForFrame = waiting
+        waitingLabel.isHidden = !waiting || reconnecting
+    }
     var stageLatency: StageLatency? {
         didSet {
             if stageLatency != oldValue { refreshLatencyHUD() }
@@ -603,6 +629,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var requestTextContext: ((String) -> Void)?
     var reconnecting = false {
         didSet {
+            waitingLabel.isHidden = !isWaitingForFrame || reconnecting
             if reconnecting {
                 discardHeldKeys()
                 cancelComposition()
@@ -627,7 +654,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         didSet { if oldValue != caret { updateCaretAnchor() } }
     }
     let onDropFiles: ((RemoteFileDrop) -> Void)?
-    var acceptsFileDrops: Bool { !reconnecting && onDropFiles != nil }
+    var acceptsFileDrops: Bool { acceptsRemoteInteraction && onDropFiles != nil }
     private var buttons: UInt32 = 0
     private var lastClick: TimeInterval = 0
     var imageRect: CGRect {
@@ -658,6 +685,21 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         composition.backgroundColor = .textBackgroundColor
         composition.isHidden = true
         addSubview(composition)
+        waitingLabel.stringValue = Self.waitingForFrameText()
+        waitingLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        waitingLabel.textColor = .secondaryLabelColor
+        waitingLabel.alignment = .center
+        waitingLabel.isEditable = false
+        waitingLabel.isSelectable = false
+        waitingLabel.translatesAutoresizingMaskIntoConstraints = false
+        waitingLabel.isHidden = true
+        addSubview(waitingLabel, positioned: .below, relativeTo: composition)
+        NSLayoutConstraint.activate([
+            waitingLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            waitingLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            waitingLabel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
+            waitingLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+        ])
         registerForDraggedTypes([.fileURL])
     }
 
@@ -666,7 +708,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func send(_ event: RemoteInput.Event, source: NSEvent) {
-        guard !reconnecting else { return }
+        guard acceptsRemoteInteraction else { return }
         deliver(RemoteInput(window: WireID(value: id), modifiers: RemoteInput.modifiers(source.modifierFlags), event: event))
     }
 
@@ -687,7 +729,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func keyUp(with event: NSEvent) { route(event, as: .up) }
 
     private func route(_ event: NSEvent, as route: KeyRoute) {
-        guard !reconnecting else { return }
+        guard acceptsRemoteInteraction else { return }
         if let request = pendingTextContext {
             if heldKeys.count < 64 {
                 heldKeys.append((event, route))
@@ -711,7 +753,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     func refreshTextContext() {
-        guard localIME, !inputPaused, !reconnecting, let requestTextContext else { return }
+        guard localIME, !inputPaused, acceptsRemoteInteraction, let requestTextContext else { return }
         let request = UUID().uuidString
         pendingTextContext = request
         requestTextContext(request)
@@ -763,14 +805,14 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     func insertText(_ string: Any, replacementRange: NSRange) {
         let text = (string as? NSAttributedString)?.string ?? string as? String ?? ""
         unmarkText()
-        guard localIME, editableText, !inputPaused, !reconnecting, !discardingComposition, !text.isEmpty,
+        guard localIME, editableText, !inputPaused, acceptsRemoteInteraction, !discardingComposition, !text.isEmpty,
               text.utf8.count <= 4096 else { return }
         let code = (interpretedEvent?.keyCode).flatMap { $0 <= 0x7f ? $0 : nil }
         deliver(RemoteInput(window: WireID(value: id), modifiers: 0, event: .init(textInsert: .init(text: text, macKeyCode: code))))
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        guard localIME, editableText, !inputPaused, !reconnecting else { return }
+        guard localIME, editableText, !inputPaused, acceptsRemoteInteraction else { return }
         marked = (string as? NSAttributedString) ?? NSAttributedString(string: string as? String ?? "")
         selection = selectedRange
         composition.attributedStringValue = marked
@@ -840,7 +882,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !reconnecting else { return }
+        guard acceptsRemoteInteraction else { return }
         prepareMouseDown()
         buttons |= 1
         move(event, clickCount: UInt32(clamping: event.clickCount))
@@ -851,7 +893,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         refreshTextContext()
     }
     override func rightMouseDown(with event: NSEvent) {
-        guard !reconnecting else { return }
+        guard acceptsRemoteInteraction else { return }
         prepareMouseDown()
         buttons |= 2
         move(event, clickCount: UInt32(clamping: event.clickCount))

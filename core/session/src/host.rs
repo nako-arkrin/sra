@@ -1040,7 +1040,14 @@ impl Runtime<'_> {
             Body::StreamResync(stream) => {
                 if let (Some(window), Some(stream)) = (stream.window, stream.stream)
                     && window.value == stream.value
+                    && self
+                        .windows
+                        .get(&window.value)
+                        .is_some_and(|entry| self.visible(entry, &policy))
                 {
+                    self.host
+                        .platform
+                        .window_stage("stream_resync_requested", window.value);
                     self.resync_capture(window.value);
                 }
             }

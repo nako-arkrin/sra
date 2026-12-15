@@ -89,7 +89,7 @@ final class MacHostBackend {
 
         init?(_ process: NSRunningApplication) {
             guard !process.isTerminated, let bundle = process.bundleIdentifier,
-                  let path = process.bundleURL?.resolvingSymlinksInPath(),
+                  let path = process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL,
                   let launchedAt = process.launchDate else { return nil }
             self.init(pid: process.processIdentifier, bundle: bundle, path: path, launchedAt: launchedAt)
         }
@@ -318,7 +318,7 @@ final class MacHostBackend {
         let pid = process.processIdentifier
         StageDiagnostics.log.notice("host app_launched pid=\(pid, privacy: .public) bundle=\(app.bundleID, privacy: .public)")
         guard !existing.contains(pid), process.bundleIdentifier == app.bundleID,
-              process.bundleURL?.resolvingSymlinksInPath() == url,
+              process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == url,
               let instance = instanceID(for: process) else {
             StageDiagnostics.log.notice("host launch_identity_rejected pid=\(pid, privacy: .public)")
             return nil
@@ -400,7 +400,7 @@ final class MacHostBackend {
 
         guard let process,
               process.bundleIdentifier == app.bundleID,
-              process.bundleURL?.resolvingSymlinksInPath() == appURL,
+              process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == appURL,
               let instance = instanceID(for: process) else { return nil }
         let isNewInstance = !existing.contains(process.processIdentifier)
         if placementEpoch != nil && !isNewInstance { return nil }
@@ -460,6 +460,13 @@ final class MacHostBackend {
         return UInt64(instance) << 32 | UInt64(native)
     }
 
+    nonisolated static func windowCandidateRejection(layer: Int, frame: CGRect, onScreen: Bool, active: Bool) -> String? {
+        guard layer == 0 else { return "layer" }
+        guard frame.width >= 100, frame.height >= 60 else { return "size" }
+        guard onScreen || active else { return "offscreen_inactive" }
+        return nil
+    }
+
     private func listWindows() async -> Data? {
         let now = ContinuousClock.now
         launchDiagnostics = launchDiagnostics.filter { $0.value.until > now }
@@ -468,7 +475,7 @@ final class MacHostBackend {
         let content: SCShareableContent?
         if !stopped, screenRecordingAllowed() {
             do {
-                content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             } catch {
                 if !report.isEmpty {
                     StageDiagnostics.log.error("host window_enumeration_error error=\(StageDiagnostics.captureError(error), privacy: .public)")
@@ -498,11 +505,14 @@ final class MacHostBackend {
                 guard let pid, report.contains(pid) else { return }
                 StageDiagnostics.log.notice("host window_candidate pid=\(pid, privacy: .public) cg_window=\(window.windowID, privacy: .public) result=\(reason, privacy: .public)")
             }
-            guard window.windowLayer == 0 else { reportCandidate("layer"); continue }
-            guard window.frame.width >= 100, window.frame.height >= 60 else { reportCandidate("size"); continue }
+            if let reason = Self.windowCandidateRejection(layer: window.windowLayer, frame: window.frame,
+                                                          onScreen: window.isOnScreen, active: window.isActive) {
+                reportCandidate(reason)
+                continue
+            }
             guard let owner = window.owningApplication, let candidates = catalog[owner.bundleIdentifier],
                   let process = NSRunningApplication(processIdentifier: owner.processID),
-                  let url = process.bundleURL?.resolvingSymlinksInPath(),
+                  let url = process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL,
                   candidates.contains(where: { $0.url == url }) else { reportCandidate("other_app"); continue }
             guard let app = candidates.first(where: { $0.url == url && model.policy.shares($0.id) }),
                   app.launchURL != nil else { reportCandidate("sharing_policy"); continue }
@@ -521,15 +531,17 @@ final class MacHostBackend {
             ]])
         }
         if !report.isEmpty {
+            let seen = Set(content.windows.map(\.windowID))
             let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
             for entry in all {
                 guard let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, report.contains(pid),
                       let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                      (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue != true else { continue }
-                StageDiagnostics.log.notice("host window_candidate pid=\(pid, privacy: .public) cg_window=\(id, privacy: .public) result=offscreen")
+                      !seen.contains(id) else { continue }
+                StageDiagnostics.log.notice("host window_candidate pid=\(pid, privacy: .public) cg_window=\(id, privacy: .public) result=not_in_sc")
             }
             for pid in report {
-                StageDiagnostics.log.notice("host window_enumeration pid=\(pid, privacy: .public) on_screen=\(content.windows.filter { $0.owningApplication?.processID == pid }.count, privacy: .public) eligible=\(next.values.filter { $0.pid == pid }.count, privacy: .public)")
+                let owned = content.windows.filter { $0.owningApplication?.processID == pid }
+                StageDiagnostics.log.notice("host window_enumeration pid=\(pid, privacy: .public) total=\(owned.count, privacy: .public) on_screen=\(owned.filter(\.isOnScreen).count, privacy: .public) active=\(owned.filter(\.isActive).count, privacy: .public) eligible=\(next.values.filter { $0.pid == pid }.count, privacy: .public)")
             }
         }
         windows = next
@@ -566,7 +578,7 @@ final class MacHostBackend {
             return Data()
         }
         let filter = SCContentFilter(desktopIndependentWindow: surface.window)
-        let size = WindowCaptureSize(filter: filter)
+        let size = WindowCaptureSize(filter: filter, fallbackFrame: surface.window.frame)
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {
             ScreenCaptureFrameSource(filter: filter, window: id)
         }, screenshot: {
