@@ -502,6 +502,7 @@ async fn scenario() -> Result<()> {
         unreachable!()
     };
     assert_eq!(geometry.window, Some(window));
+    assert_eq!(geometry.request_id, None);
     assert_eq!(
         geometry.bounds.map(|bounds| (bounds.width, bounds.height)),
         Some((100, 80))
