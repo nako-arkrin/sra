@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,9 @@ const MAX_OPENED_INSTANCES: usize = 32;
 const MAX_PENDING_HANDSHAKES: usize = 8;
 const MAX_PENDING_APPROVALS: usize = 2;
 const MAX_SUSPENDED_SESSIONS: usize = 16;
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
+const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(8);
+const INPUT_REPAINT_DELAY: Duration = Duration::from_millis(2);
 
 pub struct Host {
     identity: Identity,
@@ -200,7 +203,7 @@ impl Host {
         } else {
             Compression::None
         };
-        let (frames, mut frame_queue) = mpsc::channel::<PendingFrame>(2);
+        let (frames, mut frame_queue) = mpsc::channel::<PendingFrame>(1);
         let mut graphics_tx = channels.graphics.tx;
         let graphics = async move {
             while let Some(frame) = frame_queue.recv().await {
@@ -218,6 +221,9 @@ impl Host {
             windows: BTreeMap::new(),
             encoders: BTreeMap::new(),
             capture_cursor: None,
+            capture_job: None,
+            capture_live: Arc::new(Mutex::new(true)),
+            retired_video: BTreeSet::new(),
             stale: BTreeMap::new(),
             paused,
             input: InputState::default(),
@@ -389,6 +395,9 @@ struct Runtime<'a> {
     windows: BTreeMap<u64, ManagedWindow>,
     encoders: BTreeMap<u64, Encoder>,
     capture_cursor: Option<u64>,
+    capture_job: Option<CaptureJob>,
+    capture_live: Arc<Mutex<bool>>,
+    retired_video: BTreeSet<u64>,
     paused: BTreeSet<u64>,
     input: InputState,
     pointer_buttons: BTreeMap<u64, u32>,
@@ -421,14 +430,73 @@ struct PendingFrame {
     refreshed: Option<Arc<AtomicBool>>,
 }
 
+struct CaptureWork {
+    window: u64,
+    encoder: Encoder,
+    slot: mpsc::OwnedPermit<PendingFrame>,
+}
+
+impl CaptureWork {
+    fn capture(
+        mut self,
+        platform: &dyn HostPlatform,
+        video: Option<&dyn VideoEncoder>,
+        compression: Compression,
+    ) -> (Self, Result<Option<sra_protocol::FrameUpdate>>) {
+        let result = platform.capture(self.window).and_then(|image| {
+            self.encoder.update_adaptive_at(
+                self.window,
+                image.context("no captured image")?,
+                compression,
+                video,
+                Instant::now(),
+            )
+        });
+        if result.is_err() {
+            self.encoder.resync();
+            if let Some(video) = video {
+                video.reset(self.window);
+            }
+        }
+        (self, result)
+    }
+}
+
+type Captured = (CaptureWork, Result<Option<sra_protocol::FrameUpdate>>);
+
+struct CaptureJob {
+    window: u64,
+    disposition: CaptureDisposition,
+    task: tokio::task::JoinHandle<Option<Captured>>,
+}
+
+#[derive(PartialEq, Eq)]
+enum CaptureDisposition {
+    Commit,
+    Resync,
+    Remove,
+}
+
 impl Drop for Runtime<'_> {
     fn drop(&mut self) {
         if self.audio_enabled {
             let _ = self.host.platform.audio_blocks(&self.peer, &[]);
         }
         self.release_input();
+        // Stop queued work and let any running platform callback return before resetting codecs.
+        *self
+            .capture_live
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = false;
         if let Some(video) = &self.video_encoder {
-            for &window in self.encoders.keys() {
+            let running = self.capture_job.iter().map(|job| job.window);
+            for window in self
+                .encoders
+                .keys()
+                .chain(&self.retired_video)
+                .copied()
+                .chain(running)
+            {
                 video.reset(window);
             }
         }
@@ -453,6 +521,11 @@ impl Runtime<'_> {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut audio_ticks = tokio::time::interval(Duration::from_millis(10));
         audio_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_capture = Instant::now();
+        let mut earliest_capture = next_capture;
+        let mut capture_order = VecDeque::new();
+        let mut input_during_capture = false;
+        let frames = self.frames.clone();
         let mut last_input_rejection = None;
         loop {
             tokio::select! {
@@ -502,7 +575,11 @@ impl Runtime<'_> {
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
                         match self.host.platform.inject_for_peer(&event, &self.peer) {
-                            Ok(()) => self.record_input(&event),
+                            Ok(()) => {
+                                self.record_input(&event);
+                                next_capture = next_capture.min((Instant::now() + INPUT_REPAINT_DELAY).max(earliest_capture));
+                                input_during_capture |= self.capture_job.is_some();
+                            }
                             Err(error) if error.is::<sra_platform_api::LocalInputActive>() => {
                                 self.set_local_input_pause(true, &policy, &mut control.tx).await?;
                                 self.drop_paused_input(&event);
@@ -541,6 +618,33 @@ impl Runtime<'_> {
                     let Body::FileTransfer(chunk) = message? else { anyhow::bail!("not a file transfer message"); };
                     self.handle_file_chunk(chunk, &policy, &mut control.tx).await?;
                 }
+                _ = tokio::time::sleep_until(next_capture.into()),
+                    if self.capture_job.is_none() && capture_order.is_empty() && self.has_capturable_window() =>
+                {
+                    capture_order = self.capture_order().into();
+                }
+                slot = frames.clone().reserve_owned(), if self.capture_job.is_none() && !capture_order.is_empty() => {
+                    let slot = slot.context("graphics sender closed")?;
+                    while let Some(window) = capture_order.pop_front() {
+                        if self.can_capture(window) {
+                            let work = self.capture_work(window, slot);
+                            self.start_capture(work);
+                            break;
+                        }
+                    }
+                }
+                captured = async { (&mut self.capture_job.as_mut().unwrap().task).await }, if self.capture_job.is_some() => {
+                    let captured = captured?.context("graphics worker stopped")?;
+                    let job = self.capture_job.take().unwrap();
+                    self.finish_capture(captured, job.disposition);
+                    self.reset_retired_video();
+                    let now = Instant::now();
+                    if capture_order.is_empty() {
+                        earliest_capture = now + MIN_CAPTURE_INTERVAL;
+                        next_capture = if input_during_capture { earliest_capture } else { now + CAPTURE_INTERVAL };
+                        input_during_capture = false;
+                    }
+                }
                 _ = ticks.tick() => {
                     let policy = self.policy()?;
                     let allowed = self.input_cap && self.host.platform.remote_input_allowed();
@@ -553,7 +657,6 @@ impl Runtime<'_> {
                     self.sync_windows(&policy, &mut control.tx).await?;
                     let policy = self.policy()?;
                     self.set_local_input_pause(local, &policy, &mut control.tx).await?;
-                    self.capture();
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
                     self.update_file_permission(policy.files, &mut control.tx, false).await?;
                     self.sync_clipboard(&mut clipboard.tx).await?;
@@ -845,25 +948,16 @@ impl Runtime<'_> {
                         .is_some_and(|entry| self.visible(entry, &policy))
                 {
                     self.active_input_windows.insert(window.value);
-                    if self.paused.remove(&window.value)
-                        && let Some(encoder) = self.encoders.get_mut(&window.value)
-                    {
-                        encoder.resync();
-                        if let Some(video) = &self.video_encoder {
-                            video.reset(window.value);
-                        }
+                    if self.paused.remove(&window.value) {
+                        self.resync_capture(window.value);
                     }
                 }
             }
             Body::StreamResync(stream) => {
                 if let (Some(window), Some(stream)) = (stream.window, stream.stream)
                     && window.value == stream.value
-                    && let Some(encoder) = self.encoders.get_mut(&window.value)
                 {
-                    encoder.resync();
-                    if let Some(video) = &self.video_encoder {
-                        video.reset(window.value);
-                    }
+                    self.resync_capture(window.value);
                 }
             }
             _ => return reject(tx, "message is not supported on the control channel").await,
@@ -985,10 +1079,7 @@ impl Runtime<'_> {
             self.release_input();
         }
         for id in removed {
-            self.encoders.remove(&id);
-            if let Some(video) = &self.video_encoder {
-                video.reset(id);
-            }
+            self.remove_capture(id);
             self.stale.remove(&id);
             self.paused.remove(&id);
             self.deactivate_input_window(id);
@@ -1076,73 +1167,135 @@ impl Runtime<'_> {
         })
     }
 
-    fn capture(&mut self) {
-        let mut order: Vec<_> = self.encoders.keys().copied().collect();
+    fn capture_order(&self) -> Vec<u64> {
+        let mut order: Vec<_> = self
+            .encoders
+            .keys()
+            .copied()
+            .filter(|id| !self.paused.contains(id))
+            .collect();
         if let Some(last) = self.capture_cursor {
             let next = order.partition_point(|window| *window <= last);
             order.rotate_left(next);
         }
-        for window in order {
-            if self.paused.contains(&window) {
-                continue;
+        order
+    }
+
+    fn has_capturable_window(&self) -> bool {
+        self.encoders.keys().any(|id| !self.paused.contains(id))
+    }
+
+    fn can_capture(&self, window: u64) -> bool {
+        !self.paused.contains(&window) && self.encoders.contains_key(&window)
+    }
+
+    fn capture_work(&mut self, window: u64, slot: mpsc::OwnedPermit<PendingFrame>) -> CaptureWork {
+        self.capture_cursor = Some(window);
+        CaptureWork {
+            window,
+            encoder: self.encoders.remove(&window).unwrap(),
+            slot,
+        }
+    }
+
+    fn start_capture(&mut self, work: CaptureWork) {
+        let window = work.window;
+        let live = self.capture_live.clone();
+        let platform = self.host.platform.clone();
+        let video = self.video_encoder.clone();
+        let compression = self.compression;
+        self.capture_job = Some(CaptureJob {
+            window,
+            disposition: CaptureDisposition::Commit,
+            task: tokio::task::spawn_blocking(move || {
+                let live = live.lock().unwrap();
+                live.then(|| work.capture(platform.as_ref(), video.as_deref(), compression))
+            }),
+        });
+    }
+
+    fn finish_capture(&mut self, (work, frame): Captured, disposition: CaptureDisposition) {
+        let CaptureWork {
+            window,
+            mut encoder,
+            slot,
+        } = work;
+        if disposition == CaptureDisposition::Remove {
+            return;
+        }
+        let visible = !self.paused.contains(&window)
+            && self.host.trust.knows(&self.peer)
+            && self
+                .windows
+                .get(&window)
+                .is_some_and(|entry| self.visible(entry, &self.host.policy(&self.peer)));
+        if disposition == CaptureDisposition::Resync || !visible {
+            encoder.resync();
+            self.encoders.insert(window, encoder);
+            return;
+        }
+        self.encoders.insert(window, encoder);
+        match frame {
+            Ok(Some(mut frame)) => {
+                frame.window = Some(WindowId { value: window });
+                frame.stream = Some(StreamId { value: window });
+                let refreshed = self.stale.get_mut(&window).and_then(|pending| {
+                    if pending.is_some() {
+                        return None;
+                    }
+                    let sent = Arc::new(AtomicBool::new(false));
+                    *pending = Some(sent.clone());
+                    Some(sent)
+                });
+                slot.send(PendingFrame {
+                    body: Body::FrameUpdate(frame),
+                    refreshed,
+                });
             }
-            let Ok(slot) = self.frames.try_reserve() else {
-                break;
-            };
-            self.capture_cursor = Some(window);
-            let image = self.host.platform.capture(window);
-            let policy = self.host.policy(&self.peer);
-            if !self.host.trust.knows(&self.peer)
-                || !self
-                    .windows
-                    .get(&window)
-                    .is_some_and(|entry| self.visible(entry, &policy))
-            {
-                continue;
-            }
-            let encoder = self.encoders.get_mut(&window).unwrap();
-            let video = self.video_encoder.as_deref();
-            let frame = image.and_then(|image| {
-                encoder.update_adaptive(
-                    window,
-                    image.context("no captured image")?,
-                    self.compression,
-                    video,
-                )
-            });
-            match frame {
-                Ok(Some(mut frame)) => {
-                    frame.window = Some(WindowId { value: window });
-                    frame.stream = Some(StreamId { value: window });
-                    let refreshed = self.stale.get_mut(&window).and_then(|pending| {
-                        if pending.is_some() {
-                            return None;
-                        }
-                        let sent = Arc::new(AtomicBool::new(false));
-                        *pending = Some(sent.clone());
-                        Some(sent)
-                    });
+            Ok(None) => {}
+            Err(_) => {
+                if !matches!(self.stale.insert(window, None), Some(None)) {
                     slot.send(PendingFrame {
-                        body: Body::FrameUpdate(frame),
-                        refreshed,
+                        body: Body::StreamResync(stream_for(window)),
+                        refreshed: None,
                     });
+                    self.release_pointer_buttons(window);
                 }
-                Ok(None) => {}
-                Err(_) => {
-                    encoder.resync();
-                    if let Some(video) = &self.video_encoder {
-                        video.reset(window);
-                    }
-                    if !matches!(self.stale.insert(window, None), Some(None)) {
-                        slot.send(PendingFrame {
-                            body: Body::StreamResync(stream_for(window)),
-                            refreshed: None,
-                        });
-                        self.release_pointer_buttons(window);
-                    } else {
-                        drop(slot);
-                    }
-                }
+            }
+        }
+    }
+
+    fn resync_capture(&mut self, window: u64) {
+        if let Some(encoder) = self.encoders.get_mut(&window) {
+            encoder.resync();
+        }
+        if let Some(job) = &mut self.capture_job
+            && job.window == window
+            && job.disposition != CaptureDisposition::Remove
+        {
+            job.disposition = CaptureDisposition::Resync;
+        }
+    }
+
+    fn remove_capture(&mut self, window: u64) {
+        self.encoders.remove(&window);
+        if let Some(job) = &mut self.capture_job
+            && job.window == window
+        {
+            job.disposition = CaptureDisposition::Remove;
+        }
+        if self.video_encoder.is_some() {
+            self.retired_video.insert(window);
+            self.reset_retired_video();
+        }
+    }
+
+    fn reset_retired_video(&mut self) {
+        if self.capture_job.is_none()
+            && let Some(video) = &self.video_encoder
+        {
+            for window in std::mem::take(&mut self.retired_video) {
+                video.reset(window);
             }
         }
     }
@@ -1367,8 +1520,11 @@ async fn file_result(
 #[cfg(test)]
 mod tests {
     use std::future::{pending, ready};
+    use std::net::{Ipv4Addr, SocketAddr};
 
+    use sra_graphics::{Decoder, EncodedVideo, FrameStatus, Image};
     use sra_platform_api::{AppLauncher, MockPlatform};
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -1428,6 +1584,9 @@ mod tests {
                 .map(|window| (*window, Encoder::default()))
                 .collect(),
             capture_cursor: None,
+            capture_job: None,
+            capture_live: Arc::new(Mutex::new(true)),
+            retired_video: BTreeSet::new(),
             stale: BTreeMap::new(),
             paused: BTreeSet::new(),
             input: InputState::default(),
@@ -1454,6 +1613,199 @@ mod tests {
             files_cap: false,
             compression: Compression::None,
         }
+    }
+
+    impl Runtime<'_> {
+        fn capture(&mut self) {
+            for window in self.capture_order() {
+                if !self.can_capture(window) {
+                    continue;
+                }
+                let Ok(slot) = self.frames.clone().try_reserve_owned() else {
+                    break;
+                };
+                let work = self.capture_work(window, slot);
+                let captured = work.capture(
+                    self.host.platform.as_ref(),
+                    self.video_encoder.as_deref(),
+                    self.compression,
+                );
+                self.finish_capture(captured, CaptureDisposition::Commit);
+            }
+        }
+    }
+
+    struct CaptureHarness {
+        window: u64,
+        _endpoint: quinn::Endpoint,
+        client: quinn::Connection,
+        channels: Channels,
+        frames: mpsc::Receiver<PendingFrame>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl CaptureHarness {
+        async fn start(
+            platform: Arc<MockPlatform>,
+            video: Option<Arc<dyn VideoEncoder>>,
+            initial: Image,
+        ) -> Result<Self> {
+            let identity = Identity::generate();
+            let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let listener = sra_transport::listen(local, &identity)?;
+            let endpoint = sra_transport::client(local)?;
+            let (client, server) = tokio::try_join!(
+                sra_transport::connect(&endpoint, listener.local_addr()?, identity.id()),
+                async { Ok(listener.accept().await.context("listener closed")?.await?) },
+            )?;
+            let (channels, mut server_channels) = tokio::try_join!(
+                Channels::establish(&client, false),
+                Channels::establish(&server, true),
+            )?;
+            platform.add_app("test", "Test");
+            let window = platform
+                .launch(&AppId {
+                    value: "test".into(),
+                })?
+                .instance;
+            platform.set_image(window, initial);
+            let host = Host::new(identity, Trust::default(), platform);
+            let (tx, frames) = mpsc::channel(1);
+            let task = tokio::spawn(async move {
+                let _listener = listener;
+                let mut runtime = capture_runtime(&host, tx, &[window]);
+                runtime.video_encoder = video;
+                runtime.input_cap = true;
+                let _ = runtime
+                    .run(
+                        &server,
+                        &mut server_channels.control,
+                        &mut server_channels.input,
+                        &mut server_channels.clipboard,
+                        &mut server_channels.file,
+                    )
+                    .await;
+            });
+            Ok(Self {
+                window,
+                _endpoint: endpoint,
+                client,
+                channels,
+                frames,
+                task,
+            })
+        }
+
+        async fn next_frame(&mut self) -> Result<sra_protocol::FrameUpdate> {
+            let pending = tokio::time::timeout(Duration::from_secs(3), self.frames.recv())
+                .await?
+                .context("graphics sender closed")?;
+            let Body::FrameUpdate(frame) = pending.body else {
+                anyhow::bail!("expected graphics frame");
+            };
+            Ok(frame)
+        }
+
+        async fn stop(self) -> Result<()> {
+            self.client.close(0u32.into(), b"test finished");
+            tokio::time::timeout(Duration::from_secs(3), self.task).await??;
+            Ok(())
+        }
+    }
+
+    struct GatedVideoSetup(Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
+
+    impl VideoEncoder for GatedVideoSetup {
+        fn encode(&self, _: u64, _: &Image, _: bool) -> Result<EncodedVideo> {
+            anyhow::bail!("expected a lossless baseline")
+        }
+
+        fn reset(&self, _: u64) {
+            if let Some((started, release)) = self.0.lock().unwrap().take() {
+                let _ = started.send(());
+                let _ = release.blocking_recv();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn input_is_injected_while_graphics_worker_is_blocked() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let (started, encoding) = oneshot::channel();
+        let (release, gated) = oneshot::channel();
+        let video = Arc::new(GatedVideoSetup(Mutex::new(Some((started, gated)))));
+        let mut harness =
+            CaptureHarness::start(platform.clone(), Some(video), Image::new(1, 1, vec![0; 4])?)
+                .await?;
+        tokio::time::timeout(Duration::from_secs(3), encoding).await??;
+        let input = sra_protocol::InputEvent {
+            window: Some(WindowId {
+                value: harness.window,
+            }),
+            modifiers: 0,
+            event: Some(input_event::Event::Key(sra_protocol::Key {
+                usage: 4,
+                pressed: true,
+            })),
+        };
+        harness
+            .channels
+            .input
+            .tx
+            .send(Body::InputEvent(input.clone()))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while platform.inputs().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        assert_eq!(platform.inputs(), [input]);
+        assert!(harness.frames.try_recv().is_err());
+        release.send(()).unwrap();
+        assert!(harness.next_frame().await?.full);
+        harness.stop().await
+    }
+
+    #[tokio::test]
+    async fn backpressure_skips_unencoded_images_and_keeps_deltas_contiguous() -> Result<()> {
+        let image = |shade| {
+            let mut rgba = vec![255; 128 * 64 * 4];
+            for row in rgba.as_chunks_mut::<{ 128 * 4 }>().0 {
+                row[..64 * 4].fill(shade);
+            }
+            Image::new(128, 64, rgba)
+        };
+        let platform = Arc::new(MockPlatform::default());
+        let mut harness = CaptureHarness::start(platform.clone(), None, image(1)?).await?;
+        let first_in_flight = harness.next_frame().await?;
+        platform.set_image(harness.window, image(2)?);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while harness.frames.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+
+        platform.set_image(harness.window, image(3)?);
+        tokio::time::sleep(CAPTURE_INTERVAL * 3).await;
+        let latest = image(4)?;
+        platform.set_image(harness.window, latest.clone());
+        let queued = harness.next_frame().await?;
+        let fresh = harness.next_frame().await?;
+        let mut decoder = Decoder::default();
+        assert!(first_in_flight.full);
+        assert_eq!(decoder.apply(&first_in_flight)?, FrameStatus::Applied);
+        assert!(!queued.full);
+        assert_eq!(decoder.apply(&queued)?, FrameStatus::Applied);
+        assert_eq!(decoder.image(), Some(&image(2)?));
+        assert!(!fresh.full);
+        assert_eq!(fresh.tiles.len(), 1);
+        assert_eq!(fresh.number, queued.number + 1);
+        assert_eq!(decoder.apply(&fresh)?, FrameStatus::Applied);
+        assert_eq!(decoder.image(), Some(&latest));
+        assert!(harness.frames.try_recv().is_err());
+        harness.stop().await
     }
 
     #[test]

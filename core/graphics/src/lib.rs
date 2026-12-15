@@ -1,5 +1,7 @@
 mod scroll;
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result, ensure};
 use sra_protocol::{Compression, FrameUpdate, ScrollRect, Tile, VideoCodec, VideoFrame};
 
@@ -10,7 +12,9 @@ const VIDEO_ENTER_RATIO: f32 = 0.25;
 const VIDEO_STAY_RATIO: f32 = 0.15;
 const VIDEO_MIN_TILES: usize = 4;
 const VIDEO_ENTER_STREAK: u32 = 3;
-const RECOVERY_QUIET_TICKS: u32 = 2;
+const ADAPTIVE_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+const VIDEO_ENTER_DURATION: Duration = Duration::from_millis(200);
+const RECOVERY_QUIET_DURATION: Duration = Duration::from_millis(200);
 
 type VideoRect = (u32, u32, u32, u32);
 
@@ -301,7 +305,9 @@ pub struct Encoder {
     number: u64,
     mode: QualityMode,
     dynamic_streak: u32,
-    quiet_streak: u32,
+    dynamic_span: Duration,
+    quiet_span: Duration,
+    last_sample: Option<Instant>,
     lossy_region: Option<VideoRect>,
     active_video_rect: Option<VideoRect>,
     force_video_keyframe: bool,
@@ -312,7 +318,9 @@ impl Encoder {
         self.previous = None;
         self.mode = QualityMode::Lossless;
         self.dynamic_streak = 0;
-        self.quiet_streak = 0;
+        self.dynamic_span = Duration::ZERO;
+        self.quiet_span = Duration::ZERO;
+        self.last_sample = None;
         self.lossy_region = None;
         self.active_video_rect = None;
         self.force_video_keyframe = true;
@@ -338,12 +346,39 @@ impl Encoder {
         self.update_adaptive(0, image, compression, None)
     }
 
+    /// Update using the nominal 100 ms sampling interval.
     pub fn update_adaptive(
         &mut self,
         window: u64,
         image: Image,
         compression: Compression,
         video: Option<&dyn VideoEncoder>,
+    ) -> Result<Option<FrameUpdate>> {
+        self.update_with_elapsed(window, image, compression, video, ADAPTIVE_SAMPLE_INTERVAL)
+    }
+
+    pub fn update_adaptive_at(
+        &mut self,
+        window: u64,
+        image: Image,
+        compression: Compression,
+        video: Option<&dyn VideoEncoder>,
+        now: Instant,
+    ) -> Result<Option<FrameUpdate>> {
+        let elapsed = self
+            .last_sample
+            .replace(now)
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        self.update_with_elapsed(window, image, compression, video, elapsed)
+    }
+
+    fn update_with_elapsed(
+        &mut self,
+        window: u64,
+        image: Image,
+        compression: Compression,
+        video: Option<&dyn VideoEncoder>,
+        elapsed: Duration,
     ) -> Result<Option<FrameUpdate>> {
         ensure!(
             image_len(image.width, image.height)? == image.rgba.len(),
@@ -360,7 +395,8 @@ impl Encoder {
             }
             self.mode = QualityMode::Lossless;
             self.dynamic_streak = 0;
-            self.quiet_streak = 0;
+            self.dynamic_span = Duration::ZERO;
+            self.quiet_span = Duration::ZERO;
             self.lossy_region = None;
             self.active_video_rect = None;
             self.force_video_keyframe = true;
@@ -385,30 +421,35 @@ impl Encoder {
             }
         }
 
+        if self.dynamic_streak > 0 {
+            self.dynamic_span += elapsed;
+        }
         if dirty_coords.is_empty() {
-            self.dynamic_streak = 0;
-            if let Some(lossy_rect) = self.lossy_region {
-                self.quiet_streak += 1;
-                if self.quiet_streak >= RECOVERY_QUIET_TICKS {
-                    let full_window = lossy_rect == (0, 0, image.width, image.height);
-                    let tiles = if full_window {
-                        encode_all_tiles(&image, compression)?
-                    } else {
-                        encode_rect_and_extra_tiles(&image, lossy_rect, &[], compression)?
-                    };
-                    self.mode = QualityMode::Lossless;
-                    self.lossy_region = None;
-                    self.active_video_rect = None;
-                    self.quiet_streak = 0;
-                    self.force_video_keyframe = true;
-                    let frame = self.finish_frame(&image, full_window, tiles, Vec::new(), None)?;
-                    return Ok(Some(frame));
-                }
+            self.quiet_span += elapsed;
+            if self.quiet_span >= ADAPTIVE_SAMPLE_INTERVAL {
+                self.dynamic_streak = 0;
+            }
+            if let Some(lossy_rect) = self.lossy_region
+                && self.quiet_span >= RECOVERY_QUIET_DURATION
+            {
+                let full_window = lossy_rect == (0, 0, image.width, image.height);
+                let tiles = if full_window {
+                    encode_all_tiles(&image, compression)?
+                } else {
+                    encode_rect_and_extra_tiles(&image, lossy_rect, &[], compression)?
+                };
+                self.mode = QualityMode::Lossless;
+                self.lossy_region = None;
+                self.active_video_rect = None;
+                self.quiet_span = Duration::ZERO;
+                self.force_video_keyframe = true;
+                let frame = self.finish_frame(&image, full_window, tiles, Vec::new(), None)?;
+                return Ok(Some(frame));
             }
             return Ok(None);
         }
 
-        self.quiet_streak = 0;
+        self.quiet_span = Duration::ZERO;
 
         // 1. Try scroll acceleration when we have a lossless baseline.
         if self.lossy_region.is_none()
@@ -446,8 +487,13 @@ impl Encoder {
             if self.mode == QualityMode::Video {
                 Some(rect)
             } else {
+                if self.dynamic_streak == 0 {
+                    self.dynamic_span = Duration::ZERO;
+                }
                 self.dynamic_streak = self.dynamic_streak.saturating_add(1);
-                if self.dynamic_streak >= VIDEO_ENTER_STREAK {
+                if self.dynamic_streak >= VIDEO_ENTER_STREAK
+                    && self.dynamic_span >= VIDEO_ENTER_DURATION
+                {
                     Some(rect)
                 } else {
                     None
@@ -1091,6 +1137,36 @@ mod tests {
         );
         // After recovery, pixels are bit-exact lossless again!
         assert_eq!(decoder.image(), Some(&vid2));
+        Ok(())
+    }
+
+    #[test]
+    fn fast_captures_keep_the_video_entry_and_recovery_windows() -> Result<()> {
+        let codec = TestVideoCodec::new();
+        let mut encoder = Encoder::default();
+        let start = Instant::now();
+        let mut sample = |ms, image: &Image| {
+            encoder.update_adaptive_at(
+                1,
+                image.clone(),
+                Compression::Lz4Block,
+                Some(&codec),
+                start + Duration::from_millis(ms),
+            )
+        };
+        for (phase, ms) in [0, 16, 32, 48, 96, 160].into_iter().enumerate() {
+            let image = rich_video_frame(256, 256, phase as u32);
+            assert!(sample(ms, &image)?.unwrap().video.is_none());
+            assert!(sample(ms + 8, &image)?.is_none());
+        }
+        let image = rich_video_frame(256, 256, 6);
+        let video = sample(216, &image)?.unwrap();
+        assert!(video.video.is_some_and(|v| v.keyframe));
+        assert!(sample(232, &image)?.is_none());
+        assert!(sample(415, &image)?.is_none());
+        let recovery = sample(416, &image)?.unwrap();
+        assert!(recovery.full);
+        assert!(recovery.video.is_none());
         Ok(())
     }
 
