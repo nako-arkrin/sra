@@ -177,6 +177,10 @@ impl Allowlist {
             }
             Err(error) => return Err(error.into()),
         };
+        Self::decode(&text)
+    }
+
+    pub fn decode(text: &str) -> Result<Self, SecurityError> {
         let mut list = Self::default();
         for line in text.lines() {
             let mut key = [0; 32];
@@ -187,19 +191,21 @@ impl Allowlist {
         Ok(list)
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), SecurityError> {
-        use std::io::Write;
+    pub fn encode(&self) -> String {
         let mut entries: Vec<_> = self.peers.values().map(hex::encode).collect();
         entries.sort_unstable();
+        entries.into_iter().map(|entry| entry + "\n").collect()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), SecurityError> {
+        use std::io::Write;
         let temp = path.with_extension(format!("{}.tmp", hex::encode(random::<16>())));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
         let result = (|| {
-            for entry in entries {
-                writeln!(file, "{entry}")?;
-            }
+            file.write_all(self.encode().as_bytes())?;
             file.sync_all()?;
             std::fs::rename(&temp, path)
         })();

@@ -1,5 +1,5 @@
 import Combine
-import Security
+import CryptoKit
 import XCTest
 @testable import SRA
 
@@ -110,6 +110,7 @@ final class NetworkConfigurationTests: XCTestCase {
 
     @MainActor
     func testChangingAndRemovingRelayKeepsHostPortAndSavedDirectSession() async throws {
+        try XCTSkipUnless(SecureEnclave.isAvailable)
         let hostProfile = "SRARelayHost-\(UUID())"
         let clientProfile = "SRARelayClient-\(UUID())"
         let hostDefaults = try XCTUnwrap(UserDefaults(suiteName: hostProfile))
@@ -126,10 +127,9 @@ final class NetworkConfigurationTests: XCTestCase {
             host.start(role: nil, keepTrustWhenInactive: false)
             for (profile, defaults) in [(hostProfile, hostDefaults), (clientProfile, clientDefaults)] {
                 defaults.removePersistentDomain(forName: profile)
-                SecItemDelete([
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: "io.github.nako-arkrin.sra.core.\(profile)"
-                ] as CFDictionary)
+                if let directory = try? CoreTrust.storageDirectory(profile: profile) {
+                    try? FileManager.default.removeItem(at: directory)
+                }
             }
         }
 
@@ -210,6 +210,8 @@ final class NetworkConfigurationTests: XCTestCase {
         restartedModel.core.start(role: .host, keepTrustWhenInactive: false)
         try await eventually("Sharing restarts") { restartedModel.core.hostPort != nil }
         XCTAssertEqual(restartedModel.core.hostPort, port, "Previously paired clients still know this UDP port")
+        XCTAssertEqual(restartedModel.core.deviceID, hostID)
+        XCTAssertTrue(restartedModel.core.paired.contains { $0.id == clientID })
     }
 
     @MainActor
