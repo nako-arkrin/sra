@@ -341,7 +341,7 @@ final class CoreSession: ObservableObject {
             guard let self, self.generation == generation, let handle = self.handle else { return false }
             return sra_peer_is_trusted(handle, peer)
         })
-        let result = sra_start_host(handle, 0, name, { context, op, opSize, body, bodySize, reply, replyContext in
+        let platform: SraPlatformCallback = { context, op, opSize, body, bodySize, reply, replyContext in
             guard let context, let op, let body, opSize <= 128,
                   !Thread.isMainThread else { return -1 }
             let eventContext = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
@@ -371,7 +371,12 @@ final class CoreSession: ObservableObject {
             if bytes.isEmpty { return 0 }
             guard let reply else { return -1 }
             return bytes.withUnsafeBytes { reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count)) }
-        }, context)
+        }
+        let preferredPort = UInt16(exactly: defaults.integer(forKey: "lastHostUDPPort")) ?? 0
+        var result = sra_start_host(handle, preferredPort, name, platform, context)
+        if result != 0 && preferredPort != 0 {
+            result = sra_start_host(handle, 0, name, platform, context)
+        }
         guard result == 0 else {
             hostBackend = nil
             error = CoreError.failed.localizedDescription
@@ -892,6 +897,7 @@ final class CoreSession: ObservableObject {
         case "host_started":
             hosting = true
             hostPort = (payload["port"] as? NSNumber)?.uint16Value
+            if let hostPort { defaults.set(Int(hostPort), forKey: "lastHostUDPPort") }
         case "host_peer":
             guard let peer = payload["peer"] as? String, let connected = payload["connected"] as? Bool else { return }
             hostPeers.removeAll { $0.id == peer }
