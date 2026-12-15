@@ -229,12 +229,9 @@ struct Launcher: View {
                     .padding(.bottom, 12)
                 }
 
-                if core.connected != nil, let latency = core.stageLatency {
-                    Text(latency.summary)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if core.connected != nil, CoreSession.experimentalRemoteWindows || core.stageLatency != nil {
+                    LatencyStatus(latency: core.stageLatency, showOverlay: $core.showLatencyOverlay,
+                                  overlayAvailable: CoreSession.experimentalRemoteWindows)
                         .padding(.horizontal, 24)
                         .padding(.bottom, 12)
                 }
@@ -568,5 +565,28 @@ struct Launcher: View {
         }
         .frame(maxWidth: 430)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct LatencyStatus: View {
+    let latency: StageLatency?
+    @Binding var showOverlay: Bool
+    var overlayAvailable = true
+
+    var body: some View {
+        HStack {
+            if let latency {
+                Text(latency.summary())
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if overlayAvailable {
+                Toggle("Show Window Latency Overlay", isOn: $showOverlay)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+        }
     }
 }

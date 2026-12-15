@@ -95,6 +95,12 @@
 "Disconnect" = "断开连接";
 "Connecting to %@…" = "正在连接 %@…";
 "Connected to %@" = "已连接到 %@";
+"Show Window Latency Overlay" = "显示窗口延迟浮层";
+"Capture" = "抓屏";
+"Encode" = "编码";
+"Network RTT" = "网络往返";
+"Decode" = "解码";
+"%@ ms" = "%@ 毫秒";
 "Disconnect from the current Mac before connecting to another." = "请先断开当前 Mac 的连接，再连接另一台。";
 "Installed applications" = "已安装的应用";
 "Step %lld of %lld" = "第 %lld 步，共 %lld 步";
