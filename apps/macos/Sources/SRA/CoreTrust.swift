@@ -195,7 +195,7 @@ final class CoreTrust: @unchecked Sendable {
                 else { throw CoreError.invalidTrust }
                 return value
             })
-            if let direction, let marker, direction != marker { return nil }
+            if let direction, direction != (marker ?? .outbound) { return nil }
             return SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
         })
     }

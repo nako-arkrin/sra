@@ -61,17 +61,29 @@ impl Trust {
     }
 
     pub fn load(path: PathBuf) -> Result<Self> {
-        Ok(Self::new(Allowlist::load(&path)?, Persistence::File(path)))
+        let (allowlist, migrated) = Allowlist::load_with_migration(&path)?;
+        Self::from_storage(allowlist, migrated, Persistence::File(path))
     }
 
     pub fn with_persistence(
         peers: &str,
         save: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
     ) -> Result<Self> {
-        Ok(Self::new(
-            Allowlist::decode(peers)?,
-            Persistence::Callback(Box::new(save)),
-        ))
+        let (allowlist, migrated) = Allowlist::decode_with_migration(peers)?;
+        Self::from_storage(allowlist, migrated, Persistence::Callback(Box::new(save)))
+    }
+
+    fn from_storage(
+        allowlist: Allowlist,
+        migrated: bool,
+        persistence: Persistence,
+    ) -> Result<Self> {
+        if migrated {
+            persistence
+                .save(&allowlist)
+                .context("could not migrate pairing information")?;
+        }
+        Ok(Self::new(allowlist, persistence))
     }
 
     pub fn knows(&self, peer: &DeviceId) -> bool {
@@ -209,18 +221,24 @@ mod tests {
     }
 
     #[test]
-    fn legacy_grants_allow_both_directions_and_failed_upgrade_preserves_outbound() -> Result<()> {
+    fn migrated_legacy_grant_is_outbound_only_and_failed_upgrade_preserves_it() -> Result<()> {
         let peer = Identity::generate();
         let mut legacy_list = Allowlist::default();
-        legacy_list.approve(peer.public_key());
-        let legacy = Trust::with_persistence(&legacy_list.encode(), |_| Ok(()))?;
-        assert!(legacy.knows_for(&peer.id(), Direction::Inbound));
+        legacy_list.approve_for(peer.public_key(), Direction::Outbound);
+        let marked = legacy_list.encode();
+        let unmarked = marked.strip_prefix("out:").unwrap();
+        let legacy = Trust::with_persistence(unmarked, {
+            let marked = marked.clone();
+            move |saved| {
+                assert_eq!(saved, marked);
+                Ok(())
+            }
+        })?;
+        assert!(!legacy.knows_for(&peer.id(), Direction::Inbound));
         assert!(legacy.knows_for(&peer.id(), Direction::Outbound));
+        assert!(Trust::with_persistence(unmarked, |_| anyhow::bail!("unavailable")).is_err());
 
-        let mut outbound_list = Allowlist::default();
-        outbound_list.approve_for(peer.public_key(), Direction::Outbound);
-        let outbound =
-            Trust::with_persistence(&outbound_list.encode(), |_| anyhow::bail!("unavailable"))?;
+        let outbound = Trust::with_persistence(&marked, |_| anyhow::bail!("unavailable"))?;
         let (attempt, trusted) =
             outbound.attempt(peer.public_key(), outbound.epoch(), Direction::Inbound)?;
         assert!(!trusted);

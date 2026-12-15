@@ -203,45 +203,53 @@ impl Allowlist {
     }
 
     pub fn load(path: &Path) -> Result<Self, SecurityError> {
+        Self::load_with_migration(path).map(|(list, _)| list)
+    }
+
+    pub fn load_with_migration(path: &Path) -> Result<(Self, bool), SecurityError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok((Self::default(), false));
             }
             Err(error) => return Err(error.into()),
         };
-        Self::decode(&text)
+        Self::decode_with_migration(&text)
     }
 
     pub fn decode(text: &str) -> Result<Self, SecurityError> {
+        Self::decode_with_migration(text).map(|(list, _)| list)
+    }
+
+    pub fn decode_with_migration(text: &str) -> Result<(Self, bool), SecurityError> {
         let mut list = Self::default();
+        let mut migrated = false;
         for line in text.lines() {
             let (line, directions) = if let Some(key) = line.strip_prefix("in:") {
                 (key, Direction::Inbound as u8)
             } else if let Some(key) = line.strip_prefix("out:") {
                 (key, Direction::Outbound as u8)
             } else {
-                (line, BOTH_DIRECTIONS)
+                migrated = true;
+                (line, Direction::Outbound as u8)
             };
             let mut key = [0; 32];
             hex::decode_to_slice(line, &mut key).map_err(|_| SecurityError::Allowlist)?;
             VerifyingKey::from_bytes(&key).map_err(|_| SecurityError::Allowlist)?;
             list.grant(key, directions);
         }
-        Ok(list)
+        Ok((list, migrated))
     }
 
     pub fn encode(&self) -> String {
         let mut entries: Vec<_> = self
             .peers
             .values()
-            .map(|(key, directions)| {
-                let prefix = match *directions {
-                    BOTH_DIRECTIONS => "",
-                    n if n == Direction::Inbound as u8 => "in:",
-                    _ => "out:",
-                };
-                format!("{prefix}{}", hex::encode(key))
+            .flat_map(|(key, directions)| {
+                [(Direction::Inbound, "in:"), (Direction::Outbound, "out:")]
+                    .into_iter()
+                    .filter(move |(direction, _)| directions & *direction as u8 != 0)
+                    .map(move |(_, prefix)| format!("{prefix}{}", hex::encode(key)))
             })
             .collect();
         entries.sort_unstable();
