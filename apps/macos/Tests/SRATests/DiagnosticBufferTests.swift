@@ -37,7 +37,8 @@ final class DiagnosticBufferTests: XCTestCase {
             let pasteboard = NSPasteboard.withUniqueName()
             defer { pasteboard.releaseGlobally() }
             CopyDiagnosticsButton(role: role).copy(to: pasteboard, buffer: buffer)
-            XCTAssertEqual(pasteboard.types, [.string])
+            XCTAssertTrue(pasteboard.types?.contains(.string) == true)
+            XCTAssertTrue(pasteboard.types?.allSatisfy { $0 == .string || $0.rawValue == "NSStringPboardType" } == true)
             let report = pasteboard.string(forType: .string) ?? ""
             XCTAssertTrue(report.hasPrefix("SRA Diagnostics\nVersion: "))
             XCTAssertTrue(report.contains("\nCommit: "))

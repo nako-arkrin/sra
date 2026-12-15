@@ -220,6 +220,7 @@ final class CoreSession: ObservableObject {
     private var found: [String: (RemoteDevice, String)] = [:]
     private var names: [String: String]
     @Published private(set) var connecting: String?
+    private var connectStarted: ContinuousClock.Instant?
     @Published private(set) var filesAllowed = false
     @Published var pendingOpenFileURL: URL?
     @Published var fileTransferStatus: String?
@@ -1277,6 +1278,7 @@ final class CoreSession: ObservableObject {
         StageDiagnostics.record(.client, .connectAttempt, manual ? .manual : .automatic, code: Int(result))
         if result == 0 {
             connecting = device.id
+            connectStarted = .now
             automaticTailscaleAttempt = automaticTailscale ? device.id : nil
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
@@ -1488,9 +1490,6 @@ final class CoreSession: ObservableObject {
             reconnecting = true
         case "reconnect_attempt":
             StageDiagnostics.record(.client, .reconnectAttempt, count: payload["count"] as? Int)
-        case "connect_failed":
-            StageDiagnostics.record(.client, .connectionError, .init(sanitizing: payload["reason"] as? String),
-                                    elapsedMs: payload["elapsed_ms"] as? Int)
         case "disconnected":
             StageDiagnostics.record(.client, .disconnected,
                                     disconnecting ? .manual : .init(sanitizing: payload["reason"] as? String),
@@ -1508,6 +1507,11 @@ final class CoreSession: ObservableObject {
             resetConnectionAttempt()
         case "error":
             let notPaired = payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED
+            if let start = connectStarted, connecting != nil {
+                let elapsed = start.duration(to: .now).components
+                StageDiagnostics.record(.client, .connectionError, notPaired ? .unpaired : .failed,
+                                        elapsedMs: Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000))
+            }
             if notPaired,
                let peer = connecting ?? lastDisconnectedHost {
                 automaticHosts.forget(peer)
@@ -1540,6 +1544,7 @@ final class CoreSession: ObservableObject {
 
     private func resetConnectionAttempt(keepReconnecting: Bool = false) {
         connecting = nil
+        connectStarted = nil
         if !keepReconnecting { reconnecting = false }
         manualConnection = false
         allowsPairing = false
