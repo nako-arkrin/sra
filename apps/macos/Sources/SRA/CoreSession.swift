@@ -1319,13 +1319,26 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    enum RefreshAction: Equatable {
+        case retry(allowsLocalNetwork: Bool)
+        case checkLocalNetwork
+    }
+
+    func refreshAction(for peer: String, network: Permissions.NetworkStatus) -> RefreshAction? {
+        let allowsLocalNetwork = network != .blocked
+        guard canRefreshConnection(to: peer, allowsLocalNetwork: allowsLocalNetwork) else { return nil }
+        if network == .unverified || canRefreshConnection(to: peer, allowsLocalNetwork: false) {
+            return .retry(allowsLocalNetwork: allowsLocalNetwork)
+        }
+        return .checkLocalNetwork
+    }
+
     func refreshConnection(to device: RemoteDevice, network: Permissions.NetworkStatus,
                            checkLocalNetwork: (@escaping (Permissions.NetworkStatus) -> Void) -> Void) {
-        if network == .unverified {
-            refreshConnection(to: device)
-        } else if canRefreshConnection(to: device.id, allowsLocalNetwork: false) {
-            refreshConnection(to: device, allowsLocalNetwork: false)
-        } else if network != .blocked, canRefreshConnection(to: device.id) {
+        switch refreshAction(for: device.id, network: network) {
+        case .retry(let allowsLocalNetwork):
+            refreshConnection(to: device, allowsLocalNetwork: allowsLocalNetwork)
+        case .checkLocalNetwork:
             checkLocalNetwork { [weak self] result in
                 guard let self, self.canRefreshConnection(to: device.id) else { return }
                 switch result {
@@ -1339,6 +1352,8 @@ final class CoreSession: ObservableObject {
                     break
                 }
             }
+        case nil:
+            break
         }
     }
 

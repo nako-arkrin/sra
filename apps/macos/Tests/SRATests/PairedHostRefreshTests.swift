@@ -47,6 +47,8 @@ final class PairedHostRefreshTests: XCTestCase {
         client.start(role: .client, keepTrustWhenInactive: false)
         XCTAssertTrue(client.canRefreshConnection(to: host))
         XCTAssertFalse(client.canRefreshConnection(to: host, allowsLocalNetwork: false))
+        XCTAssertEqual(client.refreshAction(for: host, network: .unchecked), .checkLocalNetwork)
+        XCTAssertNil(client.refreshAction(for: host, network: .blocked))
         client.refreshConnection(to: RemoteDevice(id: host, name: "Test Host"), allowsLocalNetwork: false)
         XCTAssertNil(client.connecting)
         let device = RemoteDevice(id: host, name: "Test Host")
@@ -59,10 +61,13 @@ final class PairedHostRefreshTests: XCTestCase {
         XCTAssertEqual(client.error, String(localized: "Local Network access is off. Allow SRA in System Settings › Privacy & Security › Local Network, then refresh the connection again."))
         localTailscaleIPv4 = "100.64.0.2"
         XCTAssertTrue(client.canRefreshConnection(to: host, allowsLocalNetwork: false))
+        XCTAssertEqual(client.refreshAction(for: host, network: .unchecked), .retry(allowsLocalNetwork: true))
         localTailscaleIPv4 = nil
         let relay = try XCTUnwrap(RelayConfiguration(address: "192.0.2.10:4242", id: String(repeating: "a", count: 64)))
         XCTAssertTrue(client.applyRelay(relay))
         XCTAssertTrue(client.canRefreshConnection(to: host, allowsLocalNetwork: false))
+        XCTAssertEqual(client.refreshAction(for: host, network: .unchecked), .retry(allowsLocalNetwork: true))
+        XCTAssertEqual(client.refreshAction(for: host, network: .blocked), .retry(allowsLocalNetwork: false))
     }
 
     @MainActor
