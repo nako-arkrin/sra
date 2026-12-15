@@ -862,7 +862,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 }
 
-private final class StageLatencyHUD: NSVisualEffectView {
+final class StageLatencyHUD: NSVisualEffectView {
     private let labels = StageLatency.Stage.allCases.map { _ in NSTextField(labelWithString: "") }
 
     init() {
