@@ -341,11 +341,10 @@ pub unsafe extern "C" fn sra_start_host(
     } else {
         Arc::new(MockPlatform::default())
     };
-    let host = Arc::new(Host::new(
-        handle.identity.clone(),
-        handle.trust.clone(),
-        backend,
-    ));
+    let host = Arc::new(
+        Host::new(handle.identity.clone(), handle.trust.clone(), backend)
+            .with_listen_port(address.port()),
+    );
     let Ok(discovery) = Discovery::ipv4() else {
         return -1;
     };
@@ -480,8 +479,8 @@ pub unsafe extern "C" fn sra_discover(handle: *const SraHandle, timeout_ms: u32)
             Ok(Ok(peers)) => for peer in peers {
                 callbacks.event("discovered", json!({ "device": hex::encode(peer.id), "name": peer.name, "address": peer.address }));
             },
-            Ok(Err(error)) => callbacks.error(error),
-            Err(error) => callbacks.error(error),
+            Ok(Err(error)) => callbacks.event("discovery_error", json!(error.to_string())),
+            Err(error) => callbacks.event("discovery_error", json!(error.to_string())),
         }
         callbacks.event("discovery_ended", Value::Null);
     });
@@ -739,8 +738,8 @@ unsafe fn start_client_address(
         handle,
         host,
         network::Addresses {
-            lan: None,
             direct: vec![address],
+            ..Default::default()
         },
         trusted_only,
         resume,
@@ -761,8 +760,23 @@ fn start_client(
     if trusted_only && !handle.trust.knows(&host) {
         return SRA_ERR_NOT_PAIRED;
     }
-    let relay = *handle.relay.borrow();
-    if addresses.lan.is_none() && addresses.direct.is_empty() && relay.is_none() {
+    if let Some(tailscale) = addresses.tailscale
+        && (!trusted_only
+            || !matches!(tailscale.ip().octets(), [100, 64..=127, _, _])
+            || tailscale.port() == 0)
+    {
+        return -1;
+    }
+    let relay = if addresses.no_relay {
+        None
+    } else {
+        *handle.relay.borrow()
+    };
+    if addresses.lan.is_none()
+        && addresses.direct.is_empty()
+        && addresses.tailscale.is_none()
+        && relay.is_none()
+    {
         return -1;
     }
     let (tx, rx) = client::Commands::new();

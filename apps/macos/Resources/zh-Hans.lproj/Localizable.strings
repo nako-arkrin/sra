@@ -14,7 +14,9 @@
 "Reconnecting…" = "正在重新连接…";
 "Reconnecting to %@…" = "正在重新连接 %@…";
 "Unknown" = "未知";
-"SRA tries the local network, then the Mac’s direct address if supplied, then your relay if configured." = "SRA 会先尝试本地网络，再尝试已填写的 Mac 直连地址。如果仍无法连接，则尝试已配置的中继。";
+"SRA tries the local network first. Paired Macs can reconnect over Tailscale without a relay. Manual connections can also use a direct address or a configured relay." = "SRA 优先尝试本地网络。已配对的 Mac 可通过 Tailscale 重连，无需中继。手动连接也可使用直连地址或已配置的中继。";
+"Tailscale" = "Tailscale";
+"Tailscale Address" = "Tailscale 地址";
 "This Mac" = "这台 Mac";
 "Device ID" = "设备 ID";
 "Current UDP Port" = "当前 UDP 端口";
@@ -28,7 +30,6 @@
 "Remove Relay" = "移除中继";
 "Save Relay" = "保存中继";
 "Saving does not confirm that the relay is reachable. Relay changes keep direct connections open and apply to new outgoing connections." = "保存配置并不表示中继可访问。更改中继不会断开现有直连，并会在下次主动连接时生效。";
-"While this Mac is sharing with a relay configured, connect to other Macs manually." = "这台 Mac 正在共享且已配置中继时，请手动连接到其他 Mac。";
 "Could Not Update Relay" = "无法更新中继";
 "Connect to Mac…" = "连接到 Mac…";
 "Connect to a Mac" = "连接到 Mac";
