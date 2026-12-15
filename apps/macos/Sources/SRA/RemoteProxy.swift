@@ -5,7 +5,7 @@ import CryptoKit
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
         case open, close, frame, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
-        case latency, latencyVisibility
+        case latency, latencyVisibility, requestResize
     }
     let kind: Kind
     let id: UInt64
@@ -20,6 +20,7 @@ struct ProxyMessage: Codable {
     var requestID: String?
     var latency: StageLatency?
     var showLatencyOverlay: Bool?
+    var syncSize: Bool?
 }
 
 final class ProxyChannel: @unchecked Sendable {
@@ -256,7 +257,9 @@ enum RemoteProxyHelper {
                     channel.send(.init(kind: .input, id: surface.id, input: input))
                 }, onDropFiles: { drop in
                     channel.send(.init(kind: .dropFiles, id: surface.id, fileDrop: drop))
-                }, localIME: message.localIME == true)
+                }, localIME: message.localIME == true, requestResize: message.syncSize == true ? { bounds in
+                    channel.send(.init(kind: .requestResize, id: surface.id, width: bounds.width, height: bounds.height))
+                } : nil)
                 window.setInputPaused(message.paused == true)
                 window.updateLatency(message.latency)
                 window.setLatencyOverlayVisible(message.showLatencyOverlay == true)

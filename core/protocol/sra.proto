@@ -31,6 +31,7 @@ enum Capability {
   QOI = 1; LZ4 = 2; ZSTD = 3; INPUT = 4; CLIPBOARD = 5;
   AUDIO = 6; FILES = 7; VIRTUAL_DISPLAY = 8; HARDWARE_VIDEO = 9;
   WINDOW_CONTEXT = 10;
+  WINDOW_RESIZE_SYNC = 11;
 }
 message App {
   AppId app = 1;
@@ -56,6 +57,7 @@ message Window {
 }
 message WindowRef { WindowId window = 1; }
 message WindowGeometry { WindowId window = 1; Rect bounds = 2; }
+message WindowResizeRequest { WindowId window = 1; uint32 width = 2; uint32 height = 3; }
 message WindowTitle { WindowId window = 1; string title = 2; }
 message WindowParent { WindowId window = 1; WindowId parent = 2; }
 message WindowZorder { WindowId window = 1; sint32 order = 2; }
@@ -187,6 +189,7 @@ message Envelope {
     WindowRef window_context_request = 60;
     WindowContext window_context = 61;
     WindowContextRefresh window_context_refresh = 62;
+    WindowResizeRequest window_resize_request = 63;
     FilePermission file_permission = 55;
     FileTransferResult file_transfer_result = 56;
   }

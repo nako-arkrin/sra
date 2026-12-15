@@ -292,6 +292,48 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testSynchronizedResizeKeepsFrameAtHostSizeAndAppliesAuthoritativeBounds() throws {
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 8), app: .init(value: "mock"),
+                                    title: "SIMULATED", bounds: .init(width: 500, height: 300))
+        var requests: [NSSize] = []
+        let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: {
+            requests.append(NSSize(width: $0.width, height: $0.height))
+        })
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
+        controller.display(Data(count: 1000 * 600 * 4), width: 1000, height: 600)
+        XCTAssertEqual(canvas.imageRect.size, NSSize(width: 500, height: 300))
+
+        controller.windowWillStartLiveResize(Notification(name: NSWindow.willStartLiveResizeNotification))
+        window.setContentSize(NSSize(width: 700, height: 400))
+        XCTAssertEqual(canvas.imageRect.size, NSSize(width: 500, height: 300))
+        controller.resize(.init(width: 650, height: 350))
+        XCTAssertEqual(canvas.bounds.size, NSSize(width: 700, height: 400))
+        controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
+        XCTAssertEqual(requests.last, NSSize(width: 700, height: 400))
+
+        let requestCount = requests.count
+        controller.display(Data(count: 1200 * 700 * 4), width: 1200, height: 700)
+        XCTAssertEqual(canvas.imageRect.size, NSSize(width: 500, height: 300))
+        controller.resize(.init(width: 600, height: 350))
+        XCTAssertEqual(canvas.bounds.size, NSSize(width: 600, height: 350))
+        XCTAssertEqual(canvas.imageRect.size, canvas.bounds.size)
+        XCTAssertEqual(requests.count, requestCount)
+    }
+
+    @MainActor
+    func testHostResizeStaysOnOriginDisplay() {
+        let displays = [CGRect(x: -900, y: -100, width: 900, height: 800),
+                        CGRect(x: 0, y: 20, width: 1280, height: 700)]
+        XCTAssertEqual(MacHostBackend.clampedResize(CGSize(width: 1500, height: 900),
+                                                    origin: CGPoint(x: -500, y: -40), visibleFrames: displays),
+                       CGSize(width: 500, height: 740))
+        XCTAssertNil(MacHostBackend.clampedResize(CGSize(width: 300, height: 100),
+                                                  origin: CGPoint(x: -15, y: 300), visibleFrames: displays))
+    }
+
+    @MainActor
     func testSimulatedChannelRoundTripsFramesAndInput() async throws {
         let (a, b) = try ProxyChannel.pair()
         let parent = ProxyChannel(input: a, output: a)

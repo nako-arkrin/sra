@@ -166,6 +166,7 @@ impl Host {
                                 | Capability::Input
                                 | Capability::Clipboard
                                 | Capability::WindowContext
+                                | Capability::WindowResizeSync
                                 | Capability::Audio
                                 | Capability::Files
                         ) || (*cap == Capability::HardwareVideo && has_video)
@@ -262,6 +263,7 @@ impl Host {
             input_cap: caps(Capability::Input),
             clipboard_cap: caps(Capability::Clipboard),
             window_context_cap: caps(Capability::WindowContext),
+            window_resize_cap: caps(Capability::WindowResizeSync),
             last_window_context: None,
             window_context_refresh_budget: (Instant::now(), 0),
             audio_cap: caps(Capability::Audio),
@@ -446,6 +448,7 @@ struct Runtime<'a> {
     input_cap: bool,
     clipboard_cap: bool,
     window_context_cap: bool,
+    window_resize_cap: bool,
     last_window_context: Option<Instant>,
     window_context_refresh_budget: (Instant, u8),
     audio_cap: bool,
@@ -1001,6 +1004,9 @@ impl Runtime<'_> {
             Body::WindowContextRequest(reference) => {
                 self.send_window_context(reference.window, None, tx).await?;
             }
+            Body::WindowResizeRequest(request) if self.window_resize_cap => {
+                self.resize_window(request, &policy, tx).await?;
+            }
             Body::WindowMinimize(reference) => {
                 if let Some(window) = reference.window
                     && self.windows.contains_key(&window.value)
@@ -1034,6 +1040,54 @@ impl Runtime<'_> {
             _ => return reject(tx, "message is not supported on the control channel").await,
         }
         Ok(())
+    }
+
+    async fn resize_window(
+        &mut self,
+        request: sra_protocol::WindowResizeRequest,
+        policy: &PeerPolicy,
+        tx: &mut Sender,
+    ) -> Result<()> {
+        let Some(window) = request.window else {
+            return Ok(());
+        };
+        let id = window.value;
+        let Some(entry) = self
+            .windows
+            .get(&id)
+            .filter(|entry| self.visible(entry, policy))
+        else {
+            return Ok(());
+        };
+        let mut bounds = entry.window.bounds;
+        let allowed = self.input_cap && self.host.platform.remote_input_allowed();
+        let local = allowed && self.host.platform.local_input_active();
+        self.set_local_input_pause(local, policy, tx).await?;
+        if allowed
+            && !local
+            && !self.paused.contains(&id)
+            && (1..=16_384).contains(&request.width)
+            && (1..=16_384).contains(&request.height)
+            && let Ok(Some(actual)) =
+                self.host
+                    .platform
+                    .resize_for_peer(id, request.width, request.height, &self.peer)
+        {
+            bounds = Some(actual);
+            if let Some(previous) = self
+                .windows
+                .get_mut(&id)
+                .and_then(|entry| entry.window.bounds.as_mut())
+            {
+                previous.width = actual.width;
+                previous.height = actual.height;
+            }
+        }
+        tx.send(Body::WindowResize(WindowGeometry {
+            window: Some(window),
+            bounds,
+        }))
+        .await
     }
 
     async fn send_window_context(
@@ -1624,7 +1678,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use sra_graphics::{Decoder, EncodedVideo, FrameStatus, Image};
-    use sra_platform_api::{AppLauncher, MockPlatform};
+    use sra_platform_api::{AppLauncher, MockPlatform, WindowManager};
     use tokio::sync::oneshot;
 
     use super::*;
@@ -1707,6 +1761,7 @@ mod tests {
             input_cap: false,
             clipboard_cap: false,
             window_context_cap: false,
+            window_resize_cap: false,
             last_window_context: None,
             window_context_refresh_budget: (Instant::now(), 0),
             audio_cap: false,
@@ -1747,6 +1802,30 @@ mod tests {
     }
 
     impl CaptureHarness {
+        async fn resize(&mut self, window: u64, width: u32, height: u32) -> Result<(u32, u32)> {
+            self.channels
+                .control
+                .tx
+                .send(Body::WindowResizeRequest(
+                    sra_protocol::WindowResizeRequest {
+                        window: Some(WindowId { value: window }),
+                        width,
+                        height,
+                    },
+                ))
+                .await?;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Body::WindowResize(update) = self.channels.control.rx.receive().await? {
+                        assert_eq!(update.window, Some(WindowId { value: window }));
+                        let bounds = update.bounds.context("missing resize bounds")?;
+                        return Ok((bounds.width, bounds.height));
+                    }
+                }
+            })
+            .await?
+        }
+
         async fn start(
             platform: Arc<MockPlatform>,
             video: Option<Arc<dyn VideoEncoder>>,
@@ -1776,8 +1855,12 @@ mod tests {
             let task = tokio::spawn(async move {
                 let _listener = listener;
                 let mut runtime = capture_runtime(&host, tx, &[window]);
+                if let Some(entry) = host.platform.windows().unwrap().into_iter().next() {
+                    runtime.windows.insert(window, entry);
+                }
                 runtime.video_encoder = video;
                 runtime.input_cap = true;
+                runtime.window_resize_cap = true;
                 let _ = runtime
                     .run(
                         &server,
@@ -1828,6 +1911,40 @@ mod tests {
                 let _ = release.blocking_recv();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn resize_respects_local_priority_and_window_visibility() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let mut harness =
+            CaptureHarness::start(platform.clone(), None, Image::new(1, 1, vec![0; 4])?).await?;
+        let window = harness.window;
+        platform.set_local_input(true);
+        assert_eq!(harness.resize(window, 800, 600).await?, (64, 64));
+        platform.set_local_input(false);
+        assert_eq!(harness.resize(window, 800, 600).await?, (800, 600));
+        assert_eq!(harness.resize(window, u32::MAX, 600).await?, (800, 600));
+        harness
+            .channels
+            .control
+            .tx
+            .send(Body::WindowResizeRequest(
+                sra_protocol::WindowResizeRequest {
+                    window: Some(WindowId { value: window + 1 }),
+                    width: 100,
+                    height: 100,
+                },
+            ))
+            .await?;
+        assert_eq!(harness.resize(window, 640, 480).await?, (640, 480));
+        let windows = platform.windows()?;
+        assert_eq!(windows.len(), 1);
+        let bounds = windows[0]
+            .window
+            .bounds
+            .context("missing platform bounds")?;
+        assert_eq!((bounds.width, bounds.height), (640, 480));
+        harness.stop().await
     }
 
     #[tokio::test]

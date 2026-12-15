@@ -80,6 +80,15 @@ pub trait WindowCapture: Send + Sync {
 pub trait WindowManager: Send + Sync {
     fn windows(&self) -> Result<Vec<ManagedWindow>>;
     fn focus(&self, window: u64) -> Result<()>;
+    fn resize_for_peer(
+        &self,
+        _window: u64,
+        _width: u32,
+        _height: u32,
+        _peer: &[u8; 32],
+    ) -> Result<Option<Rect>> {
+        Ok(None)
+    }
     fn window_stage(&self, _stage: &'static str, _window: u64) {}
 }
 
@@ -408,6 +417,26 @@ impl WindowManager for MockPlatform {
         ensure!(state.windows.contains_key(&window), "unknown window");
         state.active_window = Some(window);
         Ok(())
+    }
+
+    fn resize_for_peer(
+        &self,
+        window: u64,
+        width: u32,
+        height: u32,
+        _peer: &[u8; 32],
+    ) -> Result<Option<Rect>> {
+        let mut state = self.0.lock().unwrap();
+        let Some(bounds) = state
+            .windows
+            .get_mut(&window)
+            .and_then(|entry| entry.window.bounds.as_mut())
+        else {
+            return Ok(None);
+        };
+        bounds.width = width;
+        bounds.height = height;
+        Ok(Some(*bounds))
     }
 }
 

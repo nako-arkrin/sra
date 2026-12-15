@@ -172,6 +172,21 @@ impl WindowManager for NativePlatform {
         self.request("focus", &window).map(|_| ())
     }
 
+    fn resize_for_peer(
+        &self,
+        window: u64,
+        width: u32,
+        height: u32,
+        peer: &[u8; 32],
+    ) -> Result<Option<sra_protocol::Rect>> {
+        self.json(
+            "resize_window",
+            &serde_json::json!({
+                "window": window, "width": width, "height": height, "peer": hex::encode(peer),
+            }),
+        )
+    }
+
     fn window_stage(&self, stage: &'static str, window: u64) {
         let _ = self.request("window_stage", &(stage, window));
     }
