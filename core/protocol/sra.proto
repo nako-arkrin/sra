@@ -56,8 +56,8 @@ message Window {
   string title = 4; Rect bounds = 5; AppId app = 6; bool can_quit = 7;
 }
 message WindowRef { WindowId window = 1; }
-message WindowGeometry { WindowId window = 1; Rect bounds = 2; }
-message WindowResizeRequest { WindowId window = 1; uint32 width = 2; uint32 height = 3; }
+message WindowGeometry { WindowId window = 1; Rect bounds = 2; optional uint64 request_id = 3; }
+message WindowResizeRequest { WindowId window = 1; uint32 width = 2; uint32 height = 3; optional uint64 request_id = 4; }
 message WindowTitle { WindowId window = 1; string title = 2; }
 message WindowParent { WindowId window = 1; WindowId parent = 2; }
 message WindowZorder { WindowId window = 1; sint32 order = 2; }

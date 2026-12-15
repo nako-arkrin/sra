@@ -738,7 +738,8 @@ final class CoreSession: ObservableObject {
             windowSurfaces[id]?.bounds = .init(width: w, height: h)
             detachedWindows.resize(id, bounds: .init(width: w, height: h))
             if let app = remoteWindows[id] {
-                proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, width: w, height: h))
+                let requestID = (resize["request_id"] as? NSNumber)?.uint64Value
+                proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, width: w, height: h, resizeRequestID: requestID))
             }
         } else if let raw = payload["WindowContext"], let data = try? JSONSerialization.data(withJSONObject: raw),
                   data.count < 60_000, let context = try? JSONDecoder().decode(RemoteWindowContext.self, from: data),
@@ -898,9 +899,12 @@ final class CoreSession: ObservableObject {
         case .requestResize:
             guard remoteWindowResize, activeProxyWindows.contains(message.id),
                   let width = message.width, let height = message.height else { return }
-            if !sendRemoteCommand(["command": "resize_window", "window": message.id, "width": width, "height": height]),
+            var command: [String: Any] = ["command": "resize_window", "window": message.id, "width": width, "height": height]
+            if let requestID = message.resizeRequestID { command["request_id"] = requestID }
+            if !sendRemoteCommand(command),
                let bounds = windowSurfaces[message.id]?.bounds {
-                proxies[appID]?.proxy.channel.send(.init(kind: .resize, id: message.id, width: bounds.width, height: bounds.height))
+                proxies[appID]?.proxy.channel.send(.init(kind: .resize, id: message.id, width: bounds.width, height: bounds.height,
+                                                          resizeRequestID: message.resizeRequestID))
             }
         case .input:
             guard let input = message.input, input.window.value == message.id,
