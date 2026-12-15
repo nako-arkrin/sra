@@ -129,7 +129,7 @@ final class MacHostBackend {
         }
         switch operation {
         case "capabilities":
-            var capabilities = ["Qoi", "Lz4", "Input", "WindowContext", "Files"]
+            var capabilities = ["Qoi", "Lz4", "Input", "WindowContext", "WindowResizeSync", "Files"]
             if screenRecordingAllowed() { capabilities.append("Audio") }
             if VideoToolboxCodec.isAvailable { capabilities.append("HardwareVideo") }
             return (try? JSONEncoder().encode(capabilities)) ?? Data()
@@ -155,6 +155,7 @@ final class MacHostBackend {
             if let id = try? JSONDecoder().decode(UInt64.self, from: body) { windowCaptures.stop(window: id) }
             return Data()
         case "input": return inject(body)
+        case "resize_window": return resizeWindow(body)
         case "window_context": return windowContext(body)
         case "window_context_input":
             struct Request: Decodable { let input: RemoteInput; let peer: String }
@@ -544,6 +545,59 @@ final class MacHostBackend {
         return header
     }
 
+    private func resizeWindow(_ body: Data) -> Data {
+        struct Request: Decodable {
+            let window: UInt64
+            let width: UInt32
+            let height: UInt32
+            let peer: String
+        }
+        struct Bounds: Encodable {
+            let x: Int
+            let y: Int
+            let width: Int
+            let height: Int
+        }
+        let unavailable = Data("null".utf8)
+        guard let request = try? JSONDecoder().decode(Request.self, from: body),
+              !HostLocalInput.isActive(), AXIsProcessTrusted(), screenRecordingAllowed(),
+              let surface = windows[request.window], canLaunch(surface.app.id, for: request.peer),
+              let process = NSRunningApplication(processIdentifier: surface.pid), !process.isTerminated,
+              let launchDate = process.launchDate, launchDate == processes[surface.pid]?.launchDate,
+              let current = CGWindowListCopyWindowInfo(.optionIncludingWindow, surface.window.windowID) as? [[String: Any]],
+              current.contains(where: {
+                  ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == surface.window.windowID &&
+                  ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == surface.pid &&
+                  ($0[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true
+              }),
+              let target = accessibilityWindow(surface, in: AXUIElementCreateApplication(surface.pid), exactIDOnly: true),
+              (axAttribute(target, "AXFullScreen") as? Bool) != true,
+              (axAttribute(target, kAXMinimizedAttribute) as? Bool) != true,
+              let frame = accessibilityBounds(target) else { return unavailable }
+        let desktopTop = CGDisplayBounds(CGMainDisplayID()).maxY
+        let visibleFrames = NSScreen.screens.map { screen in
+            let frame = screen.visibleFrame
+            return CGRect(x: frame.minX, y: desktopTop - frame.maxY, width: frame.width, height: frame.height)
+        }
+        let requested = CGSize(width: CGFloat(request.width), height: CGFloat(request.height))
+        if var size = Self.clampedResize(requested, origin: frame.origin, visibleFrames: visibleFrames),
+           size != frame.size, let value = AXValueCreate(.cgSize, &size), !HostLocalInput.isActive() {
+            _ = AXUIElementSetAttributeValue(target, kAXSizeAttribute as CFString, value)
+        }
+        guard let actual = accessibilityBounds(target) else { return unavailable }
+        return (try? JSONEncoder().encode(Bounds(x: Int(actual.minX), y: Int(actual.minY),
+                                                 width: Int(actual.width), height: Int(actual.height)))) ?? unavailable
+    }
+
+    static func clampedResize(_ requested: CGSize, origin: CGPoint, visibleFrames: [CGRect]) -> CGSize? {
+        guard requested.width > 0, requested.height > 0,
+              let screen = visibleFrames.first(where: { $0.contains(origin) }) else { return nil }
+        let width = floor(screen.maxX - origin.x), height = floor(screen.maxY - origin.y)
+        guard width >= 100, height >= 60 else { return nil }
+        return CGSize(width: min(width, max(100, requested.width)),
+                      height: min(height, max(60, requested.height)))
+    }
+
     private func inject(_ body: Data) -> Data {
         guard let input = try? JSONDecoder().decode(RemoteInput.self, from: body) else { return Data() }
         return inject(input, peer: nil)
@@ -826,7 +880,7 @@ final class MacHostBackend {
         return CFEqual(focused, target)
     }
 
-    private func accessibilityWindow(_ surface: Surface, in app: AXUIElement) -> AXUIElement? {
+    private func accessibilityWindow(_ surface: Surface, in app: AXUIElement, exactIDOnly: Bool = false) -> AXUIElement? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
               let candidates = value as? [AXUIElement] else { return nil }
@@ -836,6 +890,7 @@ final class MacHostBackend {
             return id
         }
         if let exact = ids.firstIndex(of: surface.window.windowID) { return candidates[exact] }
+        if exactIDOnly { return nil }
         let matches = candidates.indices.filter { ids[$0] == nil }.map { index in
             let window = candidates[index]
             var title: CFTypeRef?

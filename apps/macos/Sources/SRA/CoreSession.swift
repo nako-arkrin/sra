@@ -172,6 +172,7 @@ final class CoreSession: ObservableObject {
     private var windowLatencyThrottles: [UInt64: LatencyThrottle] = [:]
     private var activeProxyWindows: Set<UInt64> = []
     private var remoteWindowContext = false
+    private var remoteWindowResize = false
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
     #endif
     private var handle: OpaquePointer?
@@ -826,7 +827,8 @@ final class CoreSession: ObservableObject {
                     _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
                 }
                 channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
-                                   paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay))
+                                   paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay,
+                                   syncSize: remoteWindowResize))
                 channel.display(frame, id: id)
                 activeProxyWindows.insert(id)
                 sendRemoteCommand(["command": "restore", "window": id])
@@ -893,6 +895,13 @@ final class CoreSession: ObservableObject {
         }
         guard remoteWindows[message.id] == appID else { return }
         switch message.kind {
+        case .requestResize:
+            guard remoteWindowResize, activeProxyWindows.contains(message.id),
+                  let width = message.width, let height = message.height else { return }
+            if !sendRemoteCommand(["command": "resize_window", "window": message.id, "width": width, "height": height]),
+               let bounds = windowSurfaces[message.id]?.bounds {
+                proxies[appID]?.proxy.channel.send(.init(kind: .resize, id: message.id, width: bounds.width, height: bounds.height))
+            }
         case .input:
             guard let input = message.input, input.window.value == message.id,
                   !input.event.requiresWindowContext || (remoteWindowContext && !remoteInputPaused),
@@ -1091,6 +1100,7 @@ final class CoreSession: ObservableObject {
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             let capabilities = (payload["capabilities"] as? [String: Any])?["capabilities"] as? [Int]
             remoteWindowContext = capabilities?.contains(10) == true
+            remoteWindowResize = capabilities?.contains(11) == true
             #endif
             connected = connecting ?? connected
             let route = (payload["path"] as? String).flatMap(ConnectionRoute.init(rawValue:))
