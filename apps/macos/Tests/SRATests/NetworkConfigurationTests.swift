@@ -186,6 +186,16 @@ final class NetworkConfigurationTests: XCTestCase {
         XCTAssertNil(client.tailscaleAddresses.endpoints[hostID])
         XCTAssertNil(CoreSession(profile: clientProfile, name: "Reloaded", defaults: clientDefaults)
             .tailscaleAddresses.endpoints[hostID])
+
+        host.start(role: nil, keepTrustWhenInactive: true)
+        XCTAssertNil(host.hostPort)
+        try await Task.sleep(for: .milliseconds(300))
+        let restartedModel = AppModel(defaults: hostDefaults, profile: hostProfile, name: "Relay Test Host",
+                                      localTailscaleIPv4: { Tailscale.addresses(in: fakeInterfaces).first })
+        defer { restartedModel.core.start(role: nil, keepTrustWhenInactive: false) }
+        restartedModel.core.start(role: .host, keepTrustWhenInactive: false)
+        try await eventually("Sharing restarts") { restartedModel.core.hostPort != nil }
+        XCTAssertEqual(restartedModel.core.hostPort, port, "Previously paired clients still know this UDP port")
     }
 
     @MainActor
