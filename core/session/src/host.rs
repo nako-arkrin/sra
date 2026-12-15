@@ -574,6 +574,8 @@ impl Runtime<'_> {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut audio_ticks = tokio::time::interval(Duration::from_millis(10));
         audio_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut app_ticks = tokio::time::interval(Duration::from_secs(1));
+        app_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_capture = Instant::now();
         let mut earliest_capture = next_capture;
         let mut capture_order = VecDeque::new();
@@ -715,6 +717,10 @@ impl Runtime<'_> {
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
                     self.update_file_permission(policy.files, &mut control.tx, false).await?;
                     self.sync_clipboard(&mut clipboard.tx).await?;
+                }
+                _ = app_ticks.tick() => {
+                    self.policy()?;
+                    self.report_stopped_apps(&mut control.tx).await?;
                 }
             }
         }
@@ -905,7 +911,7 @@ impl Runtime<'_> {
                 {
                     return reject(tx, "application is not shared").await;
                 }
-                if !make_launch_room(&mut self.launched, self.host.platform.as_ref()) {
+                if !self.make_launch_room(tx).await? {
                     return reject(tx, "too many app instances in this session").await;
                 }
                 let policy = self.policy()?;
@@ -1227,6 +1233,36 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    async fn report_stopped_apps(&mut self, tx: &mut Sender) -> Result<()> {
+        let stopped: Vec<_> = self
+            .launched
+            .iter()
+            .filter(|(id, launch)| launch.quit_owned && !self.host.platform.is_running(**id))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stopped {
+            let launch = self.launched.remove(&id).unwrap();
+            tx.send(Body::AppStateChanged(AppStateChanged {
+                app: Some(launch.app),
+                instance: Some(AppInstanceId { value: id }),
+                running: false,
+                can_quit: false,
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn make_launch_room(&mut self, tx: &mut Sender) -> Result<bool> {
+        if self.launched.len() >= MAX_OPENED_INSTANCES {
+            self.report_stopped_apps(tx).await?;
+        }
+        Ok(make_launch_room(
+            &mut self.launched,
+            self.host.platform.as_ref(),
+        ))
+    }
+
     fn handle_blocked_pointer(&mut self, event: &sra_protocol::InputEvent) -> bool {
         if !self.pointer_blocked(event) {
             return false;
@@ -1515,7 +1551,7 @@ impl Runtime<'_> {
             self.file_staging.remove_completed(&incoming.path);
             return file_result(tx, transfer_id, false, "application is not shared", None).await;
         }
-        if !make_launch_room(&mut self.launched, self.host.platform.as_ref()) {
+        if !self.make_launch_room(tx).await? {
             self.file_staging.remove_completed(&incoming.path);
             return file_result(
                 tx,

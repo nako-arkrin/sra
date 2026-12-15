@@ -192,8 +192,10 @@ final class CoreSession: ObservableObject {
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
     private var pendingWindows: [UInt64: (surface: RemoteSurface, frame: RemoteFrameInbox.Frame?, latency: StageLatency?)] = [:]
     private var launchWatch = LaunchStageWatch()
+    @Published private var dockInstances = DockAppInstances()
+    @Published private var dockBackgroundApps: Set<String> = []
     private var appClosePromptActive = false
-    private var windowSurfaces: [UInt64: RemoteSurface] = [:]
+    @Published private var windowSurfaces: [UInt64: RemoteSurface] = [:]
     private var detachedWindows = DetachedProxyWindows()
     private var remoteWindows: [UInt64: String] = [:]
     private var windowLatencyThrottles: [UInt64: LatencyThrottle] = [:]
@@ -590,19 +592,63 @@ final class CoreSession: ObservableObject {
     }
 
     func launch(_ app: RemoteApp) {
-        guard Self.experimentalRemoteWindows, connected == app.device.id, !disconnecting, !reconnecting,
-              activeApplications.contains(app) else { return }
+        guard canUseRemoteApp(app) else { return }
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
-        let detached = detachedWindows.take(appID: app.id)
-        if !detached.isEmpty {
-            for surface in detached {
-                pendingWindows[surface.id] = (surface, nil, nil)
-                sendRemoteCommand(["command": "restore", "window": surface.id])
-            }
-            return
-        }
+        dockBackgroundApps.remove(app.id)
+        if focusProxy(for: app.id) || restoreDetachedWindows(for: app.id) { return }
         #endif
         sendRemoteCommand(["command": "launch", "app": app.id])
+    }
+
+    var dockApps: [RemoteApp] {
+        guard Self.experimentalRemoteWindows, let connected, !disconnecting, !reconnecting,
+              !activeApplications.isEmpty else { return [] }
+        return library.apps(for: connected)
+    }
+
+    private func canUseRemoteApp(_ app: RemoteApp) -> Bool {
+        Self.experimentalRemoteWindows && connected == app.device.id && !disconnecting && !reconnecting &&
+            activeApplications.contains(app)
+    }
+
+    func canQuitDockApp(_ app: RemoteApp) -> Bool {
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        return canUseRemoteApp(app) && dockInstances.quitTarget(for: app.id) != nil
+        #else
+        return false
+        #endif
+    }
+
+    func canKeepDockAppInBackground(_ app: RemoteApp) -> Bool {
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        return canUseRemoteApp(app) && !dockBackgroundApps.contains(app.id) &&
+            (dockInstances.quitTarget(for: app.id) != nil || windowSurfaces.values.contains { $0.app?.value == app.id })
+        #else
+        return false
+        #endif
+    }
+
+    func keepDockAppInBackground(_ app: RemoteApp) {
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        guard canKeepDockAppInBackground(app) else { return }
+        dockBackgroundApps.insert(app.id)
+        for instance in dockInstances.ownedInstances(for: app.id) {
+            launchWatch.cancel(instance: instance)
+        }
+        for surface in windowSurfaces.values where surface.app?.value == app.id {
+            detachProxy(surface.id)
+        }
+        #endif
+    }
+
+    func quitDockApp(_ app: RemoteApp) {
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        guard canUseRemoteApp(app), let instance = dockInstances.quitTarget(for: app.id) else { return }
+        dockBackgroundApps.remove(app.id)
+        _ = restoreDetachedWindows(for: app.id, instance: instance)
+        _ = focusProxy(for: app.id, instance: instance)
+        requestAppQuit(instance)
+        #endif
     }
 
     func openFile(_ url: URL, with app: RemoteApp) {
@@ -715,9 +761,18 @@ final class CoreSession: ObservableObject {
 
     private func applyWindowEvent(_ payload: [String: Any]) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
-        if let state = payload["AppStateChanged"] as? [String: Any], state["running"] as? Bool == true,
+        if let state = payload["AppStateChanged"] as? [String: Any], let running = state["running"] as? Bool,
            let instance = (state["instance"] as? [String: NSNumber])?["value"]?.uint64Value {
             let canQuit = state["can_quit"] as? Bool == true
+            guard running else {
+                dockInstances.remove(instance)
+                launchWatch.cancel(instance: instance)
+                return
+            }
+            if let app = (state["app"] as? [String: String])?["value"] {
+                if canQuit { dockInstances.recordOwned(instance, app: app) }
+                if dockBackgroundApps.contains(app) { return }
+            }
             let token = launchWatch.launched(instance)
             StageDiagnostics.log.notice("client launch_ack instance=\(instance, privacy: .public)")
             Task { [weak self] in
@@ -739,6 +794,7 @@ final class CoreSession: ObservableObject {
         } else if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
                   let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data) {
             let id = surface.id
+            dockInstances.record(surface)
             let previous = windowSurfaces[id]
             if reconnectSnapshot?.retain(surface, matching: previous) == true {
                 windowSurfaces[id] = surface
@@ -754,6 +810,13 @@ final class CoreSession: ObservableObject {
             }
             guard remoteWindows[id] == nil, pendingWindows.count < 8 else { return }
             windowSurfaces[surface.id] = surface
+            if let app = surface.app?.value, dockBackgroundApps.contains(app) {
+                launchWatch.cancel(instance: surface.instance?.value)
+                detachedWindows.insert(surface)
+                if reconnecting { reconnectMinimized.insert(id) }
+                sendRemoteCommand(["command": "minimize", "window": id])
+                return
+            }
             pendingWindows[surface.id] = (surface, nil, nil)
             let token = launchWatch.found(window: id, instance: surface.instance?.value)
             StageDiagnostics.log.notice("client window_create window=\(id, privacy: .public) instance=\(surface.instance?.value ?? 0, privacy: .public)")
@@ -842,6 +905,25 @@ final class CoreSession: ObservableObject {
     }
 
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+    private func focusProxy(for app: String, instance: UInt64? = nil) -> Bool {
+        guard let proxy = proxies[app]?.proxy else { return false }
+        let windows = remoteWindows.keys.filter {
+            remoteWindows[$0] == app && (instance == nil || windowSurfaces[$0]?.instance?.value == instance)
+        }
+        guard let id = windows.filter({ activeProxyWindows.contains($0) }).min() ?? windows.min() else { return false }
+        proxy.focus(window: id)
+        return true
+    }
+
+    private func restoreDetachedWindows(for app: String, instance: UInt64? = nil) -> Bool {
+        let surfaces = detachedWindows.take(appID: app, instance: instance)
+        for surface in surfaces {
+            pendingWindows[surface.id] = (surface, nil, nil)
+            sendRemoteCommand(["command": "restore", "window": surface.id])
+        }
+        return !surfaces.isEmpty
+    }
+
     private func openPendingWindow(_ id: UInt64) {
         guard !reconnecting, let (surface, pendingFrame, latency) = pendingWindows[id], let frame = pendingFrame,
               let app = activeApplications.first(where: { $0.id == surface.app?.value }) else { return }
@@ -869,10 +951,12 @@ final class CoreSession: ObservableObject {
             }
             remoteWindows[id] = app.id
             StageDiagnostics.log.notice("client proxy_created window=\(id, privacy: .public)")
-            if let channel = proxies[app.id]?.proxy.channel {
+            if let proxy = proxies[app.id]?.proxy {
                 if latency != nil {
                     _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
                 }
+                proxy.yieldActivation()
+                let channel = proxy.channel
                 channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
                                    paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay))
                 channel.display(frame, id: id)
@@ -929,24 +1013,30 @@ final class CoreSession: ObservableObject {
 
     private func offerAppClose(message: String, instance: UInt64?, canQuit: Bool,
                                keepRunning: () -> Void) {
-        guard !appClosePromptActive, let host = connected else { return }
+        guard !appClosePromptActive, !reconnecting, let host = connected else { return }
         let currentGeneration = generation
         appClosePromptActive = true
         defer { appClosePromptActive = false }
         let alert = RemoteAppClose.alert(message: message, canQuit: canQuit && instance != nil)
         NSApp.activate()
         let response = alert.runModal()
-        guard generation == currentGeneration, connected == host, !disconnecting else { return }
+        guard generation == currentGeneration, connected == host, !disconnecting, !reconnecting else { return }
         if response == .alertSecondButtonReturn, canQuit, let instance {
-            StageDiagnostics.log.notice("client app_quit_request instance=\(instance, privacy: .public)")
-            sendRemoteCommand(["command": "quit", "instance": instance])
+            requestAppQuit(instance)
         } else {
             keepRunning()
         }
     }
 
+    private func requestAppQuit(_ instance: UInt64) {
+        guard dockInstances.canQuit(instance) else { return }
+        StageDiagnostics.log.notice("client app_quit_request instance=\(instance, privacy: .public)")
+        sendRemoteCommand(["command": "quit", "instance": instance])
+    }
+
     private func detachProxy(_ id: UInt64) {
-        guard remoteWindows[id] != nil else { return }
+        guard remoteWindows[id] != nil || pendingWindows[id] != nil else { return }
+        _ = launchWatch.end(window: id)
         if let surface = windowSurfaces[id] { detachedWindows.insert(surface) }
         removeRemoteWindow(id)
         if reconnecting { reconnectMinimized.insert(id) }
@@ -1019,6 +1109,8 @@ final class CoreSession: ObservableObject {
         launchWatch = LaunchStageWatch()
         reconnectSnapshot = nil
         reconnectMinimized.removeAll()
+        dockInstances = DockAppInstances()
+        dockBackgroundApps.removeAll()
         pendingWindows.removeAll()
         windowSurfaces.removeAll()
         detachedWindows = DetachedProxyWindows()
@@ -1266,6 +1358,7 @@ final class CoreSession: ObservableObject {
             remoteInputPaused = false
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             reconnectSnapshot = nil
+            dockInstances = DockAppInstances()
             launchWatch = LaunchStageWatch()
             pendingWindows.removeAll()
             windowLatencyThrottles.removeAll()
@@ -1274,6 +1367,7 @@ final class CoreSession: ObservableObject {
             }
             #endif
             if let connected { library.markUnavailable(connected) }
+            activeApplications = []
             filesAllowed = false
             fileTransferStatus = nil
             connecting = connected

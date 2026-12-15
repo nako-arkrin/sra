@@ -71,6 +71,7 @@ struct SRAApp: App {
             .onChange(of: keepRunning, initial: true) { _, value in
                 appDelegate.keepRunningAfterLastWindow = value
             }
+            .modifier(DockStackConnection(delegate: appDelegate, core: model.core, enabled: dockStackEnabled))
             .onOpenURL { url in
                 if CoreSession.experimentalRemoteWindows && url.isFileURL {
                     model.core.pendingOpenFileURL = url
@@ -94,9 +95,10 @@ struct SRAApp: App {
                 .onChange(of: keepRunning, initial: true) { _, value in
                     appDelegate.keepRunningAfterLastWindow = value
                 }
+                .modifier(DockStackConnection(delegate: appDelegate, core: model.core, enabled: dockStackEnabled))
         }
 
-        MenuBarExtra(isInserted: .constant(keepRunning)) {
+        MenuBarExtra(isInserted: .constant(hostRunsInBackground)) {
             HostMenu(core: model.core, paused: sharingPaused) {
                 sharingPaused.toggle()
                 syncServices()
@@ -106,11 +108,13 @@ struct SRAApp: App {
         }
     }
 
-    private var keepRunning: Bool { setupComplete && role.hosts }
+    private var hostRunsInBackground: Bool { setupComplete && role.hosts }
+    private var dockStackEnabled: Bool { setupComplete && role.connects && CoreSession.experimentalRemoteWindows }
+    private var keepRunning: Bool { hostRunsInBackground || dockStackEnabled }
 
     private var serviceConfiguration: ServiceConfiguration {
         ServiceConfiguration(activeRole: role.serviceRole(setupComplete: setupComplete, sharingPaused: sharingPaused),
-                             keepTrustWhenInactive: keepRunning)
+                             keepTrustWhenInactive: hostRunsInBackground)
     }
 
     private func syncServices() {
@@ -127,9 +131,49 @@ private struct ServiceConfiguration: Equatable {
 @MainActor
 final class SRAApplicationDelegate: NSObject, NSApplicationDelegate {
     var keepRunningAfterLastWindow = false
+    var dockStack: DockAppStack?
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !keepRunningAfterLastWindow
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let dockStack else { return true }
+        dockStack.toggle()
+        return false
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        guard dockStack != nil else { return nil }
+        let menu = NSMenu()
+        menu.addItem(withTitle: String(localized: "Open SRA"), action: #selector(openLauncher), keyEquivalent: "")
+            .target = self
+        return menu
+    }
+
+    @objc private func openLauncher() { dockStack?.openLauncher() }
+}
+
+private struct DockStackConnection: ViewModifier {
+    let delegate: SRAApplicationDelegate
+    let core: CoreSession
+    let enabled: Bool
+    @Environment(\.openWindow) private var openWindow
+
+    func body(content: Content) -> some View {
+        content.onChange(of: enabled, initial: true) { _, enabled in
+            if enabled {
+                if delegate.dockStack == nil {
+                    delegate.dockStack = DockAppStack(core: core) { [openWindow] in
+                        openWindow(id: "launcher")
+                        NSApp.activate()
+                    }
+                }
+            } else {
+                delegate.dockStack?.dismiss()
+                delegate.dockStack = nil
+            }
+        }
     }
 }
 
