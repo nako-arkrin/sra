@@ -33,8 +33,8 @@ already-open window is a separate opt-in per paired device and applies only to
 shared apps. It does not change display, sleep, login, or system security settings.
 
 Select a nearby Mac in the Client launcher and click **Pair**. Compare the
-six-digit codes on both Macs, then click **Codes Match** on the Client and
-**Approve Pairing** on the Host. The shared core uses QUIC with pinned TLS 1.3;
+six-digit codes on both Macs, then click **Approve Pairing** on the Host.
+The Client only displays the code and can cancel. The shared core uses QUIC with pinned TLS 1.3;
 device seeds and trusted peer keys persist in Keychain. Already-paired devices
 reconnect automatically. **Forget Device** in Settings revokes trust.
 

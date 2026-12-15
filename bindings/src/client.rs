@@ -17,7 +17,7 @@ use sra_protocol::{
 use sra_relay::Relay;
 use sra_security::{DeviceId, Identity};
 use sra_session::{
-    Approval, Client, MAX_FILE_CHUNK, MAX_FILE_SIZE, NotPaired, RECONNECT_GRACE, Trust,
+    Client, MAX_FILE_CHUNK, MAX_FILE_SIZE, NotPaired, PairingCode, RECONNECT_GRACE, Trust,
     sanitize_filename,
 };
 use tokio::sync::{mpsc, watch};
@@ -153,7 +153,7 @@ impl CommandReceiver {
 pub(crate) struct Node {
     pub identity: Identity,
     pub trust: Trust,
-    pub approval: Option<Approval>,
+    pub allow_pairing: bool,
     pub callbacks: Callbacks,
     pub video_decoder: Option<Arc<dyn VideoDecoder>>,
     pub addresses: network::Addresses,
@@ -183,11 +183,20 @@ impl Node {
     }
 
     async fn connect(&self, resume: Option<SessionId>) -> Result<(Client, network::Path)> {
+        let callbacks = self.callbacks;
+        let show_code: Option<PairingCode> =
+            self.allow_pairing.then(|| {
+                Arc::new(move |peer: DeviceId, code: u32| {
+                    callbacks.event("pairing", json!({
+                    "peer": hex::encode(peer), "code": format!("{code:06}"), "role": "client",
+                }));
+                }) as PairingCode
+            });
         Client::connect_via(
             self.host,
             &self.identity,
             &self.trust,
-            self.approval.clone(),
+            show_code,
             resume,
             &self.capabilities(),
             network::connect(&self.addresses, self.relay, &self.identity, self.host),
@@ -195,7 +204,7 @@ impl Node {
         .await
     }
     pub async fn run(&self, mut commands: CommandReceiver) -> Result<()> {
-        let mut requested = self.resume.clone().filter(|_| self.approval.is_none());
+        let mut requested = self.resume.clone().filter(|_| !self.allow_pairing);
         let start = Instant::now();
         let mut elapsed = None;
         let mut attempts = 0;

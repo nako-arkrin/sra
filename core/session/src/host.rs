@@ -21,7 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     Approval, HOST_BUSY_CLOSE_CODE, HostBusy, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT,
-    PRE_AUTH_TIMEOUT, Trust, auth, exchange, files::FileStaging, valid_clipboard,
+    PRE_AUTH_TIMEOUT, PairingFailure, Trust, auth, exchange, files::FileStaging, valid_clipboard,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -157,7 +157,7 @@ impl Host {
         let approval = self.limit_approval(approval);
         let epoch = self.trust.epoch();
         let ((mut channels, (peer, both_trusted)), pending) = self
-            .admit_handshake(PAIRING_TIMEOUT, async {
+            .admit_handshake(PAIRING_TIMEOUT + 3 * PRE_AUTH_TIMEOUT, async {
                 let mut channels =
                     tokio::time::timeout(PRE_AUTH_TIMEOUT, Channels::establish(connection, true))
                         .await
@@ -166,12 +166,16 @@ impl Host {
                     &mut channels.control,
                     &self.identity,
                     &self.trust,
-                    None,
                     connection,
-                    Some(approval),
+                    auth::Pairing::Host(approval),
                     epoch,
                 )
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    if let Some(reason) = error.downcast_ref::<PairingFailure>() {
+                        connection.close(reason.close_code().into(), b"pairing failed");
+                    }
+                })?;
                 Ok((channels, peer))
             })
             .await

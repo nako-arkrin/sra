@@ -76,7 +76,7 @@ async fn input_to_frame_latency() -> Result<()> {
         host_id,
         &client_key,
         &trust,
-        approval,
+        Arc::new(|_, _| {}),
         None,
     )
     .await?;

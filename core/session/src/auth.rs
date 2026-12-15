@@ -2,23 +2,39 @@ use anyhow::{Context, Result, ensure};
 use sra_protocol::{Body, DeviceId, DevicePair};
 use sra_security::{Identity, Nonce, device_id, proof, random, sas, verify};
 
-use crate::{Approval, ApprovalRequest, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, Trust};
+use crate::{
+    Approval, ApprovalRequest, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, PairingCode,
+    PairingFailure, Trust,
+};
+
+pub(crate) enum Pairing {
+    Host(Approval),
+    Client {
+        expected_host: sra_security::DeviceId,
+        show_code: Option<PairingCode>,
+    },
+}
 
 pub(crate) async fn authenticate(
     stream: &mut sra_transport::Stream,
     identity: &Identity,
     trust: &Trust,
-    expected_host: Option<sra_security::DeviceId>,
     connection: &quinn::Connection,
-    approve: Option<Approval>,
+    pairing: Pairing,
     epoch: u64,
 ) -> Result<(sra_security::DeviceId, bool)> {
-    let is_host = expected_host.is_none();
+    let is_host = matches!(pairing, Pairing::Host(_));
     let binding = &sra_transport::binding(connection)?;
-    let known_only = approve.is_none();
+    let known_only = matches!(
+        pairing,
+        Pairing::Client {
+            show_code: None,
+            ..
+        }
+    );
     let nonce: Nonce = random();
     let key = identity.public_key();
-    let (peer_key, peer_nonce, peer_id, attempt, both_trusted) =
+    let (peer_key, peer_nonce, peer_id, attempt, both_trusted, host_approval_only) =
         tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
             let commitment = sra_security::commitment(binding, &key, &nonce, is_host);
             stream
@@ -67,7 +83,7 @@ pub(crate) async fn authenticate(
                 "identity mismatch"
             );
             ensure!(
-                expected_host.is_none_or(|expected| expected == peer_id),
+                !matches!(pairing, Pairing::Client { expected_host, .. } if expected_host != peer_id),
                 "wrong host identity"
             );
             ensure!(
@@ -88,6 +104,7 @@ pub(crate) async fn authenticate(
                 .send(Body::DevicePair(DevicePair {
                     known: Some(trusted),
                     known_only,
+                    host_approval_only: true,
                     ..Default::default()
                 }))
                 .await?;
@@ -98,7 +115,12 @@ pub(crate) async fn authenticate(
             if !both_trusted && (known_only || state.known_only) {
                 return Err(NotPaired.into());
             }
-            Ok::<_, anyhow::Error>((peer_key, peer_nonce, peer_id, attempt, both_trusted))
+            if !both_trusted && !state.host_approval_only {
+                return Err(PairingFailure::Incompatible.into());
+            }
+            Ok::<_, anyhow::Error>((
+                peer_key, peer_nonce, peer_id, attempt, both_trusted, state.host_approval_only,
+            ))
         })
         .await
         .context("device identity exchange timed out")??;
@@ -112,40 +134,61 @@ pub(crate) async fn authenticate(
         _ = attempt.invalidated() => Err(NotPaired.into()),
         error = connection.closed() => Err(error.into()),
         result = async {
-            let approved = if both_trusted {
-                true
-            } else if let Some(approve) = approve {
-                approve(ApprovalRequest {
-                    peer: peer_id,
-                    code: sas(binding, client, host),
-                    attempt: attempt.clone(),
-                })
-                .await
+            if both_trusted {
+                // Already-paired legacy peers still expect the symmetric trust acknowledgement.
+                if !host_approval_only {
+                    send_approval(stream).await?;
+                    receive_approval(stream, PRE_AUTH_TIMEOUT).await?;
+                }
+                attempt.finish()?;
             } else {
-                return Err(NotPaired.into());
-            };
-            ensure!(attempt.is_current(), NotPaired);
-            stream
-                .tx
-                .send(Body::DevicePair(DevicePair {
-                    approved: Some(approved),
-                    ..Default::default()
-                }))
-                .await?;
-            ensure!(approved, "pairing was not approved");
-            let approval_timeout = if both_trusted {
-                PRE_AUTH_TIMEOUT
-            } else {
-                PAIRING_TIMEOUT
-            };
-            let Body::DevicePair(peer) =
-                tokio::time::timeout(approval_timeout, stream.rx.receive()).await??
-            else {
-                anyhow::bail!("expected pairing approval")
-            };
-            ensure!(peer.approved == Some(true), "pairing was not approved");
-            attempt.finish()?;
+                let code = sas(binding, client, host);
+                match pairing {
+                    Pairing::Host(approve) => {
+                        let approved = tokio::time::timeout(PAIRING_TIMEOUT, approve(ApprovalRequest {
+                            peer: peer_id,
+                            code,
+                            attempt: attempt.clone(),
+                        }))
+                        .await
+                        .map_err(|_| PairingFailure::Expired)?;
+                        ensure!(approved, PairingFailure::Declined);
+                        attempt.finish()?;
+                        send_approval(stream).await?;
+                    }
+                    Pairing::Client { show_code: Some(show_code), .. } => {
+                        show_code(peer_id, code);
+                        receive_approval(stream, PAIRING_TIMEOUT).await?;
+                        attempt.finish()?;
+                    }
+                    Pairing::Client { show_code: None, .. } => return Err(NotPaired.into()),
+                }
+            }
             Ok((peer_id, both_trusted))
         } => result,
     }
+}
+
+async fn send_approval(stream: &mut sra_transport::Stream) -> Result<()> {
+    stream
+        .tx
+        .send(Body::DevicePair(DevicePair {
+            approved: Some(true),
+            ..Default::default()
+        }))
+        .await
+}
+
+async fn receive_approval(
+    stream: &mut sra_transport::Stream,
+    deadline: std::time::Duration,
+) -> Result<()> {
+    let Body::DevicePair(peer) = tokio::time::timeout(deadline, stream.rx.receive())
+        .await
+        .map_err(|_| PairingFailure::Expired)??
+    else {
+        anyhow::bail!("expected pairing approval")
+    };
+    ensure!(peer.approved == Some(true), PairingFailure::Declined);
+    Ok(())
 }

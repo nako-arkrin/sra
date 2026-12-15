@@ -61,7 +61,7 @@ async fn file_associations_open_with_app_drop_on_window_and_policy() -> Result<(
         host_id.id(),
         &client_id,
         &client_trust,
-        approve(),
+        Arc::new(|_, _| {}),
         None,
     )
     .await?;

@@ -28,6 +28,45 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(30);
 const NOT_PAIRED_CLOSE_CODE: u32 = 1;
 const HOST_BUSY_CLOSE_CODE: u32 = 2;
 
+#[derive(Clone, Copy, Debug)]
+pub enum PairingFailure {
+    Declined,
+    Expired,
+    Incompatible,
+}
+
+impl PairingFailure {
+    fn close_code(self) -> u32 {
+        match self {
+            Self::Declined => 3,
+            Self::Expired => 4,
+            Self::Incompatible => 5,
+        }
+    }
+
+    fn from_close(connection: &quinn::Connection) -> Option<Self> {
+        let Some(quinn::ConnectionError::ApplicationClosed(close)) = connection.close_reason()
+        else {
+            return None;
+        };
+        [Self::Declined, Self::Expired, Self::Incompatible]
+            .into_iter()
+            .find(|reason| close.error_code == reason.close_code().into())
+    }
+}
+
+impl std::fmt::Display for PairingFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Declined => "the host declined pairing",
+            Self::Expired => "the pairing code expired",
+            Self::Incompatible => "both Macs must support host-only pairing",
+        })
+    }
+}
+
+impl std::error::Error for PairingFailure {}
+
 #[derive(Debug)]
 pub struct NotPaired;
 
@@ -64,6 +103,8 @@ impl ApprovalRequest {
 
 pub type Approval =
     Arc<dyn Fn(ApprovalRequest) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+pub type PairingCode = Arc<dyn Fn(DeviceId, u32) + Send + Sync>;
 
 pub struct Client {
     connection: quinn::Connection,
@@ -104,7 +145,7 @@ impl Client {
         }
         tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
             let (connection, mut channels) =
-                authenticated_channels(endpoint, address, host, identity, trust, None).await?;
+                authenticated_channels(endpoint, address, host, identity, trust).await?;
             exchange(&mut channels, &[]).await?;
             channels
                 .control
@@ -130,7 +171,7 @@ impl Client {
         host: DeviceId,
         identity: &Identity,
         trust: &Trust,
-        approval: Approval,
+        show_code: PairingCode,
         resume: Option<SessionId>,
     ) -> Result<Self> {
         Self::connect_with_capabilities(
@@ -139,7 +180,7 @@ impl Client {
             host,
             identity,
             trust,
-            approval,
+            show_code,
             resume,
             DEFAULT_CLIENT_CAPABILITIES,
         )
@@ -153,7 +194,7 @@ impl Client {
         host: DeviceId,
         identity: &Identity,
         trust: &Trust,
-        approval: Approval,
+        show_code: PairingCode,
         resume: Option<SessionId>,
         capabilities: &[Capability],
     ) -> Result<Self> {
@@ -163,7 +204,7 @@ impl Client {
             host,
             identity,
             trust,
-            Some(approval),
+            Some(show_code),
             resume,
             capabilities,
         )
@@ -220,13 +261,13 @@ impl Client {
         host: DeviceId,
         identity: &Identity,
         trust: &Trust,
-        approval: Option<Approval>,
+        show_code: Option<PairingCode>,
         resume: Option<SessionId>,
         capabilities: &[Capability],
     ) -> Result<Self> {
         let open = async { Ok((sra_transport::connect(endpoint, address, host).await?, ())) };
         Ok(
-            Self::connect_via(host, identity, trust, approval, resume, capabilities, open)
+            Self::connect_via(host, identity, trust, show_code, resume, capabilities, open)
                 .await?
                 .0,
         )
@@ -237,14 +278,14 @@ impl Client {
         host: DeviceId,
         identity: &Identity,
         trust: &Trust,
-        approval: Option<Approval>,
+        show_code: Option<PairingCode>,
         resume: Option<SessionId>,
         capabilities: &[Capability],
         route: impl Future<Output = Result<(quinn::Connection, T)>>,
     ) -> Result<(Self, T)> {
         let epoch = trust.epoch();
-        let approval = if resume.is_some() { None } else { approval };
-        let known_only = approval.is_none();
+        let show_code = if resume.is_some() { None } else { show_code };
+        let known_only = show_code.is_none();
         if known_only && !trust.knows(&host) {
             return Err(NotPaired.into());
         }
@@ -255,9 +296,11 @@ impl Client {
                 &mut channels.control,
                 identity,
                 trust,
-                Some(host),
                 &connection,
-                approval,
+                auth::Pairing::Client {
+                    expected_host: host,
+                    show_code,
+                },
                 epoch,
             )
             .await;
@@ -270,6 +313,11 @@ impl Client {
                 )
             {
                 return Err(NotPaired.into());
+            }
+            if auth.is_err()
+                && let Some(reason) = PairingFailure::from_close(&connection)
+            {
+                return Err(reason.into());
             }
             auth?;
             let negotiated = exchange(&mut channels, capabilities).await?;
@@ -335,23 +383,23 @@ async fn authenticated_channels(
     host: DeviceId,
     identity: &Identity,
     trust: &Trust,
-    approval: Option<Approval>,
 ) -> Result<(quinn::Connection, Channels)> {
     let epoch = trust.epoch();
-    let known_only = approval.is_none();
     let connection = sra_transport::connect(endpoint, address, host).await?;
     let mut channels = Channels::establish(&connection, false).await?;
     let auth = auth::authenticate(
         &mut channels.control,
         identity,
         trust,
-        Some(host),
         &connection,
-        approval,
+        auth::Pairing::Client {
+            expected_host: host,
+            show_code: None,
+        },
         epoch,
     )
     .await;
-    if known_only && auth.is_err() && remote_revoked_trust(&connection) {
+    if auth.is_err() && remote_revoked_trust(&connection) {
         return Err(NotPaired.into());
     }
     auth?;

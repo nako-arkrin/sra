@@ -70,7 +70,7 @@ fn cross_network_prefers_direct_then_relays_without_bypassing_trust() -> anyhow:
                     host_id,
                     &node.identity,
                     &node.trust,
-                    Arc::new(|_| Box::pin(async { true })),
+                    Arc::new(|_, _| {}),
                     None,
                 )
                 .await?;
@@ -206,7 +206,7 @@ fn fetch_catalogs_from_two_paired_hosts_without_repairing() -> anyhow::Result<()
                     peer,
                     &client.identity,
                     &client.trust,
-                    Arc::new(|_| Box::pin(async { true })),
+                    Arc::new(|_, _| {}),
                     None,
                 )
                 .await?;
@@ -309,17 +309,14 @@ fn sealed_trust_save_failure_is_reported_at_pairing() -> anyhow::Result<()> {
         );
         let on_host = until(&rx, "pairing")?;
         let on_client = until(&client_events, "pairing")?;
-        for (handle, prompt) in [(host, on_host), (client, on_client)] {
-            assert_eq!(
-                unsafe {
-                    sra_pair_approve(handle, prompt["data"]["token"].as_u64().unwrap(), true)
-                },
-                0
-            );
-        }
+        assert!(on_client["data"].get("token").is_none());
+        let token = on_host["data"]["token"].as_u64().unwrap();
+        assert_eq!(unsafe { sra_pair_approve(host, token, true) }, 0);
         let failure = until(&rx, "host_connection_error")?;
         assert_eq!(failure["data"]["phase"], "pairing");
         assert_eq!(failure["data"]["reason"], "trust_persistence");
+        until(&client_events, "error")?;
+        assert!(!unsafe { sra_peer_is_trusted(client, peer.as_ptr()) });
         Ok(())
     });
     unsafe { sra_destroy(host) };
@@ -334,6 +331,56 @@ fn until(events: &mpsc::Receiver<Value>, kind: &str) -> anyhow::Result<Value> {
         }
     }
     anyhow::bail!("missing {kind}");
+}
+
+#[test]
+fn host_decline_and_timeout_leave_pairing_untrusted() -> anyhow::Result<()> {
+    for expected in [SRA_ERR_PAIRING_DECLINED, SRA_ERR_PAIRING_EXPIRED] {
+        with_event_handle(|host, host_events| {
+            with_event_handle(|client, client_events| {
+                assert_eq!(
+                    unsafe {
+                        sra_start_host(host, 0, c"Pairing".as_ptr(), None, std::ptr::null_mut())
+                    },
+                    0
+                );
+                let started = until(&host_events, "host_started")?;
+                let address = CString::new(format!("127.0.0.1:{}", started["data"]["port"]))?;
+                let peer = CString::new(hex::encode(unsafe { (*host).identity.id() }))?;
+                let client_peer = CString::new(hex::encode(unsafe { (*client).identity.id() }))?;
+                assert_eq!(
+                    unsafe { sra_start_client(client, address.as_ptr(), peer.as_ptr()) },
+                    0
+                );
+                let host_prompt = until(&host_events, "pairing")?;
+                let client_prompt = until(&client_events, "pairing")?;
+                assert_eq!(host_prompt["data"]["code"], client_prompt["data"]["code"]);
+                let token = host_prompt["data"]["token"].as_u64().unwrap();
+                assert!(client_prompt["data"].get("token").is_none());
+                if expected == SRA_ERR_PAIRING_DECLINED {
+                    assert_eq!(unsafe { sra_pair_approve(host, token, false) }, 0);
+                }
+                let failure = client_events.recv_timeout(Duration::from_secs(35))?;
+                assert_eq!(failure["event"], "error", "{failure}");
+                assert_eq!(failure["data"]["code"], expected, "{failure}");
+                let host_failure = until(&host_events, "host_connection_error")?;
+                assert_eq!(host_failure["data"]["phase"], "pairing");
+                assert_eq!(
+                    host_failure["data"]["reason"],
+                    if expected == SRA_ERR_PAIRING_DECLINED {
+                        "declined"
+                    } else {
+                        "expired"
+                    }
+                );
+                assert_eq!(unsafe { sra_pair_approve(host, token, true) }, -1);
+                assert!(!unsafe { sra_peer_is_trusted(host, client_peer.as_ptr()) });
+                assert!(!unsafe { sra_peer_is_trusted(client, peer.as_ptr()) });
+                Ok(())
+            })
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -364,10 +411,9 @@ fn accepted_pairing_when_host_is_busy() -> anyhow::Result<()> {
             let on_host = until(&host_events, "pairing")?;
             let on_client = until(events, "pairing")?;
             assert_eq!(on_host["data"]["code"], on_client["data"]["code"]);
-            for (handle, event) in [(host.cast_const(), on_host), (client, on_client)] {
-                let token = event["data"]["token"].as_u64().unwrap();
-                assert_eq!(unsafe { sra_pair_approve(handle, token, true) }, 0);
-            }
+            assert!(on_client["data"].get("token").is_none());
+            let token = on_host["data"]["token"].as_u64().unwrap();
+            assert_eq!(unsafe { sra_pair_approve(host, token, true) }, 0);
             Ok(())
         };
         with_event_handle(|first, first_events| {
@@ -488,11 +534,11 @@ fn host_relay_edits_keep_saved_direct_address_and_session() -> anyhow::Result<()
                 unsafe { sra_start_client(client, address.as_ptr(), peer.as_ptr()) },
                 0
             );
-            for (handle, events) in [(host, &host_events), (client, &client_events)] {
-                let prompt = wait(events, |event| event["event"] == "pairing")?;
-                let token = prompt["data"]["token"].as_u64().unwrap();
-                assert_eq!(unsafe { sra_pair_approve(handle, token, true) }, 0);
-            }
+            let prompt = wait(&host_events, |event| event["event"] == "pairing")?;
+            let client_prompt = wait(&client_events, |event| event["event"] == "pairing")?;
+            assert_eq!(prompt["data"]["code"], client_prompt["data"]["code"]);
+            let token = prompt["data"]["token"].as_u64().unwrap();
+            assert_eq!(unsafe { sra_pair_approve(host, token, true) }, 0);
             let connected = wait(&client_events, |event| event["event"] == "connected")?;
             assert_eq!(connected["data"]["path"], "direct");
             list_apps()?;
@@ -601,7 +647,7 @@ fn revoke_invalidates_native_pairing_tokens_until_explicit_repair() -> anyhow::R
                     host_node.trust.clone(),
                     Arc::new(MockPlatform::default()),
                 );
-                let approval = host_node.approval("host", 0);
+                let approval = host_node.host_approval(0);
                 tokio::spawn(async move {
                     while let Some(incoming) = endpoint.accept().await {
                         if let Ok(connection) = incoming.await {
@@ -621,36 +667,38 @@ fn revoke_invalidates_native_pairing_tokens_until_explicit_repair() -> anyhow::R
                 anyhow::ensure!(value["event"] == event, "expected {event}, got {value}");
                 Ok(value)
             };
-            let pair = || -> anyhow::Result<(u64, u64)> {
+            let pair = || -> anyhow::Result<u64> {
                 anyhow::ensure!(start() == 0, "could not start explicit pairing");
-                let a = receive(&host_events, "pairing")?;
+                let a = until(&host_events, "pairing")?;
                 let b = receive(&client_events, "pairing")?;
                 assert_eq!(a["data"]["code"], b["data"]["code"]);
-                Ok((
-                    a["data"]["token"].as_u64().unwrap(),
-                    b["data"]["token"].as_u64().unwrap(),
-                ))
+                assert!(b["data"].get("token").is_none());
+                Ok(a["data"]["token"].as_u64().unwrap())
             };
 
-            let (host_token, _) = pair()?;
+            let host_token = pair()?;
             assert_eq!(unsafe { sra_revoke_peer(host, client_peer.as_ptr()) }, 0);
             assert_eq!(unsafe { sra_pair_approve(host, host_token, true) }, -1);
             receive(&client_events, "error")?;
             assert!(!host_node.trust.knows(&client_id));
             assert!(!client_node.trust.knows(&host_id));
 
-            let (_, client_token) = pair()?;
+            let invalidated_host_token = pair()?;
             assert_eq!(unsafe { sra_revoke_peer(client, host_peer.as_ptr()) }, 0);
-            assert_eq!(unsafe { sra_pair_approve(client, client_token, true) }, -1);
             receive(&client_events, "error")?;
+            let closed = until(&host_events, "pairing_closed")?;
+            assert_eq!(closed["data"]["token"], invalidated_host_token);
+            assert_eq!(
+                unsafe { sra_pair_approve(host, invalidated_host_token, true) },
+                -1
+            );
             assert!(!host_node.trust.knows(&client_id));
             assert!(!client_node.trust.knows(&host_id));
 
-            let (fresh_host, fresh_client) = pair()?;
+            let fresh_host = pair()?;
             assert_ne!(fresh_host, host_token);
-            assert_ne!(fresh_client, client_token);
+            assert_ne!(fresh_host, invalidated_host_token);
             assert_eq!(unsafe { sra_pair_approve(host, fresh_host, true) }, 0);
-            assert_eq!(unsafe { sra_pair_approve(client, fresh_client, true) }, 0);
             receive(&client_events, "connected")?;
             assert!(host_node.trust.knows(&client_id));
             assert!(client_node.trust.knows(&host_id));
@@ -710,7 +758,7 @@ fn check_trusted_client(
                 host_id,
                 &client.identity,
                 &client.trust,
-                Arc::new(|_| Box::pin(async { true })),
+                Arc::new(|_, _| {}),
                 None,
             )
             .await?;
@@ -823,7 +871,7 @@ fn check_saved_session(force_close: bool) -> anyhow::Result<()> {
                     host_id,
                     &client.identity,
                     &client.trust,
-                    Arc::new(|_| Box::pin(async { true })),
+                    Arc::new(|_, _| {}),
                     None,
                 )
                 .await?;

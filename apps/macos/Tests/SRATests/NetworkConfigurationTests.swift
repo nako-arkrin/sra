@@ -147,10 +147,22 @@ final class NetworkConfigurationTests: XCTestCase {
         client.connectManually(to: hostID, directAddress: address)
         try await eventually("Both devices request pairing") { host.prompt != nil && client.prompt != nil }
         XCTAssertEqual(host.prompt?.code, client.prompt?.code)
-        host.answer(true)
+        XCTAssertNil(client.prompt?.hostToken)
         client.answer(true)
+        XCTAssertNotNil(client.prompt, "The client cannot approve pairing")
+        client.cancelPairing()
+        try await eventually("Cancel clears both prompts") {
+            client.connecting == nil && client.prompt == nil && host.prompt == nil
+        }
+        XCTAssertFalse(client.paired.contains { $0.id == hostID })
+        XCTAssertFalse(host.paired.contains { $0.id == clientID })
+
+        client.connectManually(to: hostID, directAddress: address)
+        try await eventually("Both devices show a new code") { host.prompt != nil && client.prompt != nil }
+        XCTAssertEqual(host.prompt?.code, client.prompt?.code)
+        host.answer(true)
         try await eventually("Paired client connects directly") {
-            client.connectionRoute == .direct && host.hostPeers.contains { $0.id == clientID }
+            client.connectionRoute == .direct && host.hostPeers.contains { $0.id == clientID } && client.prompt == nil
         }
         XCTAssertEqual(client.directAddresses[hostID], address)
         let tailscale = "100.64.0.42:\(port)"
