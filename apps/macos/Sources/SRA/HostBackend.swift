@@ -100,6 +100,7 @@ final class MacHostBackend {
         let peer: String
         let identity: LaunchIdentity
         let canQuit: Bool
+        let placementEpoch: UUID?
     }
 
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
@@ -305,6 +306,7 @@ final class MacHostBackend {
         guard screenRecordingAllowed() else { return Data(#""screen_recording_denied""#.utf8) }
         guard let app = catalogApp(id: payload.value),
               let url = app.launchURL, prepareVirtualDisplay() else { return nil }
+        let placementEpoch = virtualDisplay.placementEpoch
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
@@ -325,7 +327,8 @@ final class MacHostBackend {
             return nil
         }
         guard let identity = LaunchIdentity(process) else { return nil }
-        ownedLaunches[instance] = OwnedLaunch(app: app.id, peer: payload.peer, identity: identity, canQuit: true)
+        ownedLaunches[instance] = OwnedLaunch(app: app.id, peer: payload.peer, identity: identity,
+                                             canQuit: true, placementEpoch: placementEpoch)
         let now = ContinuousClock.now
         launchDiagnostics[pid] = (now.advanced(by: .seconds(10)), now)
         StageDiagnostics.log.notice("host launch_bound pid=\(pid, privacy: .public) instance=\(instance, privacy: .public)")
@@ -371,6 +374,7 @@ final class MacHostBackend {
             : nil
         let createsNewInstance = targetSurface == nil
         guard !createsNewInstance || prepareVirtualDisplay() else { return nil }
+        let placementEpoch = virtualDisplay.placementEpoch
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
 
         let process: NSRunningApplication?
@@ -398,13 +402,14 @@ final class MacHostBackend {
               process.bundleURL?.resolvingSymlinksInPath() == appURL,
               let instance = instanceID(for: process) else { return nil }
         let isNewInstance = !existing.contains(process.processIdentifier)
-        if virtualDisplay.enabled && !isNewInstance { return nil }
+        if placementEpoch != nil && !isNewInstance { return nil }
         guard canOpenFile(app.id, for: payload.peer) else {
             if isNewInstance { process.terminate() }
             return nil
         }
         if isNewInstance, let identity = LaunchIdentity(process) {
-            ownedLaunches[instance] = OwnedLaunch(app: app.id, peer: payload.peer, identity: identity, canQuit: false)
+            ownedLaunches[instance] = OwnedLaunch(app: app.id, peer: payload.peer, identity: identity,
+                                                 canQuit: false, placementEpoch: placementEpoch)
         }
         return try? JSONSerialization.data(withJSONObject: [
             "instance": instance,
@@ -540,7 +545,8 @@ final class MacHostBackend {
     private func placeOnVirtualDisplay(_ surface: Surface, process: NSRunningApplication) -> Bool {
         guard virtualDisplay.enabled, let owned = ownedLaunches[surface.instance],
               owned.identity == LaunchIdentity(process) else { return true }
-        return virtualDisplay.placeWindow(surface.window.frame, ownerConnected: connectedPeers.contains(owned.peer),
+        return virtualDisplay.placeWindow(surface.window.frame, launchEpoch: owned.placementEpoch,
+                                          ownerConnected: connectedPeers.contains(owned.peer),
                                           allowed: canLaunch(owned.app, for: owned.peer)) { destination in
             var origin = destination
             let app = AXUIElementCreateApplication(surface.pid)
@@ -641,7 +647,10 @@ final class MacHostBackend {
             guard Self.raiseAndConfirmFocus(raise: {
                 guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return false }
                 _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
-                if !virtualDisplay.enabled || ownedLaunches[surface.instance].map({ connectedPeers.contains($0.peer) }) != true {
+                let onVirtualDisplay = ownedLaunches[surface.instance].map {
+                    virtualDisplay.managesLaunch($0.placementEpoch, ownerConnected: connectedPeers.contains($0.peer))
+                } == true
+                if !onVirtualDisplay {
                     _ = process.activate(options: [])
                 }
                 return true
