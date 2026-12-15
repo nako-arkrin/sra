@@ -87,16 +87,37 @@ struct ResumableSessions: Equatable {
     }
 }
 
+struct ReconnectWindowSnapshot {
+    private(set) var missing: Set<UInt64>
+
+    mutating func retain(_ surface: RemoteSurface, matching previous: RemoteSurface?) -> Bool {
+        guard missing.contains(surface.id), let previous,
+              previous.app?.value == surface.app?.value,
+              previous.instance?.value == surface.instance?.value else { return false }
+        missing.remove(surface.id)
+        return true
+    }
+
+    mutating func remove(_ id: UInt64) { missing.remove(id) }
+}
+
 private final class EventContext {
     weak var session: CoreSession?
     let generation: UUID
-    let frames = RemoteFrameInbox()
+    private let frameLock = NSLock()
+    private var frameInbox = RemoteFrameInbox()
     let audio = RemoteAudioInbox()
     let videoCodec = VideoToolboxCodec()
 
     init(_ session: CoreSession, generation: UUID) {
         self.session = session
         self.generation = generation
+    }
+
+    var frames: RemoteFrameInbox { frameLock.withLock { frameInbox } }
+
+    func separateReconnectFrames() {
+        frameLock.withLock { frameInbox = RemoteFrameInbox() }
     }
 }
 
@@ -171,6 +192,8 @@ final class CoreSession: ObservableObject {
     private var remoteWindows: [UInt64: String] = [:]
     private var windowLatencyThrottles: [UInt64: LatencyThrottle] = [:]
     private var activeProxyWindows: Set<UInt64> = []
+    private var reconnectSnapshot: ReconnectWindowSnapshot?
+    private var reconnectMinimized: Set<UInt64> = []
     private var remoteWindowContext = false
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
     #endif
@@ -267,6 +290,9 @@ final class CoreSession: ObservableObject {
                         guard let context, let json, count <= Int.max else { return }
                         let contextObject = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
                         let data = Data(bytes: json, count: Int(count))
+                        if (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["event"] as? String == "reconnecting" {
+                            contextObject.separateReconnectFrames()
+                        }
                         DispatchQueue.main.async {
                             contextObject.session?.event(data, generation: contextObject.generation)
                         }
@@ -274,10 +300,11 @@ final class CoreSession: ObservableObject {
                         guard let context, let rgba, width > 0, height > 0, width <= 4096, height <= 2160,
                               count == UInt(width) * UInt(height) * 4 else { return }
                         let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
-                        if owner.frames.append(window: window, frame: .init(bytes: Data(bytes: rgba, count: Int(count)),
-                                                                            width: Int(width), height: Int(height))) {
+                        let inbox = owner.frames
+                        if inbox.append(window: window, frame: .init(bytes: Data(bytes: rgba, count: Int(count)),
+                                                                    width: Int(width), height: Int(height))) {
                             DispatchQueue.main.async {
-                                let frames = owner.frames.drain()
+                                let frames = inbox.drain()
                                 guard let session = owner.session, session.generation == owner.generation else { return }
                                 for (window, frame) in frames {
                                     session.displayRemoteFrame(frame, window: window)
@@ -525,7 +552,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func requestCatalog() {
-        guard let handle, connected != nil, !disconnecting else { return }
+        guard let handle, connected != nil, !disconnecting, !reconnecting else { return }
         _ = sra_client_send(handle, #"{"command":"list_apps"}"#)
     }
 
@@ -556,7 +583,7 @@ final class CoreSession: ObservableObject {
     }
 
     func launch(_ app: RemoteApp) {
-        guard Self.experimentalRemoteWindows, connected == app.device.id, !disconnecting,
+        guard Self.experimentalRemoteWindows, connected == app.device.id, !disconnecting, !reconnecting,
               activeApplications.contains(app) else { return }
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         let detached = detachedWindows.take(appID: app.id)
@@ -674,7 +701,7 @@ final class CoreSession: ObservableObject {
 
     @discardableResult
     private func sendRemoteCommand(_ command: [String: Any]) -> Bool {
-        guard let handle, connected != nil, !disconnecting,
+        guard let handle, connected != nil, !disconnecting, !reconnecting,
               let data = try? JSONSerialization.data(withJSONObject: command) else { return false }
         return sra_client_send(handle, String(decoding: data, as: UTF8.self)) == 0
     }
@@ -703,11 +730,24 @@ final class CoreSession: ObservableObject {
             StageDiagnostics.log.notice("client app_quit_result instance=\(instance, privacy: .public) requested=\(requested, privacy: .public)")
             if !requested { error = String(localized: "The Host did not accept the request to quit this application.") }
         } else if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
-           let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data),
-           remoteWindows[surface.id] == nil, pendingWindows.count < 8 {
+                  let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data) {
+            let id = surface.id
+            let previous = windowSurfaces[id]
+            if reconnectSnapshot?.retain(surface, matching: previous) == true {
+                windowSurfaces[id] = surface
+                detachedWindows.update(surface)
+                if let app = remoteWindows[id] {
+                    proxies[app]?.proxy.channel.send(.init(kind: .updateSurface, id: id, surface: surface,
+                                                           localIME: remoteWindowContext))
+                    return
+                }
+                if reconnectMinimized.contains(id) { return }
+            } else if reconnectSnapshot?.missing.contains(id) == true {
+                forgetRemoteWindow(id)
+            }
+            guard remoteWindows[id] == nil, pendingWindows.count < 8 else { return }
             windowSurfaces[surface.id] = surface
             pendingWindows[surface.id] = (surface, nil, nil)
-            let id = surface.id
             let token = launchWatch.found(window: id, instance: surface.instance?.value)
             StageDiagnostics.log.notice("client window_create window=\(id, privacy: .public) instance=\(surface.instance?.value ?? 0, privacy: .public)")
             Task { [weak self] in
@@ -719,10 +759,7 @@ final class CoreSession: ObservableObject {
         } else if let destroy = payload["WindowDestroy"] as? [String: Any],
                   let id = (destroy["window"] as? [String: NSNumber])?["value"]?.uint64Value {
             StageDiagnostics.log.notice("client window_closed window=\(id, privacy: .public) reason=WindowDestroy")
-            _ = launchWatch.end(window: id)
-            windowSurfaces.removeValue(forKey: id)
-            detachedWindows.remove(id)
-            removeRemoteWindow(id)
+            forgetRemoteWindow(id)
         } else if let minimize = payload["WindowMinimize"] as? [String: Any],
                   let id = (minimize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
                   remoteWindows[id] == nil, let surface = windowSurfaces[id] {
@@ -743,6 +780,8 @@ final class CoreSession: ObservableObject {
                   data.count < 60_000, let context = try? JSONDecoder().decode(RemoteWindowContext.self, from: data),
                   let app = remoteWindows[context.window.value], activeProxyWindows.contains(context.window.value) {
             proxies[app]?.proxy.channel.send(.init(kind: .context, id: context.window.value, context: context))
+        } else if payload["SessionReady"] != nil, reconnecting {
+            finishWindowReconnect()
         } else if let rejection = payload["RequestRejected"] as? [String: Any],
                   let reason = rejection["reason"] as? String, !reason.isEmpty {
             switch reason {
@@ -782,6 +821,7 @@ final class CoreSession: ObservableObject {
 
     private func displayRemoteFrame(_ frame: RemoteFrameInbox.Frame, window: UInt64) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        guard connected != nil, !disconnecting, reconnectSnapshot?.missing.contains(window) != true else { return }
         if launchWatch.end(window: window) {
             StageDiagnostics.log.notice("client first_frame_decoded window=\(window, privacy: .public)")
         }
@@ -796,7 +836,7 @@ final class CoreSession: ObservableObject {
 
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
     private func openPendingWindow(_ id: UInt64) {
-        guard let (surface, pendingFrame, latency) = pendingWindows[id], let frame = pendingFrame,
+        guard !reconnecting, let (surface, pendingFrame, latency) = pendingWindows[id], let frame = pendingFrame,
               let app = activeApplications.first(where: { $0.id == surface.app?.value }) else { return }
         pendingWindows.removeValue(forKey: id)
         do {
@@ -814,6 +854,7 @@ final class CoreSession: ObservableObject {
                         self.windowLatencyThrottles.removeValue(forKey: id)
                         self.deactivateProxy(id)
                         if let surface = self.windowSurfaces[id] { self.detachedWindows.insert(surface) }
+                        if self.reconnecting { self.reconnectMinimized.insert(id) }
                         self.sendRemoteCommand(["command": "minimize", "window": id])
                     }
                 }
@@ -834,6 +875,32 @@ final class CoreSession: ObservableObject {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    private func forgetRemoteWindow(_ id: UInt64) {
+        _ = launchWatch.end(window: id)
+        windowSurfaces.removeValue(forKey: id)
+        detachedWindows.remove(id)
+        reconnectSnapshot?.remove(id)
+        reconnectMinimized.remove(id)
+        removeRemoteWindow(id)
+    }
+
+    private func finishWindowReconnect() {
+        guard let snapshot = reconnectSnapshot, !disconnecting else { return }
+        for id in snapshot.missing { forgetRemoteWindow(id) }
+        reconnectSnapshot = nil
+        reconnecting = false
+        for id in reconnectMinimized { sendRemoteCommand(["command": "minimize", "window": id]) }
+        reconnectMinimized.removeAll()
+        for id in activeProxyWindows { sendRemoteCommand(["command": "restore", "window": id]) }
+        for (id, app) in remoteWindows {
+            proxies[app]?.proxy.channel.send(.init(kind: .inputPaused, id: id, paused: remoteInputPaused))
+            proxies[app]?.proxy.channel.send(.init(kind: .reconnecting, id: id, paused: false))
+        }
+        for id in Array(pendingWindows.keys) { openPendingWindow(id) }
+        if playAppAudio { sendRemoteCommand(["command": "audio", "enabled": true]) }
+        requestCatalog()
     }
 
     private func removeRemoteWindow(_ id: UInt64) {
@@ -875,11 +942,13 @@ final class CoreSession: ObservableObject {
         guard remoteWindows[id] != nil else { return }
         if let surface = windowSurfaces[id] { detachedWindows.insert(surface) }
         removeRemoteWindow(id)
+        if reconnecting { reconnectMinimized.insert(id) }
         sendRemoteCommand(["command": "minimize", "window": id])
     }
 
     private func proxyEvent(_ message: ProxyMessage, appID: String) {
         if message.kind == .dropFiles, let drop = message.fileDrop {
+            guard !reconnecting else { return }
             if message.id == 0 {
                 if let app = activeApplications.first(where: { $0.id == appID }) {
                     for path in drop.paths {
@@ -894,7 +963,7 @@ final class CoreSession: ObservableObject {
         guard remoteWindows[message.id] == appID else { return }
         switch message.kind {
         case .input:
-            guard let input = message.input, input.window.value == message.id,
+            guard !reconnecting, let input = message.input, input.window.value == message.id,
                   !input.event.requiresWindowContext || (remoteWindowContext && !remoteInputPaused),
                   let data = try? JSONEncoder().encode(input),
                   let event = try? JSONSerialization.jsonObject(with: data) else { return }
@@ -905,6 +974,10 @@ final class CoreSession: ObservableObject {
             if let request = message.requestID { command["request_id"] = request }
             sendRemoteCommand(command)
         case .close:
+            if reconnecting {
+                detachProxy(message.id)
+                return
+            }
             guard RemoteAppClose.shouldAsk(otherWindows: remoteWindows.contains(where: {
                 $0.key != message.id && $0.value == appID
             })) else {
@@ -918,9 +991,11 @@ final class CoreSession: ObservableObject {
             }
         case .minimize:
             deactivateProxy(message.id)
+            if reconnecting { reconnectMinimized.insert(message.id) }
             sendRemoteCommand(["command": "minimize", "window": message.id])
         case .restore:
             activeProxyWindows.insert(message.id)
+            reconnectMinimized.remove(message.id)
             proxies[appID]?.proxy.channel.send(.init(kind: .inputPaused, id: message.id, paused: remoteInputPaused))
             sendRemoteCommand(["command": "restore", "window": message.id])
         default: break
@@ -935,6 +1010,8 @@ final class CoreSession: ObservableObject {
         remoteInputPaused = false
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         launchWatch = LaunchStageWatch()
+        reconnectSnapshot = nil
+        reconnectMinimized.removeAll()
         pendingWindows.removeAll()
         windowSurfaces.removeAll()
         detachedWindows = DetachedProxyWindows()
@@ -1088,12 +1165,18 @@ final class CoreSession: ObservableObject {
                                         deadline: .now.advanced(by: PairingPrompt.lifetime))
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
         case "connected":
+            let resumed = payload["resumed"] as? Bool == true
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             let capabilities = (payload["capabilities"] as? [String: Any])?["capabilities"] as? [Int]
             remoteWindowContext = capabilities?.contains(10) == true
+            if reconnecting, Self.experimentalRemoteWindows {
+                if !resumed { closeRemoteWindows() }
+                reconnectSnapshot = ReconnectWindowSnapshot(missing: Set(windowSurfaces.keys))
+            }
             #endif
             connected = connecting ?? connected
             let route = (payload["path"] as? String).flatMap(ConnectionRoute.init(rawValue:))
+            StageDiagnostics.log.notice("client connected path=\(route?.rawValue ?? "unknown", privacy: .public) resumed=\(resumed, privacy: .public)")
             connectionRoute = route
             if let connected {
                 automaticHosts.manualHosts.remove(connected)
@@ -1109,7 +1192,7 @@ final class CoreSession: ObservableObject {
                 automaticHosts.enabled = true
                 lastDisconnectedHost = nil
             }
-            resetConnectionAttempt()
+            resetConnectionAttempt(keepReconnecting: reconnecting && Self.experimentalRemoteWindows)
             pollTrust()
             if Self.experimentalRemoteWindows, playAppAudio {
                 sendRemoteCommand(["command": "audio", "enabled": true])
@@ -1167,7 +1250,21 @@ final class CoreSession: ObservableObject {
                 }
             }
         case "reconnecting":
-            closeRemoteWindows()
+            let reason = payload["reason"] as? String ?? "unknown"
+            StageDiagnostics.log.notice("client reconnecting path=\(self.connectionRoute?.rawValue ?? "unknown", privacy: .public) reason=\(reason, privacy: .public)")
+            stageLatency = nil
+            summaryLatencyThrottle = LatencyThrottle()
+            stopRemoteAudio()
+            remoteInputPaused = false
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            reconnectSnapshot = nil
+            launchWatch = LaunchStageWatch()
+            pendingWindows.removeAll()
+            windowLatencyThrottles.removeAll()
+            for (id, app) in remoteWindows {
+                proxies[app]?.proxy.channel.send(.init(kind: .reconnecting, id: id, paused: true))
+            }
+            #endif
             if let connected { library.markUnavailable(connected) }
             filesAllowed = false
             fileTransferStatus = nil
@@ -1219,9 +1316,9 @@ final class CoreSession: ObservableObject {
         }
     }
 
-    private func resetConnectionAttempt() {
+    private func resetConnectionAttempt(keepReconnecting: Bool = false) {
         connecting = nil
-        reconnecting = false
+        if !keepReconnecting { reconnecting = false }
         manualConnection = false
         allowsPairing = false
         pendingDirectAddress = nil
