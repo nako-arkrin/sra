@@ -390,11 +390,13 @@ final class AppModel: ObservableObject {
         defaults.set(names, forKey: "selectedAppNames")
     }
 
-    init(defaults: UserDefaults = .standard, profile: String = "default", name: String? = nil) {
+    init(defaults: UserDefaults = .standard, profile: String = "default", name: String? = nil,
+         localTailscaleIPv4: @escaping () -> String? = Tailscale.localIPv4) {
         self.defaults = defaults
         var name = name ?? Host.current().localizedName ?? "Mac"
         while name.utf8.count > 120 { name.removeLast() }
-        core = CoreSession(profile: profile, name: name.isEmpty ? "Mac" : name, defaults: defaults)
+        core = CoreSession(profile: profile, name: name.isEmpty ? "Mac" : name, defaults: defaults,
+                           localTailscaleIPv4: localTailscaleIPv4)
         sharing = defaults.string(forKey: "sharingMode").flatMap(SharingMode.init(rawValue:)) ?? .selected
         selected = Set(defaults.stringArray(forKey: "selectedApps") ?? [])
         selectedAppNames = defaults.dictionary(forKey: "selectedAppNames") as? [String: String] ?? [:]

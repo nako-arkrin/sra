@@ -2,6 +2,24 @@ import XCTest
 @testable import SRA
 
 final class AutomaticHostSelectionTests: XCTestCase {
+    func testRememberedTailscaleHostCanReconnectWithoutDiscoveryButNotAfterRevocation() {
+        let remote = RemoteDevice(id: "remote", name: "Remote")
+        let nearby = RemoteDevice(id: "nearby", name: "Nearby")
+        let now = ContinuousClock.now
+        let trusted = Set([remote.id, nearby.id])
+        var selection = AutomaticHostSelection(manualHosts: [])
+        XCTAssertEqual(selection.nextHost(in: [], trusted: trusted, remembered: [remote]), remote)
+        XCTAssertEqual(selection.nextHost(in: [nearby], trusted: trusted, remembered: [remote]), nearby)
+        XCTAssertEqual(selection.nextHost(in: [nearby], trusted: trusted, remembered: [remote],
+                                          preferred: remote.id), remote)
+        selection.triedTailscale(remote.id, now: now)
+        XCTAssertNil(selection.nextHost(in: [], trusted: trusted, remembered: [remote], now: now))
+        XCTAssertEqual(selection.nextHost(in: [], trusted: trusted, remembered: [remote],
+                                          now: now.advanced(by: .seconds(15))), remote)
+        XCTAssertNil(selection.nextHost(in: [], trusted: [], remembered: [remote]))
+        selection.forget(remote.id)
+        XCTAssertNil(selection.nextHost(in: [], trusted: trusted, remembered: [remote]))
+    }
     func testManualDisconnectOnlyPausesCatalogForThatMac() {
         let disconnected = RemoteDevice(id: "first", name: "First Mac")
         let other = RemoteDevice(id: "second", name: "Second Mac")

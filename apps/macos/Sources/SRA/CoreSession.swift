@@ -26,14 +26,26 @@ private final class PlatformResponse: @unchecked Sendable {
 struct AutomaticHostSelection {
     var enabled = true
     var manualHosts: Set<String>
+    private var retryAfter: [String: ContinuousClock.Instant] = [:]
+
+    init(manualHosts: Set<String>) { self.manualHosts = manualHosts }
 
     mutating func forget(_ peer: String) {
         manualHosts.insert(peer)
+        retryAfter.removeValue(forKey: peer)
     }
 
-    func nextHost(in devices: [RemoteDevice], trusted: Set<String>) -> RemoteDevice? {
+    mutating func triedTailscale(_ peer: String, now: ContinuousClock.Instant = .now) {
+        retryAfter[peer] = now.advanced(by: .seconds(15))
+    }
+
+    func nextHost(in devices: [RemoteDevice], trusted: Set<String>, remembered: [RemoteDevice] = [],
+                  preferred: String? = nil, now: ContinuousClock.Instant = .now) -> RemoteDevice? {
         guard enabled else { return nil }
-        return devices.first { trusted.contains($0.id) && !manualHosts.contains($0.id) }
+        let candidates = (devices + remembered).filter {
+            trusted.contains($0.id) && !manualHosts.contains($0.id) && (retryAfter[$0.id].map { $0 <= now } ?? true)
+        }
+        return candidates.first { $0.id == preferred } ?? candidates.first
     }
 
     func allowsCatalog(for peer: String, disconnectedHost: String?) -> Bool {
@@ -108,6 +120,7 @@ final class CoreSession: ObservableObject {
     private let profile: String
     private let name: String
     private let defaults: UserDefaults
+    private let localTailscaleIPv4: () -> String?
     weak var model: AppModel?
     private var hostBackend: MacHostBackend?
     private lazy var audioPlayer = RemoteAudioPlayer()
@@ -139,6 +152,11 @@ final class CoreSession: ObservableObject {
     private var trust: CoreTrust?
     private var addresses: [String: String] = [:]
     @Published private(set) var directAddresses: [String: String]
+    @Published private(set) var tailscaleAddresses: PairedTailscaleAddresses {
+        didSet {
+            if oldValue != tailscaleAddresses { defaults.set(tailscaleAddresses.endpoints, forKey: "pairedTailscaleAddresses") }
+        }
+    }
     private var found: [String: (RemoteDevice, String)] = [:]
     private var names: [String: String]
     @Published private(set) var connecting: String?
@@ -155,7 +173,7 @@ final class CoreSession: ObservableObject {
     }
     private var manualConnection = false
     private var allowsPairing = false
-    private var pendingDirectAddress: (address: String, lan: String?)?
+    private var pendingDirectAddress: (address: String, lan: String?, tailscale: String?)?
     private var resumableSessions: ResumableSessions {
         didSet {
             if oldValue != resumableSessions { defaults.set(resumableSessions.sessions, forKey: "resumableSessions") }
@@ -174,13 +192,16 @@ final class CoreSession: ObservableObject {
             || promptQueue.contains { $0.host && $0.secondsRemaining() > 0 }
     }
 
-    init(profile: String, name: String, defaults: UserDefaults) {
+    init(profile: String, name: String, defaults: UserDefaults,
+         localTailscaleIPv4: @escaping () -> String? = Tailscale.localIPv4) {
         self.profile = profile
         self.name = name
         self.defaults = defaults
+        self.localTailscaleIPv4 = localTailscaleIPv4
         let relaySettings = defaults.dictionary(forKey: "crossNetworkRelay") as? [String: String]
         relay = RelayConfiguration(address: relaySettings?["address"] ?? "", id: relaySettings?["id"] ?? "")
         directAddresses = defaults.dictionary(forKey: "crossNetworkDirectAddresses") as? [String: String] ?? [:]
+        tailscaleAddresses = PairedTailscaleAddresses(defaults.dictionary(forKey: "pairedTailscaleAddresses") as? [String: String] ?? [:])
         shareAppAudio = defaults.bool(forKey: "shareAppAudio")
         playAppAudio = defaults.bool(forKey: "playAppAudio")
         names = defaults.dictionary(forKey: "pairedDeviceNames") as? [String: String] ?? [:]
@@ -314,7 +335,7 @@ final class CoreSession: ObservableObject {
     private func startHost(_ handle: OpaquePointer, context: UnsafeMutableRawPointer) {
         guard let model else { return }
         let generation = self.generation
-        hostBackend = MacHostBackend(model: model, audioEnabled: { [weak self] in
+        hostBackend = MacHostBackend(model: model, localTailscaleIPv4: localTailscaleIPv4, audioEnabled: { [weak self] in
             self?.shareAppAudio == true
         }, peerIsTrusted: { [weak self] peer in
             guard let self, self.generation == generation, let handle = self.handle else { return false }
@@ -810,6 +831,7 @@ final class CoreSession: ObservableObject {
             return
         }
         automaticHosts.forget(device.id)
+        tailscaleAddresses.forget(device.id)
         directAddresses.removeValue(forKey: device.id)
         defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
         resumableSessions.forget(device.id)
@@ -820,39 +842,37 @@ final class CoreSession: ObservableObject {
         pollTrust()
     }
 
-    private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil) {
+    private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil,
+                         tailscaleAvailable: Bool? = nil) {
         let direct = directAddress ?? directAddresses[device.id]
+        let trustedOnly = !manual || paired.contains { $0.id == device.id }
+        let tailscale = trustedOnly
+            ? tailscaleAddresses.endpoints[device.id].flatMap { (tailscaleAvailable ?? (localTailscaleIPv4() != nil)) ? $0 : nil }
+            : nil
         let routes = NetworkAddresses(lan: addresses[device.id], direct: direct.map { [$0] } ?? [],
-                                      allowsFallback: manual)
+                                      tailscale: tailscale, allowsFallback: manual)
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
               connecting == nil, connected == nil, !disconnecting, catalogRequests[device.id] == nil else {
             if manual { error = CoreError.failed.localizedDescription }
             return
         }
-        let trustedOnly = !manual || paired.contains { $0.id == device.id }
         let session = trustedOnly ? resumableSessions.session(for: device.id) : nil
-        let result: Int32
-        if !routes.allowsFallback, let relay {
-            // Clearing the relay would also unregister a running Host.
-            guard sra_host_generation(handle) == 0 else { return }
-            guard configureRelay(nil, on: handle) else { return }
-            // The core snapshots relay settings when starting a connection.
-            defer { _ = configureRelay(relay, on: handle) }
-            result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
-        } else {
-            result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
-        }
+        if !manual && tailscale != nil { automaticHosts.triedTailscale(device.id) }
+        let result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
         if result == 0 {
             connecting = device.id
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
             allowsPairing = !trustedOnly
-            pendingDirectAddress = directAddress.map { ($0, routes.lan) }
+            pendingDirectAddress = directAddress.map { ($0, routes.lan, routes.tailscale) }
             names[device.id] = device.name
             defaults.set(names, forKey: "pairedDeviceNames")
         } else {
-            if result == SRA_ERR_NOT_PAIRED { automaticHosts.forget(device.id) }
+            if result == SRA_ERR_NOT_PAIRED {
+                automaticHosts.forget(device.id)
+                tailscaleAddresses.forget(device.id)
+            }
             if manual {
                 error = result == SRA_ERR_NOT_PAIRED
                     ? String(localized: "This Mac is no longer paired. Forget it in Settings, then pair again.")
@@ -888,9 +908,19 @@ final class CoreSession: ObservableObject {
                 library.markUnavailable(peer)
                 catalogRefresh.removeValue(forKey: peer)
             }
-            if let known = automaticHosts.nextHost(in: devices.filter { catalogRequests[$0.id] == nil },
-                                                   trusted: trust?.trustedIDs ?? []) {
-                connect(known, manual: false)
+            if connected == nil && connecting == nil && !disconnecting {
+                let tailscaleAvailable = !tailscaleAddresses.endpoints.isEmpty && localTailscaleIPv4() != nil
+                let nearby = devices.filter { catalogRequests[$0.id] == nil }
+                let remembered = tailscaleAvailable ? paired.filter {
+                    addresses[$0.id] == nil && catalogRequests[$0.id] == nil && tailscaleAddresses.endpoints[$0.id] != nil
+                } : []
+                if let known = automaticHosts.nextHost(in: nearby, trusted: trust?.trustedIDs ?? [],
+                                                       remembered: remembered,
+                                                       preferred: lastDisconnectedHost.flatMap {
+                                                           tailscaleAvailable && tailscaleAddresses.endpoints[$0] != nil ? $0 : nil
+                                                       }) {
+                    connect(known, manual: false, tailscaleAvailable: tailscaleAvailable)
+                }
             }
             requestCatalog()
             refreshLibrary()
@@ -926,7 +956,8 @@ final class CoreSession: ObservableObject {
                 automaticHosts.manualHosts.remove(connected)
                 resumableSessions.record(payload["session"] as? String, for: connected)
                 if let pending = pendingDirectAddress,
-                   let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pending.address, lan: pending.lan, via: route) {
+                   let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pending.address, lan: pending.lan,
+                                                                                via: route, tailscale: pending.tailscale) {
                     directAddresses[connected] = confirmedAddress
                     defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
                 }
@@ -947,6 +978,7 @@ final class CoreSession: ObservableObject {
                   sra_peer_is_trusted(handle, peer) else { return }
             if let list = payload["list"] as? [String: Any], let apps = RemoteApp.catalog(from: list, device: device),
                addresses[peer] != nil, allowsCatalog(for: peer) {
+                tailscaleAddresses.record(list["tailscale_address"] as? String, for: peer, trusted: true)
                 var updated = library
                 updated.replace(apps, for: peer)
                 if updated != library { library = updated }
@@ -954,6 +986,7 @@ final class CoreSession: ObservableObject {
                 library.markUnavailable(peer)
                 if payload["code"] as? Int32 == SRA_ERR_NOT_PAIRED {
                     automaticHosts.forget(peer)
+                    tailscaleAddresses.forget(peer)
                     library.retainPaired((trust?.trustedIDs ?? []).subtracting([peer]))
                 }
             }
@@ -962,13 +995,15 @@ final class CoreSession: ObservableObject {
             if Self.experimentalRemoteWindows, connected != nil { applyWindowEvent(payload) }
             if let id = connected, !disconnecting, sra_peer_is_trusted(handle, id),
                let list = payload["AppList"] as? [String: Any],
-               let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))),
-               catalog != activeApplications || !library.availablePeers.contains(id) {
-                activeApplications = catalog
-                library.replace(catalog, for: id)
-                #if DEBUG || SRA_EXPERIMENTAL_TRIAL
-                for id in Array(pendingWindows.keys) { openPendingWindow(id) }
-                #endif
+               let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))) {
+                tailscaleAddresses.record(list["tailscale_address"] as? String, for: id, trusted: true)
+                if catalog != activeApplications || !library.availablePeers.contains(id) {
+                    activeApplications = catalog
+                    library.replace(catalog, for: id)
+                    #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+                    for id in Array(pendingWindows.keys) { openPendingWindow(id) }
+                    #endif
+                }
             }
         case "reconnecting":
             closeRemoteWindows()
@@ -995,6 +1030,7 @@ final class CoreSession: ObservableObject {
             if notPaired,
                let peer = connecting ?? lastDisconnectedHost {
                 automaticHosts.forget(peer)
+                tailscaleAddresses.forget(peer)
                 library.retainPaired((trust?.trustedIDs ?? []).subtracting([peer]))
             }
             if manualConnection && !disconnecting {
@@ -1036,6 +1072,7 @@ final class CoreSession: ObservableObject {
 
     private func publishPaired() {
         let trusted = trust?.trustedIDs ?? []
+        tailscaleAddresses.retain(trusted)
         library.retainPaired(trusted)
         catalogRefresh = catalogRefresh.filter { trusted.contains($0.key) }
         paired = trusted.map { RemoteDevice(id: $0, name: displayName($0)) }

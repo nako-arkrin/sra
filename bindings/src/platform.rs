@@ -156,6 +156,10 @@ impl AppDiscovery for NativePlatform {
     fn apps(&self) -> Result<Vec<App>> {
         self.json("apps", &())
     }
+
+    fn tailscale_ipv4(&self) -> Option<String> {
+        self.json("tailscale_ipv4", &()).ok()
+    }
 }
 
 impl AppLauncher for NativePlatform {

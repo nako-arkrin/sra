@@ -27,6 +27,7 @@ final class MacHostBackend {
 
     private unowned let model: AppModel
     private let scan: () -> [InstalledApp]
+    private let localTailscaleIPv4: () -> String?
     private let screenRecordingAllowed: () -> Bool
     private let peerIsTrusted: (String) -> Bool
     private let audioEnabled: () -> Bool
@@ -56,11 +57,13 @@ final class MacHostBackend {
 
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
          screenRecordingAllowed: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
+         localTailscaleIPv4: @escaping () -> String? = Tailscale.localIPv4,
          audioEnabled: @escaping () -> Bool = { false },
          peerIsTrusted: @escaping (String) -> Bool = { _ in false },
          fileOpener: FileOpener? = nil) {
         self.model = model
         self.scan = scan
+        self.localTailscaleIPv4 = localTailscaleIPv4
         self.screenRecordingAllowed = screenRecordingAllowed
         self.peerIsTrusted = peerIsTrusted
         self.audioEnabled = audioEnabled
@@ -68,6 +71,9 @@ final class MacHostBackend {
     }
 
     func request(_ operation: String, body: Data) async -> Data? {
+        if operation == "tailscale_ipv4" {
+            return try? JSONEncoder().encode(localTailscaleIPv4() ?? "")
+        }
         if !CoreSession.experimentalRemoteWindows {
             switch operation {
             case "capabilities", "windows": return Data("[]".utf8)

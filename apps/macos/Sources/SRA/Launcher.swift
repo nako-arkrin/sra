@@ -36,6 +36,9 @@ struct Launcher: View {
         for device in core.devices where core.paired.contains(where: { $0.id == device.id }) {
             devices[device.id] = device
         }
+        for device in core.paired where devices[device.id] == nil && core.tailscaleAddresses.endpoints[device.id] != nil {
+            devices[device.id] = device
+        }
         if let id = core.connected, devices[id] == nil {
             devices[id] = core.paired.first { $0.id == id }
         }
@@ -244,7 +247,8 @@ struct Launcher: View {
 
                 if let peer = selectedPeer, core.connected == nil, core.connecting == nil,
                    permissions.network != .blocked, let device = libraryDevices.first(where: { $0.id == peer }),
-                   (core.devices.contains(where: { $0.id == peer }) || core.directAddresses[peer] != nil || core.relay != nil),
+                   (core.devices.contains(where: { $0.id == peer }) || core.directAddresses[peer] != nil
+                    || core.tailscaleAddresses.endpoints[peer] != nil || core.relay != nil),
                    CoreSession.experimentalRemoteWindows || !core.isCatalogAvailable(peer) {
                     Button("Connect to \(device.name)") { core.connectManually(to: device) }
                         .disabled(core.catalogRequests[peer] != nil)
@@ -256,6 +260,16 @@ struct Launcher: View {
                         .disabled(!canConnect)
                         .padding(.horizontal, 24)
                         .padding(.bottom, 12)
+                }
+                if let peer = selectedPeer, core.paired.contains(where: { $0.id == peer }),
+                   let address = core.tailscaleAddresses.endpoints[peer] {
+                    LabeledContent("Tailscale Address") {
+                        Text(address).monospacedDigit().textSelection(.enabled)
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 12)
                 }
 
                 if permissions.network == .blocked && core.library.isEmpty {
