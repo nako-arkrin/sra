@@ -96,6 +96,17 @@ final class CoreSession: ObservableObject {
     @Published private(set) var connected: String?
     @Published private(set) var connectionRoute: ConnectionRoute?
     @Published private(set) var stageLatency: StageLatency?
+    @Published var showLatencyOverlay = false {
+        didSet {
+            guard showLatencyOverlay != oldValue else { return }
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            for (id, app) in remoteWindows {
+                proxies[app]?.proxy.channel.send(.init(kind: .latencyVisibility, id: id,
+                                                       showLatencyOverlay: showLatencyOverlay))
+            }
+            #endif
+        }
+    }
     @Published private(set) var reconnecting = false
     @Published private(set) var deviceID: String?
     @Published private(set) var hostPort: UInt16?
@@ -109,6 +120,7 @@ final class CoreSession: ObservableObject {
     private let profile: String
     private let name: String
     private let defaults: UserDefaults
+    private var summaryLatencyThrottle = LatencyThrottle()
     weak var model: AppModel?
     private var hostBackend: MacHostBackend?
     private lazy var audioPlayer = RemoteAudioPlayer()
@@ -130,6 +142,7 @@ final class CoreSession: ObservableObject {
     private var windowSurfaces: [UInt64: RemoteSurface] = [:]
     private var detachedWindows = DetachedProxyWindows()
     private var remoteWindows: [UInt64: String] = [:]
+    private var windowLatencyThrottles: [UInt64: LatencyThrottle] = [:]
     private var activeProxyWindows: Set<UInt64> = []
     private var remoteWindowContext = false
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
@@ -708,6 +721,7 @@ final class CoreSession: ObservableObject {
                     self.proxies.removeValue(forKey: app.id)
                     for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
                         self.remoteWindows.removeValue(forKey: id)
+                        self.windowLatencyThrottles.removeValue(forKey: id)
                         self.deactivateProxy(id)
                         if let surface = self.windowSurfaces[id] { self.detachedWindows.insert(surface) }
                         self.sendRemoteCommand(["command": "minimize", "window": id])
@@ -717,8 +731,11 @@ final class CoreSession: ObservableObject {
             }
             remoteWindows[id] = app.id
             if let channel = proxies[app.id]?.proxy.channel {
+                if latency != nil {
+                    _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
+                }
                 channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
-                                   paused: remoteInputPaused, latency: latency))
+                                   paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay))
                 channel.display(frame, id: id)
                 activeProxyWindows.insert(id)
                 sendRemoteCommand(["command": "restore", "window": id])
@@ -730,6 +747,7 @@ final class CoreSession: ObservableObject {
 
     private func removeRemoteWindow(_ id: UInt64) {
         pendingWindows.removeValue(forKey: id)
+        windowLatencyThrottles.removeValue(forKey: id)
         deactivateProxy(id)
         guard let app = remoteWindows.removeValue(forKey: id) else { return }
         if remoteWindows.values.contains(app) {
@@ -788,6 +806,7 @@ final class CoreSession: ObservableObject {
 
     private func closeRemoteWindows() {
         stageLatency = nil
+        summaryLatencyThrottle = LatencyThrottle()
         stopRemoteAudio()
         remoteInputPaused = false
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
@@ -795,6 +814,7 @@ final class CoreSession: ObservableObject {
         windowSurfaces.removeAll()
         detachedWindows = DetachedProxyWindows()
         remoteWindows.removeAll()
+        windowLatencyThrottles.removeAll()
         activeProxyWindows.removeAll()
         let active = proxies
         proxies.removeAll()
@@ -966,10 +986,15 @@ final class CoreSession: ObservableObject {
                   let id = payload["window"] as? UInt64,
                   let data = try? JSONSerialization.data(withJSONObject: payload),
                   let latency = try? JSONDecoder().decode(StageLatency.self, from: data) else { return }
-            if stageLatency != latency { stageLatency = latency }
+            let now = ContinuousClock.now
+            if stageLatency != latency, summaryLatencyThrottle.allowsUpdate(at: now) {
+                stageLatency = latency
+            }
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             if let app = remoteWindows[id] {
-                proxies[app]?.proxy.channel.send(.init(kind: .latency, id: id, latency: latency))
+                if windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: now) {
+                    proxies[app]?.proxy.channel.send(.init(kind: .latency, id: id, latency: latency))
+                }
             } else {
                 pendingWindows[id]?.latency = latency
             }
