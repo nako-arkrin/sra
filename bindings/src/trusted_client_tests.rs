@@ -623,7 +623,7 @@ fn stopping_host_releases_its_udp_port_with_a_live_connection() -> anyhow::Resul
         let started = until(&events, "host_started")?;
         let port = started["data"]["port"].as_u64().unwrap() as u16;
         let node = unsafe { &*handle };
-        let (client, connection) = node.runtime.block_on(async {
+        let (client, connection, channels) = node.runtime.block_on(async {
             let client = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
             let connection = sra_transport::connect(
                 &client,
@@ -631,7 +631,16 @@ fn stopping_host_releases_its_udp_port_with_a_live_connection() -> anyhow::Resul
                 node.identity.id(),
             )
             .await?;
-            anyhow::Ok((client, connection))
+            let channels = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut channels = sra_transport::Channels::establish(&connection, false).await?;
+                anyhow::ensure!(matches!(
+                    channels.control.rx.receive().await?,
+                    sra_protocol::Body::DevicePair(_)
+                ));
+                anyhow::Ok(channels)
+            })
+            .await??;
+            anyhow::Ok((client, connection, channels))
         })?;
         assert!(connection.close_reason().is_none());
         assert_eq!(unsafe { sra_stop_host(handle) }, 0);
@@ -641,11 +650,11 @@ fn stopping_host_releases_its_udp_port_with_a_live_connection() -> anyhow::Resul
         let close = node.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), connection.closed()).await
         })?;
-        assert!(matches!(
-            close,
-            quinn::ConnectionError::ApplicationClosed(_)
-        ));
-        drop((client, connection));
+        anyhow::ensure!(
+            matches!(close, quinn::ConnectionError::ApplicationClosed(_)),
+            "unexpected peer close after stopping host: {close:?}"
+        );
+        drop((client, connection, channels));
         Ok(())
     })
 }

@@ -26,9 +26,10 @@ struct NetworkAddresses: Encodable {
     }
 
     init(lan: String?, direct: [String], tailscale: String? = nil, allowsFallback: Bool = true,
-         remembered: String? = nil) {
-        self.lan = lan
-        self.direct = (remembered.map { [$0] } ?? []) + (allowsFallback ? direct.filter { $0 != remembered } : [])
+         remembered: String? = nil, allowsLocalNetwork: Bool = true) {
+        self.lan = allowsLocalNetwork ? lan : nil
+        let candidates = (remembered.map { [$0] } ?? []) + (allowsFallback ? direct.filter { $0 != remembered } : [])
+        self.direct = allowsLocalNetwork ? candidates : candidates.filter { !Self.isPrivateEndpoint($0) }
         self.tailscale = tailscale
         self.allowsFallback = allowsFallback
         noRelay = allowsFallback ? nil : true
@@ -41,6 +42,28 @@ struct NetworkAddresses: Encodable {
 
     func hasPath(relay: RelayConfiguration?) -> Bool {
         lan != nil || !direct.isEmpty || tailscale != nil || (allowsFallback && relay != nil)
+    }
+
+    private static func isPrivateEndpoint(_ endpoint: String) -> Bool {
+        guard let separator = endpoint.lastIndex(of: ":") else { return false }
+        let host = endpoint[..<separator]
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            var address = in6_addr()
+            guard inet_pton(AF_INET6, String(host.dropFirst().dropLast()), &address) == 1 else { return false }
+            return withUnsafeBytes(of: address) { bytes in
+                if bytes.prefix(10).allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff {
+                    return isPrivateIPv4(bytes[12], bytes[13])
+                }
+                return bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
+            }
+        }
+        let octets = host.split(separator: ".").compactMap { UInt8($0) }
+        return octets.count == 4 && isPrivateIPv4(octets[0], octets[1])
+    }
+
+    private static func isPrivateIPv4(_ first: UInt8, _ second: UInt8) -> Bool {
+        first == 10 || (first == 172 && (16...31).contains(second)) || (first == 192 && second == 168)
+            || (first == 169 && second == 254)
     }
 
     static func numericEndpoint(_ input: String) -> String? {

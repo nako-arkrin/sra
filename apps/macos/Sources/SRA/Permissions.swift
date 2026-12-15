@@ -23,12 +23,17 @@ final class Permissions: ObservableObject {
 
     enum NetworkStatus {
         case unchecked, checking, unverified, blocked, unavailable
+
+        func allowsAppCards(on activeRoute: ConnectionRoute?) -> Bool {
+            self != .blocked || (activeRoute != nil && activeRoute != .lan)
+        }
     }
 
     @Published private(set) var screen = false
     @Published private(set) var accessibility = false
     @Published private(set) var network: NetworkStatus = .unchecked
     private var browser: NWBrowser?
+    private var networkCheckCompletion: ((NetworkStatus) -> Void)?
 
     var networkLabel: LocalizedStringKey {
         switch network {
@@ -46,6 +51,12 @@ final class Permissions: ObservableObject {
     }
 
     func checkNetwork() {
+        checkNetwork(onResult: nil)
+    }
+
+    func checkNetwork(onResult: ((NetworkStatus) -> Void)?) {
+        if let onResult { networkCheckCompletion = onResult }
+        guard network != .checking else { return }
         browser?.stateUpdateHandler = nil
         browser?.cancel()
         network = .checking
@@ -59,8 +70,11 @@ final class Permissions: ObservableObject {
                 case .waiting(.dns(let error)), .failed(.dns(let error)):
                     self.network = error == kDNSServiceErr_PolicyDenied ? .blocked : .unavailable
                 case .waiting, .failed: self.network = .unavailable
-                default: break
+                default: return
                 }
+                let completion = self.networkCheckCompletion
+                self.networkCheckCompletion = nil
+                completion?(self.network)
             }
         }
         browser.start(queue: .main)
