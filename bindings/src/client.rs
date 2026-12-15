@@ -200,16 +200,7 @@ impl Node {
         let mut elapsed = None;
         let mut attempts = 0;
         let (mut client, mut path) = tokio::select! {
-            result = self.connect(requested.clone()) => match result {
-                Ok(connection) => connection,
-                Err(error) => {
-                    self.callbacks.event("connect_failed", json!({
-                        "reason": if error.is::<NotPaired>() { "unpaired" } else { "failed" },
-                        "elapsed_ms": start.elapsed().as_millis(),
-                    }));
-                    return Err(error);
-                }
-            },
+            result = self.connect(requested.clone()) => result?,
             _ = commands.disconnect.changed() => {
                 self.callbacks.event("disconnected", Value::Null);
                 return Ok(());
