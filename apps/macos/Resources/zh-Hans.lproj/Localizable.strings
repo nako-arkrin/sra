@@ -211,3 +211,4 @@
 "Mac · %@" = "Mac · %@";
 "The shared connection service could not complete this request." = "共享连接服务无法完成此请求。";
 "This Mac’s stored pairing information is invalid." = "这台 Mac 存储的配对信息无效。";
+"Waiting for picture…" = "等待画面";

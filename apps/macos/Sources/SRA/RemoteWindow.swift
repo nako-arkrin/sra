@@ -228,6 +228,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     func updateLatency(_ latency: StageLatency?) { canvas.stageLatency = latency }
     func setLatencyOverlayVisible(_ visible: Bool) { canvas.showLatencyOverlay = visible }
 
+    var isWaitingForFrame: Bool { canvas.isWaitingForFrame }
+
     func display(_ data: Data, width: Int, height: Int) {
         guard width > 0, height > 0, width <= 4096, height <= 2160,
               data.count == width * height * 4,
@@ -240,8 +242,14 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         else { return }
         let previous = canvas.imageRect
         canvas.layer?.contents = image
+        canvas.setWaitingForFrame(false)
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
+}
+
+@MainActor
+private final class WaitingFrameLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 @MainActor
@@ -250,7 +258,18 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let deliver: (RemoteInput) -> Void
     private let localIME: Bool
     private let composition = NSTextField(labelWithString: "")
+    private let waitingLabel = WaitingFrameLabel(labelWithString: "")
     private var latencyHUD: StageLatencyHUD?
+
+    static func waitingForFrameText(bundle: Bundle = .main) -> String {
+        String(localized: "Waiting for picture…", bundle: bundle)
+    }
+
+    var isWaitingForFrame: Bool { !waitingLabel.isHidden }
+
+    func setWaitingForFrame(_ waiting: Bool) {
+        waitingLabel.isHidden = !waiting
+    }
     var stageLatency: StageLatency? {
         didSet {
             if stageLatency != oldValue { refreshLatencyHUD() }
@@ -333,6 +352,21 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         composition.backgroundColor = .textBackgroundColor
         composition.isHidden = true
         addSubview(composition)
+        waitingLabel.stringValue = Self.waitingForFrameText()
+        waitingLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        waitingLabel.textColor = .secondaryLabelColor
+        waitingLabel.alignment = .center
+        waitingLabel.isEditable = false
+        waitingLabel.isSelectable = false
+        waitingLabel.translatesAutoresizingMaskIntoConstraints = false
+        waitingLabel.isHidden = false
+        addSubview(waitingLabel, positioned: .below, relativeTo: composition)
+        NSLayoutConstraint.activate([
+            waitingLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            waitingLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            waitingLabel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
+            waitingLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+        ])
         registerForDraggedTypes([.fileURL])
     }
 
