@@ -17,15 +17,44 @@ final class HostVirtualDisplayTests: XCTestCase {
         let frame = CGRect(x: 50, y: 50, width: 800, height: 600)
         let display = HostVirtualDisplay(enabled: true, makeScreen: { .init(bounds: { bounds }) })
 
-        XCTAssertTrue(display.placeWindow(frame, ownerConnected: false, allowed: false) { _ in
+        let launchEpoch = display.placementEpoch
+        XCTAssertTrue(display.placeWindow(frame, launchEpoch: launchEpoch, ownerConnected: false, allowed: false) { _ in
             XCTFail("An existing window must not move while its owner is disconnected")
         })
         XCTAssertTrue(display.prepare())
-        XCTAssertTrue(display.placeWindow(frame, ownerConnected: false, allowed: true) { _ in
+        XCTAssertTrue(display.placeWindow(frame, launchEpoch: launchEpoch, ownerConnected: false, allowed: true) { _ in
             XCTFail("A display created for another peer must not move this window")
         })
         var destination: CGPoint?
-        XCTAssertFalse(display.placeWindow(frame, ownerConnected: true, allowed: true) { destination = $0 })
+        XCTAssertFalse(display.placeWindow(frame, launchEpoch: launchEpoch, ownerConnected: true, allowed: true) { destination = $0 })
+        XCTAssertEqual(destination, CGPoint(x: 2480, y: 240))
+    }
+
+    @MainActor
+    func testEnablingOnlyMovesInstancesLaunchedInTheCurrentOptIn() {
+        let bounds = CGRect(x: 1920, y: 0, width: 1920, height: 1080)
+        let frame = CGRect(x: 50, y: 50, width: 800, height: 600)
+        let display = HostVirtualDisplay(enabled: false, makeScreen: { .init(bounds: { bounds }) })
+        let launchedWhileOff = display.placementEpoch
+        display.setEnabled(true)
+        XCTAssertTrue(display.prepare())
+        let firstOptIn = display.placementEpoch
+        XCTAssertTrue(display.placeWindow(frame, launchEpoch: launchedWhileOff, ownerConnected: true, allowed: true) { _ in
+            XCTFail("Enabling must not move an already-open window")
+        })
+        display.stop()
+        XCTAssertTrue(display.prepare())
+        XCTAssertEqual(display.placementEpoch, firstOptIn)
+
+        display.setEnabled(false)
+        display.setEnabled(true)
+        XCTAssertTrue(display.prepare())
+        XCTAssertTrue(display.placeWindow(frame, launchEpoch: firstOptIn, ownerConnected: true, allowed: true) { _ in
+            XCTFail("Re-enabling must not move windows from a previous opt-in")
+        })
+        var destination: CGPoint?
+        XCTAssertFalse(display.placeWindow(frame, launchEpoch: display.placementEpoch,
+                                           ownerConnected: true, allowed: true) { destination = $0 })
         XCTAssertEqual(destination, CGPoint(x: 2480, y: 240))
     }
 
