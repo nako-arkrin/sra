@@ -61,7 +61,7 @@ final class LaunchStageWatchTests: XCTestCase {
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
         let badge = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteReconnectBadge }.first)
-        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: .init(x: 20, y: 20),
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: .init(x: 100, y: 150),
                                                     modifierFlags: [], timestamp: 0, windowNumber: 0,
                                                     context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         let start = Notification(name: NSWindow.willStartLiveResizeNotification)
