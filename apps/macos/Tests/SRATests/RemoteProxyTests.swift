@@ -341,6 +341,52 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testReconnectKeepsNativeWindowAndDropsInputUntilItResumes() throws {
+        _ = NSApplication.shared
+        let original = RemoteSurface(window: .init(value: 8), app: .init(value: "mock"),
+                                     title: "Before", bounds: .init(width: 500, height: 300))
+        var sent: [RemoteInput] = []
+        let controller = RemoteWindow(surface: original) { sent.append($0) }
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
+        controller.display(Data([255, 0, 0, 255]), width: 1, height: 1)
+        let image = try XCTUnwrap(canvas.layer?.contents as AnyObject?)
+        let mouseDown = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: .init(x: 20, y: 20),
+                                                        modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                        context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        let drag = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDragged, location: .init(x: 20, y: 20),
+                                                    modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                timestamp: 0, windowNumber: 0, context: nil, characters: "b",
+                                                charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11))
+        canvas.mouseDown(with: mouseDown)
+        canvas.keyDown(with: key)
+        XCTAssertEqual(sent.count, 2)
+
+        controller.setReconnecting(true)
+        XCTAssertFalse(window.subtitle.isEmpty)
+        canvas.mouseDown(with: mouseDown)
+        canvas.mouseDragged(with: drag)
+        canvas.keyDown(with: key)
+        XCTAssertEqual(sent.count, 2)
+
+        let updated = RemoteSurface(window: original.window, app: original.app, title: "After", bounds: original.bounds)
+        controller.updateSurface(updated, localIME: false)
+        controller.setReconnecting(false)
+        XCTAssertTrue(controller.window === window)
+        XCTAssertTrue(canvas.layer?.contents as AnyObject? === image)
+        XCTAssertEqual(window.title, "After")
+        XCTAssertTrue(window.subtitle.isEmpty)
+        canvas.keyUp(with: key)
+        canvas.mouseDragged(with: drag)
+        XCTAssertEqual(sent.count, 3)
+        XCTAssertEqual(sent.last?.event.pointer?.buttons, 0)
+        canvas.keyDown(with: key)
+        XCTAssertEqual(sent.last?.event.key?.pressed, true)
+    }
+
+    @MainActor
     func testSimulatedChannelRoundTripsFramesAndInput() async throws {
         let (a, b) = try ProxyChannel.pair()
         let parent = ProxyChannel(input: a, output: a)
