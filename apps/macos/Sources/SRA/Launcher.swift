@@ -330,7 +330,7 @@ struct Launcher: View {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14)], spacing: 14) {
                             ForEach(apps, id: \.libraryID) { app in
                                 if CoreSession.experimentalRemoteWindows && core.connected == app.device.id &&
-                                    !core.disconnecting && permissions.network != .blocked {
+                                    !core.disconnecting && allowsAppCards(for: app.device.id) {
                                     Button { core.launch(app) } label: { applicationCard(app) }
                                         .buttonStyle(.plain)
                                         .contextMenu {
@@ -357,6 +357,10 @@ struct Launcher: View {
         .focusedSceneValue(\.findApplications, { searchVisible = true })
     }
 
+    private func allowsAppCards(for peer: String) -> Bool {
+        permissions.network.allowsAppCards(on: core.connected == peer ? core.connectionRoute : nil)
+    }
+
     private func applicationCard(_ app: RemoteApp) -> some View {
         VStack(spacing: 8) {
             if let data = app.icon, let image = NSImage(data: data) {
@@ -368,7 +372,7 @@ struct Launcher: View {
             }
             Text(app.name).font(.headline)
             Text(app.device.name).font(.caption).foregroundStyle(.secondary)
-            if permissions.network == .blocked || !core.isCatalogAvailable(app.device.id) {
+            if !allowsAppCards(for: app.device.id) || !core.isCatalogAvailable(app.device.id) {
                 let nearby = core.devices.contains { $0.id == app.device.id }
                 let status: LocalizedStringKey = nearby && permissions.network != .blocked ? "Not Connected" : "Offline"
                 Text(status)
