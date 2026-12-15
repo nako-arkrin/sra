@@ -28,6 +28,9 @@ const MAX_OPENED_INSTANCES: usize = 32;
 const MAX_PENDING_HANDSHAKES: usize = 8;
 const MAX_PENDING_APPROVALS: usize = 2;
 const MAX_SUSPENDED_SESSIONS: usize = 16;
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
+const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(8);
+const INPUT_REPAINT_DELAY: Duration = Duration::from_millis(2);
 
 pub struct Host {
     identity: Identity,
@@ -453,6 +456,8 @@ impl Runtime<'_> {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut audio_ticks = tokio::time::interval(Duration::from_millis(10));
         audio_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_capture = Instant::now();
+        let mut earliest_capture = next_capture;
         let mut last_input_rejection = None;
         loop {
             tokio::select! {
@@ -502,7 +507,10 @@ impl Runtime<'_> {
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
                         match self.host.platform.inject_for_peer(&event, &self.peer) {
-                            Ok(()) => self.record_input(&event),
+                            Ok(()) => {
+                                self.record_input(&event);
+                                next_capture = next_capture.min((Instant::now() + INPUT_REPAINT_DELAY).max(earliest_capture));
+                            }
                             Err(error) if error.is::<sra_platform_api::LocalInputActive>() => {
                                 self.set_local_input_pause(true, &policy, &mut control.tx).await?;
                                 self.drop_paused_input(&event);
@@ -541,6 +549,12 @@ impl Runtime<'_> {
                     let Body::FileTransfer(chunk) = message? else { anyhow::bail!("not a file transfer message"); };
                     self.handle_file_chunk(chunk, &policy, &mut control.tx).await?;
                 }
+                _ = tokio::time::sleep_until(next_capture.into()), if !self.encoders.is_empty() => {
+                    self.capture();
+                    let now = Instant::now();
+                    earliest_capture = now + MIN_CAPTURE_INTERVAL;
+                    next_capture = now + CAPTURE_INTERVAL;
+                }
                 _ = ticks.tick() => {
                     let policy = self.policy()?;
                     let allowed = self.input_cap && self.host.platform.remote_input_allowed();
@@ -553,7 +567,6 @@ impl Runtime<'_> {
                     self.sync_windows(&policy, &mut control.tx).await?;
                     let policy = self.policy()?;
                     self.set_local_input_pause(local, &policy, &mut control.tx).await?;
-                    self.capture();
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
                     self.update_file_permission(policy.files, &mut control.tx, false).await?;
                     self.sync_clipboard(&mut clipboard.tx).await?;
@@ -1103,11 +1116,12 @@ impl Runtime<'_> {
             let encoder = self.encoders.get_mut(&window).unwrap();
             let video = self.video_encoder.as_deref();
             let frame = image.and_then(|image| {
-                encoder.update_adaptive(
+                encoder.update_adaptive_at(
                     window,
                     image.context("no captured image")?,
                     self.compression,
                     video,
+                    Instant::now(),
                 )
             });
             match frame {
