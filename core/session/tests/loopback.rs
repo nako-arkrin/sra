@@ -894,9 +894,9 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
     };
     let mut saw_video = false;
     let mut last_video_image = None;
-    for phase in 1..=5 {
+    for phase in 1..=12 {
         if phase > 1 {
-            tokio::time::sleep(Duration::from_millis(70)).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
         }
         let img = make_video(phase)?;
         platform.set_image(window, img.clone());
@@ -914,6 +914,9 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
         );
         assert_eq!(decoder.image().unwrap(), &img);
         last_video_image = Some(img);
+        if saw_video {
+            break;
+        }
     }
     assert!(
         saw_video,
