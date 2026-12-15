@@ -812,6 +812,12 @@ final class CoreSession: ObservableObject {
             } else if reconnectSnapshot?.missing.contains(id) == true {
                 forgetRemoteWindow(id)
             }
+            if reconnecting, detachedWindows.refreshIfMatching(surface) {
+                windowSurfaces[id] = surface
+                reconnectMinimized.insert(id)
+                launchWatch.cancel(instance: surface.instance?.value)
+                return
+            }
             guard remoteWindows[id] == nil, pendingWindows.count < 8 else { return }
             windowSurfaces[surface.id] = surface
             if let app = surface.app?.value, dockBackgroundApps.contains(app) {
@@ -984,6 +990,7 @@ final class CoreSession: ObservableObject {
     private func finishWindowReconnect() {
         guard let snapshot = reconnectSnapshot, !disconnecting else { return }
         for id in snapshot.missing { forgetRemoteWindow(id) }
+        detachedWindows.retain(ids: Set(windowSurfaces.keys))
         reconnectSnapshot = nil
         reconnecting = false
         for id in reconnectMinimized { sendRemoteCommand(["command": "minimize", "window": id]) }
@@ -1105,7 +1112,7 @@ final class CoreSession: ObservableObject {
     }
     #endif
 
-    private func closeRemoteWindows() {
+    private func closeRemoteWindows(preservingBackground: Bool = false) {
         stageLatency = nil
         summaryLatencyThrottle = LatencyThrottle()
         stopRemoteAudio()
@@ -1115,10 +1122,10 @@ final class CoreSession: ObservableObject {
         reconnectSnapshot = nil
         reconnectMinimized.removeAll()
         dockInstances = DockAppInstances()
-        dockBackgroundApps.removeAll()
+        if !preservingBackground { dockBackgroundApps.removeAll() }
         pendingWindows.removeAll()
         windowSurfaces.removeAll()
-        detachedWindows = DetachedProxyWindows()
+        if !preservingBackground { detachedWindows = DetachedProxyWindows() }
         remoteWindows.removeAll()
         windowLatencyThrottles.removeAll()
         activeProxyWindows.removeAll()
@@ -1275,7 +1282,7 @@ final class CoreSession: ObservableObject {
             let capabilities = (payload["capabilities"] as? [String: Any])?["capabilities"] as? [Int]
             remoteWindowContext = capabilities?.contains(10) == true
             if reconnecting, Self.experimentalRemoteWindows {
-                if !resumed { closeRemoteWindows() }
+                if !resumed { closeRemoteWindows(preservingBackground: true) }
                 reconnectSnapshot = ReconnectWindowSnapshot(missing: Set(windowSurfaces.keys))
             }
             #endif

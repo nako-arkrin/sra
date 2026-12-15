@@ -146,8 +146,18 @@ struct DetachedProxyWindows {
 
     mutating func insert(_ surface: RemoteSurface) { surfaces[surface.id] = surface }
     mutating func update(_ surface: RemoteSurface) {
-        if surfaces[surface.id] != nil { insert(surface) }
+        _ = refreshIfMatching(surface)
     }
+    mutating func refreshIfMatching(_ surface: RemoteSurface) -> Bool {
+        guard let previous = surfaces[surface.id], previous.app?.value == surface.app?.value,
+              previous.instance?.value == surface.instance?.value else {
+            remove(surface.id)
+            return false
+        }
+        insert(surface)
+        return true
+    }
+    mutating func retain(ids: Set<UInt64>) { surfaces = surfaces.filter { ids.contains($0.key) } }
     mutating func remove(_ id: UInt64) { surfaces.removeValue(forKey: id) }
     mutating func resize(_ id: UInt64, bounds: RemoteSurface.Bounds) { surfaces[id]?.bounds = bounds }
 
