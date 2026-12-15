@@ -215,6 +215,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
     func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
 
+    var stageLatency: StageLatency? { canvas.stageLatency }
+    func updateLatency(_ latency: StageLatency?) { canvas.stageLatency = latency }
+
     func display(_ data: Data, width: Int, height: Int) {
         guard width > 0, height > 0, width <= 4096, height <= 2160,
               data.count == width * height * 4,
@@ -237,6 +240,22 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let deliver: (RemoteInput) -> Void
     private let localIME: Bool
     private let composition = NSTextField(labelWithString: "")
+    private lazy var latencyHUD = StageLatencyHUD()
+    var stageLatency: StageLatency? {
+        didSet {
+            guard stageLatency != oldValue else { return }
+            if latencyHUD.superview == nil, stageLatency != nil {
+                latencyHUD.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(latencyHUD, positioned: .below, relativeTo: composition)
+                NSLayoutConstraint.activate([
+                    latencyHUD.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+                    latencyHUD.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+                    latencyHUD.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8)
+                ])
+            }
+            latencyHUD.update(stageLatency)
+        }
+    }
     private var marked = NSAttributedString()
     private var selection = NSRange(location: 0, length: 0)
     private var interpretedEvent: NSEvent?
@@ -533,5 +552,51 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         let normalized = RemoteFileDrop.normalizedPoint(point, in: imageRect)
         onDropFiles(RemoteFileDrop(window: WireID(value: id), paths: paths, x: normalized.x, y: normalized.y))
         return true
+    }
+}
+
+private final class StageLatencyHUD: NSVisualEffectView {
+    private let labels = StageLatency.Stage.allCases.map { _ in NSTextField(labelWithString: "") }
+
+    init() {
+        super.init(frame: .zero)
+        material = .hudWindow
+        blendingMode = .withinWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.masksToBounds = true
+        isHidden = true
+
+        for label in labels {
+            label.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+            label.lineBreakMode = .byTruncatingTail
+        }
+        let grid = NSGridView(views: [[labels[0], labels[1]], [labels[2], labels[3]]])
+        grid.rowSpacing = 2
+        grid.columnSpacing = 8
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(grid)
+        NSLayoutConstraint.activate([
+            grid.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            grid.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            grid.topAnchor.constraint(equalTo: topAnchor, constant: 5),
+            grid.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(_ latency: StageLatency?) {
+        isHidden = latency == nil
+        guard let latency else { return }
+        let bottleneck = latency.bottleneck
+        for (stage, label) in zip(StageLatency.Stage.allCases, labels) {
+            label.stringValue = latency.label(stage)
+            label.textColor = stage == bottleneck ? .systemOrange : .labelColor
+            label.font = .monospacedDigitSystemFont(ofSize: 10, weight: stage == bottleneck ? .bold : .medium)
+        }
     }
 }

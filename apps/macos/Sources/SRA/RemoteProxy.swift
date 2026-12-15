@@ -3,7 +3,7 @@ import AppKit
 import CryptoKit
 
 struct ProxyMessage: Codable {
-    enum Kind: String, Codable { case open, close, frame, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles }
+    enum Kind: String, Codable { case open, close, frame, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles, latency }
     let kind: Kind
     let id: UInt64
     var surface: RemoteSurface?
@@ -15,6 +15,7 @@ struct ProxyMessage: Codable {
     var paused: Bool?
     var context: RemoteWindowContext?
     var requestID: String?
+    var latency: StageLatency?
 }
 
 final class ProxyChannel: @unchecked Sendable {
@@ -253,6 +254,7 @@ enum RemoteProxyHelper {
                     channel.send(.init(kind: .dropFiles, id: surface.id, fileDrop: drop))
                 }, localIME: message.localIME == true)
                 window.setInputPaused(message.paused == true)
+                window.updateLatency(message.latency)
                 window.didClose = {
                     windows.removeValue(forKey: surface.id)
                     contexts.removeValue(forKey: surface.id)
@@ -305,6 +307,8 @@ enum RemoteProxyHelper {
                 if keyID == message.id { menu.update(window: message.id, items: context.menus) }
             case .inputPaused:
                 windows[message.id]?.setInputPaused(message.paused == true)
+            case .latency:
+                windows[message.id]?.updateLatency(message.latency)
             default: break
             }
         } ended: { app.terminate(nil) }

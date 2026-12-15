@@ -1090,7 +1090,9 @@ impl Runtime<'_> {
                 break;
             };
             self.capture_cursor = Some(window);
+            let capture_start = Instant::now();
             let image = self.host.platform.capture(window);
+            let capture_us = capture_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
             let policy = self.host.policy(&self.peer);
             if !self.host.trust.knows(&self.peer)
                 || !self
@@ -1103,17 +1105,18 @@ impl Runtime<'_> {
             let encoder = self.encoders.get_mut(&window).unwrap();
             let video = self.video_encoder.as_deref();
             let frame = image.and_then(|image| {
-                encoder.update_adaptive(
-                    window,
-                    image.context("no captured image")?,
-                    self.compression,
-                    video,
-                )
+                let image = image.context("no captured image")?;
+                let encode_start = Instant::now();
+                let frame = encoder.update_adaptive(window, image, self.compression, video)?;
+                let encode_us = encode_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                Ok(frame.map(|frame| (frame, encode_us)))
             });
             match frame {
-                Ok(Some(mut frame)) => {
+                Ok(Some((mut frame, encode_us))) => {
                     frame.window = Some(WindowId { value: window });
                     frame.stream = Some(StreamId { value: window });
+                    frame.capture_us = Some(capture_us);
+                    frame.encode_us = Some(encode_us);
                     let refreshed = self.stale.get_mut(&window).and_then(|pending| {
                         if pending.is_some() {
                             return None;

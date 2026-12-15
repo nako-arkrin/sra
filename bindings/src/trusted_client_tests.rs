@@ -657,11 +657,16 @@ fn saved_session_resumes_on_a_later_connection() -> anyhow::Result<()> {
         let address = client.runtime.block_on(async {
             let endpoint = sra_transport::listen(local, &identity)?;
             let address = endpoint.local_addr()?;
-            let host = Arc::new(Host::new(
-                identity.clone(),
-                Trust::default(),
-                Arc::new(MockPlatform::default()),
-            ));
+            let platform = Arc::new(MockPlatform::default());
+            platform.add_app("editor", "Editor");
+            let host = Arc::new(Host::new(identity.clone(), Trust::default(), platform));
+            host.set_policy(
+                client.identity.id(),
+                PeerPolicy {
+                    apps: sra_security::AppAccessPolicy::Selected(["editor".into()].into()),
+                    ..Default::default()
+                },
+            );
             tokio::spawn(async move {
                 let approval: Approval = Arc::new(|_| Box::pin(async { true }));
                 while let Some(incoming) = endpoint.accept().await {
@@ -737,6 +742,36 @@ fn saved_session_resumes_on_a_later_connection() -> anyhow::Result<()> {
         assert_eq!(first["data"]["resumed"], false);
         let session = first["data"]["session"].as_str().unwrap().to_owned();
         assert_eq!(session.len(), 64);
+        assert_eq!(
+            unsafe {
+                sra_client_send(
+                    handle,
+                    c"{\"command\":\"launch\",\"app\":\"editor\"}".as_ptr(),
+                )
+            },
+            0
+        );
+        let mut window = None;
+        for _ in 0..20 {
+            let message = events.recv_timeout(Duration::from_secs(5))?;
+            assert!(
+                message["data"]["RequestRejected"].is_null(),
+                "mock launch rejected: {message}"
+            );
+            window = message["data"]["WindowCreate"]["window"]["value"].as_u64();
+            if window.is_some() {
+                break;
+            }
+        }
+        let window = window.expect("expected WindowCreate");
+        let latency = until("latency")?;
+        assert_eq!(latency["data"]["window"], window);
+        for key in ["capture_us", "encode_us", "rtt_us", "decode_us"] {
+            assert!(
+                latency["data"][key].as_u64().is_some(),
+                "missing {key}: {latency}"
+            );
+        }
         disconnect()?;
 
         assert_eq!(resume(&session), 0);
