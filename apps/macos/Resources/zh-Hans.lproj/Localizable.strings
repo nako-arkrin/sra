@@ -204,6 +204,7 @@
 "Mac Unavailable" = "Mac 不可用";
 "Apps will appear once SRA can reach this Mac." = "SRA 连接到这台 Mac 后，即可查看它共享的应用。";
 "Local Network Access Is Blocked" = "未允许访问本地网络";
+"Local Network access is off. Allow SRA in System Settings › Privacy & Security › Local Network, then refresh the connection again." = "本地网络访问已关闭。请在“系统设置”›“隐私与安全性”›“本地网络”中允许 SRA，然后再次刷新连接。";
 "Allow SRA in System Settings › Privacy & Security › Local Network, then check again." = "请在“系统设置”›“隐私与安全性”›“本地网络”中允许 SRA，然后重新检查。";
 "Try another search." = "请尝试其他搜索词。";
 "Make sure the other Mac is online, is set up as a Host, and is on the same local network." = "请确认另一台 Mac 已上线，已设为主机，并且连接到同一本地网络。";

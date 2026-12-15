@@ -89,9 +89,7 @@ pub(crate) async fn connect(
         .collect();
     let mut candidates = candidates.into_iter().peekable();
     while let Some((kind, address)) = candidates.next() {
-        let probe = relay.is_some()
-            || candidates.peek().is_some()
-            || (addresses.no_relay && addresses.direct.contains(&address));
+        let has_fallback = relay.is_some() || candidates.peek().is_some();
         let result = async {
             let bind = if address.is_ipv4() {
                 (Ipv4Addr::UNSPECIFIED, 0).into()
@@ -100,7 +98,7 @@ pub(crate) async fn connect(
             };
             let endpoint = sra_transport::client(bind)?;
             let connect = sra_transport::connect(&endpoint, address, host);
-            let connection = if probe {
+            let connection = if has_fallback {
                 tokio::time::timeout(PROBE, connect)
                     .await
                     .context("direct connection timed out")??
@@ -171,24 +169,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unanswered_automatic_direct_candidate_times_out_without_a_fallback() -> Result<()> {
+    async fn sole_automatic_route_can_handshake_after_probe_timeout() -> Result<()> {
+        let host = Identity::generate();
+        let client = Identity::generate();
+        let endpoint = sra_transport::listen((Ipv4Addr::LOCALHOST, 0).into(), &host)?;
+        let address = endpoint.local_addr()?;
+        let SocketAddr::V4(tailscale) = address else {
+            anyhow::bail!("expected an IPv4 loopback listener");
+        };
+        for (lan, tailscale, kind) in [
+            (None, None, "direct"),
+            (Some(address), None, "lan"),
+            (None, Some(tailscale), "tailscale"),
+        ] {
+            let addresses = Addresses {
+                lan,
+                direct: vec![address],
+                tailscale,
+                no_relay: true,
+            };
+            let accept = async {
+                let incoming = endpoint
+                    .accept()
+                    .await
+                    .context("missing incoming connection")?;
+                tokio::time::sleep(PROBE + Duration::from_millis(100)).await;
+                anyhow::Ok(incoming.await?)
+            };
+            let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(accept, connect(&addresses, None, &client, host.id()))
+            })
+            .await??;
+            assert_eq!(path.kind, kind);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unanswered_automatic_direct_candidate_yields_to_tailscale() -> Result<()> {
         let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let host = Identity::generate();
+        let client = Identity::generate();
+        let endpoint = sra_transport::listen((Ipv4Addr::LOCALHOST, 0).into(), &host)?;
+        let SocketAddr::V4(address) = endpoint.local_addr()? else {
+            anyhow::bail!("expected an IPv4 loopback listener");
+        };
         let addresses = Addresses {
             direct: vec![silent.local_addr()?],
+            tailscale: Some(address),
             no_relay: true,
             ..Addresses::default()
         };
-        let host = Identity::generate();
-        let client = Identity::generate();
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            connect(&addresses, None, &client, host.id()),
-        )
-        .await?;
-        assert_eq!(
-            result.err().context("unexpected connection")?.to_string(),
-            "direct connection timed out"
-        );
+        let accept = async {
+            anyhow::Ok(
+                endpoint
+                    .accept()
+                    .await
+                    .context("missing incoming connection")?
+                    .await?,
+            )
+        };
+        let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(accept, connect(&addresses, None, &client, host.id()))
+        })
+        .await??;
+        assert_eq!(path.kind, "tailscale");
         Ok(())
     }
 
