@@ -18,7 +18,7 @@ use sra_security::{DeviceId, Identity};
 use sra_transport::Channels;
 
 pub use files::{MAX_FILE_CHUNK, MAX_FILE_SIZE, sanitize_filename};
-pub use host::Host;
+pub use host::{Host, HostSessionPhase};
 pub use trust::Trust;
 
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
@@ -26,6 +26,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(30);
 const NOT_PAIRED_CLOSE_CODE: u32 = 1;
+const HOST_BUSY_CLOSE_CODE: u32 = 2;
 
 #[derive(Debug)]
 pub struct NotPaired;
@@ -37,6 +38,17 @@ impl std::fmt::Display for NotPaired {
 }
 
 impl std::error::Error for NotPaired {}
+
+#[derive(Debug)]
+pub struct HostBusy;
+
+impl std::fmt::Display for HostBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("host already in use")
+    }
+}
+
+impl std::error::Error for HostBusy {}
 
 pub struct ApprovalRequest {
     pub peer: DeviceId,
@@ -269,7 +281,17 @@ impl Client {
                 Body::SessionOpen(SessionOpen::default())
             };
             channels.control.tx.send(request).await?;
-            let Body::SessionOpen(open) = channels.control.rx.receive().await? else {
+            let response = channels.control.rx.receive().await;
+            if response.is_err()
+                && matches!(
+                    connection.close_reason(),
+                    Some(quinn::ConnectionError::ApplicationClosed(close))
+                        if close.error_code == HOST_BUSY_CLOSE_CODE.into()
+                )
+            {
+                return Err(HostBusy.into());
+            }
+            let Body::SessionOpen(open) = response? else {
                 anyhow::bail!("session open or resume rejected")
             };
             let session = open
