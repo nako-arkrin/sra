@@ -740,6 +740,21 @@ async fn scenario() -> Result<()> {
     }
     assert!(platform.is_running(existing));
     assert!(!platform.is_running(instance));
+    assert_eq!(
+        until(&mut restored, |body| matches!(
+            body,
+            Body::AppStateChanged(_)
+        ))
+        .await?,
+        Body::AppStateChanged(sra_protocol::AppStateChanged {
+            app: Some(AppId {
+                value: "editor".into(),
+            }),
+            instance: Some(sra_protocol::AppInstanceId { value: instance }),
+            running: false,
+            can_quit: false,
+        }),
+    );
     restored.close();
     accept.abort();
     Ok(())

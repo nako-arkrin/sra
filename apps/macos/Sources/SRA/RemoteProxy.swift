@@ -5,7 +5,7 @@ import CryptoKit
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
         case open, close, frame, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
-        case latency, latencyVisibility
+        case latency, latencyVisibility, focus
     }
     let kind: Kind
     let id: UInt64
@@ -105,10 +105,12 @@ final class ProxyChannel: @unchecked Sendable {
 final class RemoteProxy {
     let process: Process
     let channel: ProxyChannel
+    private let bundleID: String
 
     init(app: RemoteApp, receive: @escaping @MainActor (ProxyMessage) -> Void, ended: @escaping @MainActor () -> Void) throws {
         guard let source = Bundle.main.executableURL else { throw CocoaError(.fileNoSuchFile) }
         let identity = SHA256.hash(data: Data("\(app.device.id)\u{0}\(app.id)".utf8)).map { String(format: "%02x", $0) }.joined()
+        bundleID = "io.github.nako-arkrin.sra.proxy.\(identity)"
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("SRA-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let disallowed = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:"))
@@ -122,7 +124,7 @@ final class RemoteProxy {
             try FileManager.default.createDirectory(at: binaries, withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: source, to: binary)
             var info: [String: Any] = [
-                "CFBundleIdentifier": "io.github.nako-arkrin.sra.proxy.\(identity)",
+                "CFBundleIdentifier": bundleID,
                 "CFBundleName": app.name,
                 "CFBundleDisplayName": app.name,
                 "CFBundleExecutable": "SRAProxy",
@@ -202,6 +204,19 @@ final class RemoteProxy {
     }
 
     func stop() { channel.disconnect() }
+
+    func focus(window: UInt64) {
+        yieldActivation()
+        channel.send(.init(kind: .focus, id: window))
+    }
+
+    func yieldActivation() {
+        if let application = NSRunningApplication(processIdentifier: process.processIdentifier) {
+            NSApp.yieldActivation(to: application)
+        } else {
+            NSApp.yieldActivation(toApplicationWithBundleIdentifier: bundleID)
+        }
+    }
 }
 
 @MainActor
@@ -304,6 +319,11 @@ enum RemoteProxyHelper {
             case .frame:
                 guard let w = message.width, let h = message.height else { return }
                 windows[message.id]?.display(data, width: w, height: h)
+            case .focus:
+                guard let window = windows[message.id]?.window else { return }
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+                app.activate()
             case .resize:
                 guard let w = message.width, let h = message.height else { return }
                 windows[message.id]?.resize(.init(width: w, height: h))
