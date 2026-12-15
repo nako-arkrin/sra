@@ -179,9 +179,12 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private let canvas: RemoteCanvas
     private let reconnectBadge = RemoteReconnectBadge()
     private var surface: RemoteSurface
-    private let requestResize: ((RemoteSurface.Bounds) -> Void)?
+    private let requestResize: ((RemoteSurface.Bounds, UInt64) -> Void)?
     private var hostContentSize: NSSize
     private var displayScale: CGFloat = 1
+    private var resizeRequestID: UInt64 = 0
+    private var pendingResize: (id: UInt64, viewport: NSSize)?
+    private var resizeViewport: NSSize?
     private var liveResizeStart: LiveResize?
     private var lastResizeRequest: ContinuousClock.Instant?
     private var pendingImage: CGImage?
@@ -198,7 +201,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         deliver: @escaping (RemoteInput) -> Void,
         onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
         localIME: Bool = false,
-        requestResize: ((RemoteSurface.Bounds) -> Void)? = nil
+        requestResize: ((RemoteSurface.Bounds, UInt64) -> Void)? = nil
     ) {
         self.surface = surface
         let size = Self.contentSize(surface.bounds, synchronized: requestResize != nil)
@@ -262,7 +265,14 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
                       height: max(140, min(720, bounds?.height ?? 480)))
     }
 
-    func resize(_ bounds: RemoteSurface.Bounds) {
+    func resize(_ bounds: RemoteSurface.Bounds, requestID: UInt64? = nil) {
+        if let requestID, requestID != 0 {
+            guard let pendingResize, pendingResize.id == requestID else { return }
+            resizeViewport = pendingResize.viewport
+            self.pendingResize = nil
+        } else {
+            resizeViewport = nil
+        }
         surface.bounds = bounds
         hostContentSize = Self.contentSize(bounds, synchronized: requestResize != nil)
         applyHostSize()
@@ -284,6 +294,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if reconnecting {
             liveResizeStart = nil
             lastResizeRequest = nil
+            pendingResize = nil
             pendingImage = nil
             if requestResize != nil { applyHostSize() }
             updateLatency(nil)
@@ -305,21 +316,26 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             window.setContentSize(hostContentSize)
             return
         }
-        guard let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else {
-            displayScale = 1
-            canvas.layer?.contentsGravity = .topLeft
-            window.setContentSize(hostContentSize)
+        let visible = (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        let available = visible.map { window.contentRect(forFrameRect: $0).size }
+            ?? resizeViewport ?? hostContentSize
+        let viewport = resizeViewport.map {
+            NSSize(width: min($0.width, available.width), height: min($0.height, available.height))
+        }
+        let (fittedSize, scale) = Self.fit(hostContentSize, within: viewport ?? available)
+        let size = viewport ?? fittedSize
+        displayScale = scale
+        canvas.layer?.contentsGravity = scale == 1 ? .topLeft : .resizeAspect
+        guard let visible else {
+            window.setContentSize(size)
+            canvas.updateCaretAnchor()
             return
         }
-        let visible = screen.visibleFrame
-        let (size, scale) = Self.fit(hostContentSize, within: window.contentRect(forFrameRect: visible).size)
-        displayScale = scale
         let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
         let previous = window.frame
         let frame = NSRect(x: max(visible.minX, min(previous.minX, visible.maxX - frameSize.width)),
                            y: max(visible.minY, min(previous.maxY, visible.maxY) - frameSize.height),
                            width: frameSize.width, height: frameSize.height)
-        canvas.layer?.contentsGravity = scale == 1 ? .topLeft : .resizeAspect
         if frame != previous { window.setFrame(frame, display: true) }
         canvas.updateCaretAnchor()
     }
@@ -373,11 +389,14 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     private func sendResize(from start: LiveResize) {
+        guard let requestResize else { return }
         lastResizeRequest = .now
         let size = canvas.bounds.size
         let width = start.hostSize.width + (size.width - start.clientSize.width) / start.scale
         let height = start.hostSize.height + (size.height - start.clientSize.height) / start.scale
-        requestResize?(.init(width: max(1, Int(width.rounded())), height: max(1, Int(height.rounded()))))
+        resizeRequestID += 1
+        pendingResize = (resizeRequestID, size)
+        requestResize(.init(width: max(1, Int(width.rounded())), height: max(1, Int(height.rounded()))), resizeRequestID)
     }
 
     func updateContext(_ context: RemoteWindowContext) {

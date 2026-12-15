@@ -62,6 +62,7 @@ pub(crate) enum Command {
         window: u64,
         width: u32,
         height: u32,
+        request_id: Option<u64>,
     },
     WindowContext {
         window: u64,
@@ -389,10 +390,10 @@ impl Node {
                                 }
                             }
                             Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,
-                            Command::ResizeWindow { window, width, height } => {
+                            Command::ResizeWindow { window, width, height, request_id } => {
                                 if window_resize {
                                     control.send(Body::WindowResizeRequest(sra_protocol::WindowResizeRequest {
-                                        window: Some(WindowId { value: window }), width, height,
+                                        window: Some(WindowId { value: window }), width, height, request_id,
                                     })).await?;
                                 }
                             }

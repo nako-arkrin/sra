@@ -21,6 +21,7 @@ struct ProxyMessage: Codable {
     var latency: StageLatency?
     var showLatencyOverlay: Bool?
     var syncSize: Bool?
+    var resizeRequestID: UInt64?
 }
 
 final class ProxyChannel: @unchecked Sendable {
@@ -273,8 +274,9 @@ enum RemoteProxyHelper {
                     channel.send(.init(kind: .input, id: surface.id, input: input))
                 }, onDropFiles: { drop in
                     channel.send(.init(kind: .dropFiles, id: surface.id, fileDrop: drop))
-                }, localIME: message.localIME == true, requestResize: message.syncSize == true ? { bounds in
-                    channel.send(.init(kind: .requestResize, id: surface.id, width: bounds.width, height: bounds.height))
+                }, localIME: message.localIME == true, requestResize: message.syncSize == true ? { bounds, requestID in
+                    channel.send(.init(kind: .requestResize, id: surface.id, width: bounds.width, height: bounds.height,
+                                       resizeRequestID: requestID))
                 } : nil)
                 window.setInputPaused(message.paused == true)
                 window.updateLatency(message.latency)
@@ -328,7 +330,7 @@ enum RemoteProxyHelper {
                 app.activate()
             case .resize:
                 guard let w = message.width, let h = message.height else { return }
-                windows[message.id]?.resize(.init(width: w, height: h))
+                windows[message.id]?.resize(.init(width: w, height: h), requestID: message.resizeRequestID)
             case .context:
                 guard let window = windows[message.id], let context = message.context,
                       context.window.value == message.id else { return }

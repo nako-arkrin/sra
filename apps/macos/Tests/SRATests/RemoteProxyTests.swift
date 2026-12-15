@@ -531,8 +531,8 @@ final class RemoteProxyTests: XCTestCase {
         let surface = RemoteSurface(window: .init(value: 8), app: .init(value: "mock"),
                                     title: "SIMULATED", bounds: .init(width: 500, height: 300))
         var requests: [NSSize] = []
-        let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: {
-            requests.append(NSSize(width: $0.width, height: $0.height))
+        let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: { bounds, _ in
+            requests.append(NSSize(width: bounds.width, height: bounds.height))
         })
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
@@ -565,8 +565,8 @@ final class RemoteProxyTests: XCTestCase {
                                     title: "SIMULATED", bounds: .init(width: large, height: large / 2))
         var requests: [NSSize] = []
         var input: [RemoteInput] = []
-        let controller = RemoteWindow(surface: surface, deliver: { input.append($0) }, requestResize: {
-            requests.append(NSSize(width: $0.width, height: $0.height))
+        let controller = RemoteWindow(surface: surface, deliver: { input.append($0) }, requestResize: { bounds, _ in
+            requests.append(NSSize(width: bounds.width, height: bounds.height))
         })
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
@@ -616,6 +616,55 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testShorteningScaledWindowKeepsDraggedViewportForMatchingReply() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let multiple = 1 + Int(screen.visibleFrame.height / 2000)
+        let width = 1500 * multiple, height = 2000 * multiple
+        let original = RemoteSurface.Bounds(width: width, height: height)
+        let surface = RemoteSurface(window: .init(value: 8), app: .init(value: "mock"),
+                                    title: "SIMULATED", bounds: original)
+        var requests: [(bounds: RemoteSurface.Bounds, id: UInt64)] = []
+        let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: { bounds, id in
+            requests.append((bounds, id))
+        })
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
+        let initial = canvas.bounds.size
+        XCTAssertLessThan(initial.height, CGFloat(height))
+        func dragBottom(to size: NSSize) {
+            controller.windowWillStartLiveResize(Notification(name: NSWindow.willStartLiveResizeNotification))
+            window.setContentSize(size)
+            controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
+            controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
+        }
+
+        let dragged = NSSize(width: initial.width, height: initial.height - 100)
+        dragBottom(to: dragged)
+        let first = try XCTUnwrap(requests.first)
+        let latest = try XCTUnwrap(requests.last)
+        XCTAssertNotEqual(first.id, latest.id)
+        XCTAssertEqual(latest.bounds.width, width)
+        XCTAssertLessThan(latest.bounds.height, height)
+
+        controller.resize(.init(width: 500, height: 300), requestID: first.id)
+        XCTAssertEqual(canvas.bounds.size, dragged)
+        controller.resize(latest.bounds, requestID: latest.id)
+        XCTAssertEqual(canvas.bounds.width, initial.width)
+        XCTAssertLessThanOrEqual(canvas.bounds.height, dragged.height)
+
+        let shorter = NSSize(width: dragged.width, height: dragged.height - 50)
+        dragBottom(to: shorter)
+        let rejected = try XCTUnwrap(requests.last)
+        controller.resize(latest.bounds, requestID: rejected.id)
+        XCTAssertEqual(canvas.bounds.size, shorter)
+
+        dragBottom(to: NSSize(width: shorter.width, height: shorter.height - 25))
+        controller.resize(original)
+        XCTAssertEqual(canvas.bounds.size, initial)
+    }
+
+    @MainActor
     func testHostResizeStaysOnOriginDisplay() {
         let displays = [CGRect(x: -900, y: -100, width: 900, height: 800),
                         CGRect(x: 0, y: 20, width: 1280, height: 700)]
@@ -630,19 +679,22 @@ final class RemoteProxyTests: XCTestCase {
     func testReconnectCancelsInFlightLiveResize() throws {
         let surface = RemoteSurface(window: .init(value: (10 << 32) | 7), app: nil,
                                     title: "SIMULATED", bounds: .init(width: 500, height: 300))
-        var requests = 0
-        let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: { _ in requests += 1 })
+        var requests: [UInt64] = []
+        let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: { _, id in requests.append(id) })
         controller.display(Data(count: 500 * 300 * 4), width: 500, height: 300)
         let window = try XCTUnwrap(controller.window)
         let start = Notification(name: NSWindow.willStartLiveResizeNotification)
         let end = Notification(name: NSWindow.didEndLiveResizeNotification)
         controller.windowWillStartLiveResize(start)
         window.setContentSize(NSSize(width: 600, height: 400))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
         let sent = requests
+        let stale = try XCTUnwrap(sent.last)
         controller.setReconnecting(true)
         controller.windowWillStartLiveResize(start)
         controller.setReconnecting(false)
         controller.windowDidEndLiveResize(end)
+        controller.resize(.init(width: 600, height: 400), requestID: stale)
         XCTAssertEqual(requests, sent)
         XCTAssertEqual(window.contentView?.bounds.size, NSSize(width: 500, height: 300))
     }
