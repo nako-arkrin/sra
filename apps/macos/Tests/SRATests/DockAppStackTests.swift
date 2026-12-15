@@ -1,0 +1,48 @@
+import AppKit
+import XCTest
+@testable import SRA
+
+final class DockAppStackTests: XCTestCase {
+    func testQuitTargetOnlyUsesOwnedInstancesOfTheSelectedApp() {
+        var instances = DockAppInstances()
+        XCTAssertNil(instances.quitTarget(for: "editor"))
+        instances.recordOwned(1, app: "editor")
+        instances.recordOwned(2, app: "editor")
+        instances.recordOwned(3, app: "notes")
+        XCTAssertEqual(instances.quitTarget(for: "editor"), 2)
+        instances.remove(2)
+        XCTAssertEqual(instances.quitTarget(for: "editor"), 1)
+        instances.remove(1)
+        XCTAssertNil(instances.quitTarget(for: "editor"))
+        XCTAssertEqual(instances.quitTarget(for: "notes"), 3)
+    }
+
+    func testPlacementAnchorsToBottomDockAndClampsAtEdge() {
+        let screen = CGRect(x: 1000, y: 0, width: 800, height: 700)
+        let visible = CGRect(x: 1000, y: 64, width: 800, height: 608)
+        XCTAssertEqual(DockStackPlacement.origin(size: CGSize(width: 300, height: 350),
+            pointer: CGPoint(x: 1740, y: 30), screen: screen, visible: visible, orientation: nil),
+            CGPoint(x: 1500, y: 72))
+    }
+
+    func testPlacementSupportsSideAndHiddenDock() {
+        let screen = CGRect(x: 0, y: 0, width: 800, height: 700)
+        let size = CGSize(width: 300, height: 350)
+        let left = CGRect(x: 64, y: 0, width: 736, height: 672)
+        XCTAssertEqual(DockStackPlacement.origin(size: size, pointer: CGPoint(x: 32, y: 400),
+            screen: screen, visible: left, orientation: nil), CGPoint(x: 72, y: 225))
+        let hidden = CGRect(x: 0, y: 3, width: 800, height: 669)
+        XCTAssertEqual(DockStackPlacement.origin(size: size, pointer: CGPoint(x: 790, y: 400),
+            screen: screen, visible: hidden, orientation: "right"), CGPoint(x: 492, y: 225))
+    }
+
+    func testRestoringForQuitLeavesOtherInstancesDetached() {
+        var detached = DetachedProxyWindows()
+        detached.insert(.init(window: .init(value: 1), app: .init(value: "editor"),
+                              title: "", bounds: nil, instance: .init(value: 10)))
+        detached.insert(.init(window: .init(value: 2), app: .init(value: "editor"),
+                              title: "", bounds: nil, instance: .init(value: 20)))
+        XCTAssertEqual(detached.take(appID: "editor", instance: 20).map(\.id), [2])
+        XCTAssertEqual(detached.take(appID: "editor").map(\.id), [1])
+    }
+}

@@ -76,6 +76,8 @@
 "Close the last remote window?" = "关闭最后一个远程窗口？";
 "Keep Running on the Host" = "在主机后台继续运行";
 "Quit Application" = "退出应用";
+"Keep in Background" = "留在后台";
+"Quit Gracefully" = "正常退出";
 "The Host did not accept the request to quit this application." = "主机没有接受退出此应用的请求。";
 "Input was not sent: the Host could not identify an Accessibility window." = "未发送输入：主机未能通过辅助功能确认目标窗口。";
 "Input was not sent: a key or mouse button was still held on the previous target." = "未发送输入：切换目标时仍有按键或鼠标按钮按住。";
@@ -151,6 +153,7 @@
 "This Mac is a Host" = "这台 Mac 是主机";
 "To open apps from another Mac, change this Mac’s role in Settings." = "如需打开另一台 Mac 上的应用，请在设置中更改这台 Mac 的角色。";
 "No Shared Applications" = "没有共享应用";
+"Shared Applications" = "共享应用";
 "Loading Shared Applications" = "正在加载共享应用";
 "Browse apps from another Mac" = "浏览另一台 Mac 上的应用";
 "Remote windows are not yet available" = "远程窗口暂不可用";
