@@ -226,6 +226,7 @@ final class CoreSession: ObservableObject {
     private var publishedTrustSnapshot: Data?
     private var addresses: [String: String] = [:]
     @Published private(set) var directAddresses: [String: String]
+    @Published private(set) var lastEndpoints: [String: String] = [:]
     @Published private(set) var tailscaleAddresses: PairedTailscaleAddresses {
         didSet {
             if oldValue != tailscaleAddresses { defaults.set(tailscaleAddresses.endpoints, forKey: "pairedTailscaleAddresses") }
@@ -1300,19 +1301,39 @@ final class CoreSession: ObservableObject {
         return networkAddresses(for: peer, manual: true, trustedOnly: pairedPeer).hasPath(relay: relay)
     }
 
+    func canRefreshConnection(to peer: String) -> Bool {
+        guard let handle, role?.connects == true, !disconnecting, !reconnecting,
+              sra_peer_is_trusted(handle, peer) else { return false }
+        if connected == peer { return true }
+        return connected == nil && connecting == nil && catalogRequests[peer] == nil && hasManualRoute(to: peer)
+    }
+
+    func refreshConnection(to device: RemoteDevice) {
+        guard canRefreshConnection(to: device.id) else { return }
+        if connected == device.id {
+            requestCatalog()
+        } else {
+            connect(device, manual: true, requirePaired: true)
+        }
+    }
+
     private func networkAddresses(for peer: String, manual: Bool, trustedOnly: Bool,
                                   directAddress: String? = nil, tailscaleAvailable: Bool? = nil) -> NetworkAddresses {
         let direct = directAddress ?? directAddresses[peer]
+        let hasTailscale = { tailscaleAvailable ?? (self.localTailscaleIPv4() != nil) }
         let tailscale = trustedOnly
-            ? tailscaleAddresses.endpoints[peer].flatMap { (tailscaleAvailable ?? (localTailscaleIPv4() != nil)) ? $0 : nil }
+            ? tailscaleAddresses.endpoints[peer].flatMap { hasTailscale() ? $0 : nil }
+            : nil
+        let remembered = trustedOnly && directAddress == nil
+            ? lastEndpoints[peer].flatMap { Tailscale.endpoint($0) == nil || hasTailscale() ? $0 : nil }
             : nil
         return NetworkAddresses(lan: addresses[peer], direct: direct.map { [$0] } ?? [],
-                                tailscale: tailscale, allowsFallback: manual)
+                                tailscale: tailscale, allowsFallback: manual, remembered: remembered)
     }
 
     private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil,
-                         tailscaleAvailable: Bool? = nil) {
-        let trustedOnly = !manual || paired.contains { $0.id == device.id }
+                         tailscaleAvailable: Bool? = nil, requirePaired: Bool = false) {
+        let trustedOnly = requirePaired || !manual || paired.contains { $0.id == device.id }
         let routes = networkAddresses(for: device.id, manual: manual, trustedOnly: trustedOnly,
                                       directAddress: directAddress, tailscaleAvailable: tailscaleAvailable)
         guard let handle, role?.connects == true, device.id != deviceID,
@@ -1325,13 +1346,13 @@ final class CoreSession: ObservableObject {
             return
         }
         let session = trustedOnly ? resumableSessions.session(for: device.id) : nil
-        let automaticTailscale = !manual && routes.tailscale != nil
+        let automaticRemembered = !manual && (routes.tailscale != nil || !routes.direct.isEmpty)
         let result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
         StageDiagnostics.record(.client, .connectAttempt, manual ? .manual : .automatic, code: Int(result))
         if result == 0 {
             connecting = device.id
             connectStarted = .now
-            automaticTailscaleAttempt = automaticTailscale ? device.id : nil
+            automaticTailscaleAttempt = automaticRemembered ? device.id : nil
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
             allowsPairing = !trustedOnly
@@ -1342,7 +1363,7 @@ final class CoreSession: ObservableObject {
             if result == SRA_ERR_NOT_PAIRED {
                 automaticHosts.forget(device.id)
                 tailscaleAddresses.forget(device.id)
-            } else if automaticTailscale {
+            } else if automaticRemembered {
                 automaticHosts.triedTailscale(device.id)
             }
             if manual {
@@ -1392,15 +1413,21 @@ final class CoreSession: ObservableObject {
                 catalogRefresh.removeValue(forKey: peer)
             }
             if connected == nil && connecting == nil && !disconnecting {
-                let tailscaleAvailable = !tailscaleAddresses.endpoints.isEmpty && localTailscaleIPv4() != nil
+                let tailscaleAvailable = (!tailscaleAddresses.endpoints.isEmpty || lastEndpoints.values.contains {
+                    Tailscale.endpoint($0) != nil
+                }) && localTailscaleIPv4() != nil
                 let nearby = devices.filter { catalogRequests[$0.id] == nil }
-                let remembered = tailscaleAvailable ? paired.filter {
-                    addresses[$0.id] == nil && catalogRequests[$0.id] == nil && tailscaleAddresses.endpoints[$0.id] != nil
-                } : []
+                let remembered = paired.filter {
+                    addresses[$0.id] == nil && catalogRequests[$0.id] == nil
+                        && networkAddresses(for: $0.id, manual: false, trustedOnly: true,
+                                            tailscaleAvailable: tailscaleAvailable).hasPath(relay: nil)
+                }
                 if let known = automaticHosts.nextHost(in: nearby, trusted: trust?.trustedIDs ?? [],
                                                        remembered: remembered,
                                                        preferred: lastDisconnectedHost.flatMap {
-                                                           tailscaleAvailable && tailscaleAddresses.endpoints[$0] != nil ? $0 : nil
+                                                           let knownEndpoint = lastEndpoints[$0] != nil
+                                                               || (tailscaleAvailable && tailscaleAddresses.endpoints[$0] != nil)
+                                                           return knownEndpoint ? $0 : nil
                                                        }) {
                     connect(known, manual: false, tailscaleAvailable: tailscaleAvailable)
                 }
@@ -1457,6 +1484,7 @@ final class CoreSession: ObservableObject {
             StageDiagnostics.record(.client, .handshake, resumed ? .resumed : .fresh)
             connectionRoute = route
             if let connected {
+                rememberEndpoint(payload, for: connected)
                 automaticHosts.manualHosts.remove(connected)
                 resumableSessions.record(payload["session"] as? String, for: connected)
                 if let pending = pendingDirectAddress,
@@ -1480,8 +1508,12 @@ final class CoreSession: ObservableObject {
             guard let peer = payload["peer"] as? String,
                   let device = catalogRequests.removeValue(forKey: peer),
                   sra_peer_is_trusted(handle, peer) else { return }
-            if let list = payload["list"] as? [String: Any], let apps = RemoteApp.catalog(from: list, device: device),
-               addresses[peer] != nil, allowsCatalog(for: peer) {
+            if let list = payload["list"] as? [String: Any], let apps = RemoteApp.catalog(from: list, device: device) {
+                rememberEndpoint(payload, for: device.id)
+                guard addresses[peer] != nil, allowsCatalog(for: peer) else {
+                    library.markUnavailable(peer)
+                    return
+                }
                 tailscaleAddresses.record(list["tailscale_address"] as? String, for: peer, trusted: true)
                 var updated = library
                 updated.replace(apps, for: peer)
@@ -1647,6 +1679,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func publishPaired(_ trusted: Set<String>) {
+        lastEndpoints = trust?.lastEndpoints ?? [:]
         tailscaleAddresses.retain(trusted)
         library.retainPaired(trusted)
         catalogRefresh = catalogRefresh.filter { trusted.contains($0.key) }
@@ -1654,6 +1687,17 @@ final class CoreSession: ObservableObject {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         updateHostPolicies()
         for peer in paired { approvedHostPeers.removeValue(forKey: peer.id) }
+    }
+
+    private func rememberEndpoint(_ payload: [String: Any], for peer: String) {
+        guard let trust, let authenticatedPeer = payload["peer"] as? String else { return }
+        do {
+            try trust.saveEndpoint(payload["endpoint"] as? String, for: peer, authenticatedPeer: authenticatedPeer)
+            let endpoints = trust.lastEndpoints
+            if lastEndpoints != endpoints { lastEndpoints = endpoints }
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 
     private func stop() {
@@ -1675,6 +1719,7 @@ final class CoreSession: ObservableObject {
         context = nil
         generation = UUID()
         trust = nil
+        lastEndpoints = [:]
         publishedTrustSnapshot = nil
         paired = []
         prompt = nil

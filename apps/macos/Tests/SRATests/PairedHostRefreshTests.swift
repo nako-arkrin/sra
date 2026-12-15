@@ -1,0 +1,92 @@
+import Combine
+import CryptoKit
+import XCTest
+@testable import SRA
+
+final class PairedHostRefreshTests: XCTestCase {
+    func testAutomaticRouteIncludesRememberedEndpointButNotUnconfirmedDirectOrRelay() {
+        let endpoint = "192.0.2.10:4242"
+        let routes = NetworkAddresses(lan: nil, direct: ["192.0.2.20:4242"],
+                                      allowsFallback: false, remembered: endpoint)
+        XCTAssertTrue(routes.hasPath(relay: nil))
+        XCTAssertEqual(routes.direct, [endpoint])
+        XCTAssertEqual(NetworkAddresses(lan: nil, direct: [endpoint], remembered: endpoint).direct, [endpoint])
+    }
+
+    @MainActor
+    func testRefreshRetriesSavedEndpointOfflineAndKeepsOnlineSession() async throws {
+        try XCTSkipUnless(SecureEnclave.isAvailable)
+        let hostProfile = "SRARefreshHost-\(UUID())"
+        let clientProfile = "SRARefreshClient-\(UUID())"
+        let hostDefaults = try XCTUnwrap(UserDefaults(suiteName: hostProfile))
+        let clientDefaults = try XCTUnwrap(UserDefaults(suiteName: clientProfile))
+        let refreshProfile = "SRARefreshReloaded-\(UUID())"
+        let refreshDefaults = try XCTUnwrap(UserDefaults(suiteName: refreshProfile))
+        var hostTailscaleIPv4: String?
+        let hostModel = AppModel(defaults: hostDefaults, profile: hostProfile, name: "Refresh Host",
+                                 localTailscaleIPv4: { hostTailscaleIPv4 })
+        let host = hostModel.core
+        let client = CoreSession(profile: clientProfile, name: "Client", defaults: clientDefaults, localTailscaleIPv4: { nil })
+        let reloaded = CoreSession(profile: clientProfile, name: "Client", defaults: refreshDefaults, localTailscaleIPv4: { nil })
+        defer {
+            reloaded.start(role: nil, keepTrustWhenInactive: false)
+            client.start(role: nil, keepTrustWhenInactive: false)
+            host.start(role: nil, keepTrustWhenInactive: false)
+            for (profile, defaults) in [(hostProfile, hostDefaults), (clientProfile, clientDefaults), (refreshProfile, refreshDefaults)] {
+                defaults.removePersistentDomain(forName: profile)
+                if let directory = try? CoreTrust.storageDirectory(profile: profile) {
+                    try? FileManager.default.removeItem(at: directory)
+                }
+            }
+        }
+
+        host.start(role: .host, keepTrustWhenInactive: false)
+        client.start(role: .client, keepTrustWhenInactive: false)
+        try await eventually("Host is listening") { host.hostPort != nil }
+        let hostID = try XCTUnwrap(host.deviceID)
+        let port = try XCTUnwrap(host.hostPort)
+        let endpoint = "127.0.0.1:\(port)"
+        let device = RemoteDevice(id: hostID, name: "Refresh Host")
+        client.connectManually(to: device, directAddress: endpoint)
+        try await eventually("Both Macs show the pairing request") { client.prompt != nil && host.prompt != nil }
+        client.answer(true)
+        host.answer(true)
+        try await eventually("Pairing stores the authenticated endpoint") { client.lastEndpoints[hostID] == endpoint }
+        client.disconnect()
+        try await eventually("Original session disconnects") { client.connected == nil && host.hostPeers.isEmpty }
+        client.start(role: nil, keepTrustWhenInactive: false)
+
+        reloaded.start(role: .client, keepTrustWhenInactive: false)
+        XCTAssertNil(reloaded.directAddresses[hostID])
+        XCTAssertTrue(reloaded.devices.isEmpty)
+        XCTAssertEqual(reloaded.lastEndpoints[hostID], endpoint)
+        XCTAssertTrue(reloaded.canRefreshConnection(to: hostID))
+        reloaded.refreshConnection(to: device)
+        try await eventually("Offline refresh connects to the remembered Host") { reloaded.connected == hostID }
+        XCTAssertNil(reloaded.prompt)
+        try await eventually("Initial catalog arrives") { reloaded.library.availablePeers.contains(hostID) }
+        hostTailscaleIPv4 = "100.64.0.42"
+        var transitions: [String?] = []
+        let observer = reloaded.$connected.dropFirst().sink { transitions.append($0) }
+        defer { observer.cancel() }
+        XCTAssertTrue(reloaded.canRefreshConnection(to: hostID))
+        reloaded.refreshConnection(to: device)
+        try await eventually("Online refresh receives the updated authenticated catalog") {
+            reloaded.tailscaleAddresses.endpoints[hostID] == "100.64.0.42:\(port)"
+        }
+        XCTAssertEqual(reloaded.connected, hostID)
+        XCTAssertTrue(transitions.isEmpty)
+
+        reloaded.forget(device)
+        XCTAssertNil(reloaded.lastEndpoints[hostID])
+        XCTAssertFalse(reloaded.canRefreshConnection(to: hostID))
+        XCTAssertNil(try CoreTrust(profile: clientProfile).lastEndpoints[hostID])
+    }
+
+    @MainActor
+    private func eventually(_ message: String, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        _ = try XCTUnwrap(condition() ? true : nil, message)
+    }
+}

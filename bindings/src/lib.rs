@@ -710,7 +710,7 @@ pub unsafe extern "C" fn sra_fetch_catalog(
         };
         let peer = hex::encode(host);
         let payload = match tokio::time::timeout(Duration::from_secs(5), request).await {
-            Ok(Ok(list)) => json!({ "peer": peer, "list": list }),
+            Ok(Ok(list)) => json!({ "peer": peer, "list": list, "endpoint": address }),
             Ok(Err(error)) if error.is::<NotPaired>() => {
                 json!({ "peer": peer, "code": SRA_ERR_NOT_PAIRED })
             }

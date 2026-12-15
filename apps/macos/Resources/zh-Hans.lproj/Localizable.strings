@@ -17,6 +17,8 @@
 "SRA tries the local network first. Paired Macs can reconnect over Tailscale without a relay. Manual connections can also use a direct address or a configured relay." = "SRA 优先尝试本地网络。已配对的 Mac 可通过 Tailscale 重连，无需中继。手动连接也可使用直连地址或已配置的中继。";
 "Tailscale" = "Tailscale";
 "Tailscale Address" = "Tailscale 地址";
+"Last Connected Address" = "上次连接地址";
+"Refresh Connection" = "刷新连接";
 "This Mac" = "这台 Mac";
 "Device ID" = "设备 ID";
 "Current UDP Port" = "当前 UDP 端口";
