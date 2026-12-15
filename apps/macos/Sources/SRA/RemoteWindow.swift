@@ -157,10 +157,17 @@ struct DetachedProxyWindows {
 
 @MainActor
 final class RemoteWindow: NSWindowController, NSWindowDelegate {
+    private struct LiveResize {
+        let clientSize: NSSize
+        let hostSize: NSSize
+        let scale: CGFloat
+    }
+
     private let canvas: RemoteCanvas
     private let requestResize: ((RemoteSurface.Bounds) -> Void)?
     private var hostContentSize: NSSize
-    private var liveResizeStart: NSSize?
+    private var displayScale: CGFloat = 1
+    private var liveResizeStart: LiveResize?
     private var lastResizeRequest: ContinuousClock.Instant?
     private var pendingImage: CGImage?
     var didClose: (() -> Void)?
@@ -187,7 +194,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let initialSize: NSSize
         if let screen {
             let available = NSWindow.contentRect(forFrameRect: screen.visibleFrame, styleMask: style).size
-            initialSize = Self.fittedSize(size, within: available)
+            initialSize = Self.fit(size, within: available).size
         } else {
             initialSize = size
         }
@@ -222,9 +229,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if let pendingImage { display(pendingImage) }
     }
 
-    private static func fittedSize(_ size: NSSize, within available: NSSize) -> NSSize {
-        let scale = min(1, available.width / size.width, available.height / size.height)
-        return NSSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
+    private static func fit(_ size: NSSize, within available: NSSize) -> (size: NSSize, scale: CGFloat) {
+        let scale = min(1, max(1, available.width) / size.width, max(1, available.height) / size.height)
+        return (NSSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale))), scale)
     }
 
     private func applyHostSize() {
@@ -234,18 +241,20 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             return
         }
         guard let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            displayScale = 1
             canvas.layer?.contentsGravity = .topLeft
             window.setContentSize(hostContentSize)
             return
         }
         let visible = screen.visibleFrame
-        let size = Self.fittedSize(hostContentSize, within: window.contentRect(forFrameRect: visible).size)
+        let (size, scale) = Self.fit(hostContentSize, within: window.contentRect(forFrameRect: visible).size)
+        displayScale = scale
         let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
         let previous = window.frame
         let frame = NSRect(x: max(visible.minX, min(previous.minX, visible.maxX - frameSize.width)),
                            y: max(visible.minY, min(previous.maxY, visible.maxY) - frameSize.height),
                            width: frameSize.width, height: frameSize.height)
-        canvas.layer?.contentsGravity = size == hostContentSize ? .topLeft : .resizeAspect
+        canvas.layer?.contentsGravity = scale == 1 ? .topLeft : .resizeAspect
         if frame != previous { window.setFrame(frame, display: true) }
         canvas.updateCaretAnchor()
     }
@@ -276,31 +285,34 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
     func windowWillStartLiveResize(_ notification: Notification) {
         guard requestResize != nil else { return }
-        liveResizeStart = canvas.bounds.size
+        liveResizeStart = LiveResize(clientSize: canvas.bounds.size, hostSize: hostContentSize, scale: displayScale)
         lastResizeRequest = nil
     }
 
     func windowDidResize(_ notification: Notification) {
         canvas.updateCaretAnchor()
-        guard let start = liveResizeStart, canvas.bounds.size != start || lastResizeRequest != nil,
+        guard let start = liveResizeStart, canvas.bounds.size != start.clientSize || lastResizeRequest != nil,
               lastResizeRequest.map({ $0.duration(to: .now) >= .milliseconds(100) }) ?? true else { return }
-        sendResize()
+        sendResize(from: start)
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let start = liveResizeStart else { return }
         liveResizeStart = nil
-        if canvas.bounds.size != start || lastResizeRequest != nil {
-            sendResize()
+        if canvas.bounds.size != start.clientSize || lastResizeRequest != nil {
+            sendResize(from: start)
         } else {
             applyHostSize()
         }
         lastResizeRequest = nil
     }
 
-    private func sendResize() {
+    private func sendResize(from start: LiveResize) {
         lastResizeRequest = .now
-        requestResize?(.init(width: Int(canvas.bounds.width.rounded()), height: Int(canvas.bounds.height.rounded())))
+        let size = canvas.bounds.size
+        let width = start.hostSize.width + (size.width - start.clientSize.width) / start.scale
+        let height = start.hostSize.height + (size.height - start.clientSize.height) / start.scale
+        requestResize?(.init(width: max(1, Int(width.rounded())), height: max(1, Int(height.rounded()))))
     }
 
     func updateContext(_ context: RemoteWindowContext) {
