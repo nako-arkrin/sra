@@ -106,13 +106,19 @@ struct ManualMacConnection: View {
     @ObservedObject var core: CoreSession
     @State var deviceID: String
     @State var address: String
+    let reauthorize: RemoteDevice?
 
     private var peer: String? { NetworkAddresses.deviceID(deviceID) }
     private var endpoint: String? { NetworkAddresses.numericEndpoint(address) }
+    private var title: LocalizedStringKey { reauthorize == nil ? "Connect to a Mac" : "Pair Again" }
+    private var action: LocalizedStringKey { reauthorize == nil ? "Connect" : "Pair Again" }
+    private var addressIsBlank: Bool { address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var ready: Bool {
-        peer != nil && peer != core.deviceID && core.connected == nil && core.connecting == nil
-            && !core.disconnecting && (endpoint != nil || (address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && core.relay != nil))
+        if let reauthorize {
+            return (endpoint != nil || addressIsBlank) && core.canPairAgain(to: reauthorize.id, directAddress: endpoint)
+        }
+        return peer != nil && peer != core.deviceID && core.connected == nil && core.connecting == nil
+            && !core.disconnecting && (endpoint != nil || (addressIsBlank && core.relay != nil))
     }
 
     var body: some View {
@@ -120,12 +126,17 @@ struct ManualMacConnection: View {
             Form {
                 Section {
                     TextField("Host Device ID", text: $deviceID, prompt: Text("64 hexadecimal characters"))
+                        .disabled(reauthorize != nil)
                     TextField("Direct Address", text: $address, prompt: Text(verbatim: "192.0.2.20:4242"))
-                    Text("Find the device ID and current UDP port on the Host in SRA › Settings › Network. Enter a reachable numeric IP address and port, or leave the address blank to use a configured relay.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    Group {
+                        if reauthorize != nil {
+                            Text("Enter the Host’s current numeric IP address and port, or leave the address blank to try a known route.")
+                        } else {
+                            Text("Find the device ID and current UDP port on the Host in SRA › Settings › Network. Enter a reachable numeric IP address and port, or leave the address blank to use a configured relay.")
+                        }
+                    }.font(.callout).foregroundStyle(.secondary)
                 } header: {
-                    Text("Connect to a Mac").font(.headline)
+                    Text(title).font(.headline)
                 }
             }
             .formStyle(.grouped)
@@ -134,10 +145,14 @@ struct ManualMacConnection: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Connect") {
+                Button(action) {
                     guard ready, let peer else { return }
                     dismiss()
-                    core.connectManually(to: peer, directAddress: endpoint)
+                    if let reauthorize {
+                        core.pairAgain(to: reauthorize, directAddress: endpoint)
+                    } else {
+                        core.connectManually(to: peer, directAddress: endpoint)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)

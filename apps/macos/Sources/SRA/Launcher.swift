@@ -9,6 +9,7 @@ extension FocusedValues {
 struct Launcher: View {
     private struct ConnectionTarget: Identifiable {
         var id = ""
+        var reauthorize: RemoteDevice?
     }
 
     @ObservedObject var model: AppModel
@@ -73,7 +74,8 @@ struct Launcher: View {
             Text(core.error ?? "")
         }
         .sheet(item: $connectionTarget) { target in
-            ManualMacConnection(core: core, deviceID: target.id, address: core.directAddresses[target.id] ?? "")
+            ManualMacConnection(core: core, deviceID: target.id, address: core.directAddresses[target.id] ?? "",
+                                reauthorize: target.reauthorize)
         }
         .sheet(isPresented: $showReadiness) {
             VStack(alignment: .trailing) {
@@ -268,14 +270,14 @@ struct Launcher: View {
                     .padding(.horizontal, 24)
                     .padding(.bottom, 12)
                 }
-                if let peer = selectedPeer, core.paired.contains(where: { $0.id == peer }), core.connected != peer {
+                if let peer = selectedPeer, let device = core.paired.first(where: { $0.id == peer }), core.connected != peer {
                     HStack {
                         Button("Connect with Address…") { connectionTarget = ConnectionTarget(id: peer) }
                             .disabled(!canConnect)
-                        if let device = core.paired.first(where: { $0.id == peer }) {
-                            Button("Pair Again") { core.pairAgain(to: device) }
-                                .disabled(core.connected != nil || !core.canRefreshConnection(to: peer))
+                        Button("Pair Again") {
+                            connectionTarget = ConnectionTarget(id: peer, reauthorize: device)
                         }
+                        .disabled(!canConnect)
                     }
                     .padding(.horizontal, 24)
                     .padding(.bottom, 12)
