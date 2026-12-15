@@ -137,6 +137,9 @@ final class CoreSession: ObservableObject {
 
     @Published private(set) var devices: [RemoteDevice] = []
     @Published private(set) var hosting = false
+    private let hostTeardownQueue = DispatchQueue(label: "io.github.nako-arkrin.sra.host-teardown", qos: .utility)
+    private var pendingHostTeardowns = 0
+    var isHostStopping: Bool { pendingHostTeardowns > 0 }
     @Published private(set) var hostPeers: [RemoteDevice] = []
     @Published private(set) var paired: [RemoteDevice] = []
     @Published private(set) var prompt: PairingPrompt?
@@ -418,7 +421,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func startHost(_ handle: OpaquePointer, context: UnsafeMutableRawPointer) {
-        guard let model else { return }
+        guard !isHostStopping, let model else { return }
         let generation = self.generation
         hostBackend = MacHostBackend(model: model, localTailscaleIPv4: localTailscaleIPv4, audioEnabled: { [weak self] in
             self?.shareAppAudio == true
@@ -476,12 +479,31 @@ final class CoreSession: ObservableObject {
         promptQueue.removeAll { $0.host }
         if prompt?.host == true { prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst() }
         _ = sra_stop_host(handle)
+        let address = UInt(bitPattern: handle)
+        enqueueHostTeardown {
+            sra_wait_host_stopped(OpaquePointer(bitPattern: address))
+        }
         approvedHostPeers = [:]
         hostBackend?.stop()
         hostBackend = nil
         hosting = false
         hostPort = nil
         hostPeers = []
+    }
+
+    private func enqueueHostTeardown(_ teardown: @escaping @Sendable () -> Void) {
+        pendingHostTeardowns += 1
+        hostTeardownQueue.async { [weak self] in
+            teardown()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingHostTeardowns -= 1
+                if !self.isHostStopping, self.role?.hosts == true,
+                   let handle = self.handle, let context = self.context {
+                    self.startHost(handle, context: context)
+                }
+            }
+        }
     }
 
     func applyRelay(_ configuration: RelayConfiguration?) -> Bool {
@@ -1605,7 +1627,7 @@ final class CoreSession: ObservableObject {
         if let handle, let context {
             let handleAddress = UInt(bitPattern: handle)
             let contextAddress = UInt(bitPattern: context)
-            DispatchQueue.global(qos: .utility).async {
+            enqueueHostTeardown {
                 sra_destroy(OpaquePointer(bitPattern: handleAddress))
                 if let context = UnsafeMutableRawPointer(bitPattern: contextAddress) {
                     Unmanaged<EventContext>.fromOpaque(context).release()

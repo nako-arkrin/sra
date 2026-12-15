@@ -1,5 +1,8 @@
-use std::net::SocketAddr;
+mod listen_socket;
+
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -101,6 +104,23 @@ fn transport() -> Arc<TransportConfig> {
 }
 
 pub fn listen(address: SocketAddr, identity: &Identity) -> Result<Endpoint> {
+    Ok(Endpoint::server(server_config(identity)?, address)?)
+}
+
+pub fn listen_with_release(
+    address: SocketAddr,
+    identity: &Identity,
+) -> Result<(Endpoint, mpsc::Receiver<()>)> {
+    let config = server_config(identity)?;
+    let runtime = quinn::default_runtime().context("no async runtime found")?;
+    let socket = runtime.wrap_udp_socket(UdpSocket::bind(address)?)?;
+    let (socket, released) = listen_socket::track(socket);
+    let endpoint =
+        Endpoint::new_with_abstract_socket(Default::default(), Some(config), socket, runtime)?;
+    Ok((endpoint, released))
+}
+
+fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> {
     let der = PrivatePkcs8KeyDer::from(identity.pkcs8()?);
     let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&der, &rcgen::PKCS_ED25519)?;
     let cert = rcgen::CertificateParams::new(vec![SERVER_NAME.into()])?.self_signed(&key)?;
@@ -113,7 +133,7 @@ pub fn listen(address: SocketAddr, identity: &Identity) -> Result<Endpoint> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(transport());
-    Ok(Endpoint::server(config, address)?)
+    Ok(config)
 }
 
 pub fn client(address: SocketAddr) -> Result<Endpoint> {
