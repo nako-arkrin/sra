@@ -45,4 +45,24 @@ final class DockAppStackTests: XCTestCase {
         XCTAssertEqual(detached.take(appID: "editor", instance: 20).map(\.id), [2])
         XCTAssertEqual(detached.take(appID: "editor").map(\.id), [1])
     }
+
+    @MainActor
+    func testErrorReopensLauncherOnlyWhenItCannotAlreadyShowItsAlert() async {
+        let core = CoreSession(profile: "dock-error-test", name: "Test", defaults: .standard)
+        var launcherVisible = true
+        let reopened = expectation(description: "reopen the launcher to present the error")
+        let stack = DockAppStack(core: core, isLauncherVisible: { launcherVisible }) {
+            XCTAssertFalse(launcherVisible)
+            XCTAssertEqual(core.error, "Hidden launcher error")
+            reopened.fulfill()
+        }
+        core.error = "Visible launcher error"
+        let dispatched = expectation(description: "deliver the visible launcher error")
+        DispatchQueue.main.async { dispatched.fulfill() }
+        await fulfillment(of: [dispatched], timeout: 1)
+        launcherVisible = false
+        core.error = "Hidden launcher error"
+        await fulfillment(of: [reopened], timeout: 1)
+        withExtendedLifetime(stack) {}
+    }
 }

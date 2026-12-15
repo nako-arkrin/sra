@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 struct DockAppInstances {
@@ -47,11 +48,21 @@ final class DockAppStack: NSObject, NSWindowDelegate {
 
     private var panel: Panel?
     private let core: CoreSession
+    private var errorObservation: AnyCancellable?
     let openLauncher: () -> Void
 
-    init(core: CoreSession, openLauncher: @escaping () -> Void) {
+    init(core: CoreSession, isLauncherVisible: @escaping () -> Bool, openLauncher: @escaping () -> Void) {
         self.core = core
         self.openLauncher = openLauncher
+        super.init()
+        errorObservation = core.$error
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.core.error != nil, !isLauncherVisible() else { return }
+                self.dismiss()
+                self.openLauncher()
+            }
     }
 
     func toggle() {
