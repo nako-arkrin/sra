@@ -260,7 +260,8 @@ struct Launcher: View {
             Text(app.device.name).font(.caption).foregroundStyle(.secondary)
             if permissions.network == .blocked || !core.isCatalogAvailable(app.device.id) {
                 let nearby = core.devices.contains { $0.id == app.device.id }
-                Text(nearby && permissions.network != .blocked ? "Not Connected" : "Offline")
+                let status: LocalizedStringKey = nearby && permissions.network != .blocked ? "Not Connected" : "Offline"
+                Text(status)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
