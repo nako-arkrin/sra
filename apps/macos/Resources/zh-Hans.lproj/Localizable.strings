@@ -76,6 +76,10 @@
 "Close the last remote window?" = "关闭最后一个远程窗口？";
 "Keep Running on the Host" = "在主机后台继续运行";
 "Quit Application" = "退出应用";
+"Move Window" = "移动窗口";
+"Minimize Window" = "最小化窗口";
+"Zoom Window" = "缩放窗口";
+"Close Window" = "关闭窗口";
 "The Host did not accept the request to quit this application." = "主机没有接受退出此应用的请求。";
 "Input was not sent: the Host could not identify an Accessibility window." = "未发送输入：主机未能通过辅助功能确认目标窗口。";
 "Input was not sent: a key or mouse button was still held on the previous target." = "未发送输入：切换目标时仍有按键或鼠标按钮按住。";

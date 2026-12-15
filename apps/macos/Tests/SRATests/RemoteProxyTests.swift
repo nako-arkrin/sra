@@ -292,6 +292,55 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testRemoteWindowHidesNativeChromeAndOnlyRevealsControlsAtTop() throws {
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 9), app: nil,
+                                    title: "SIMULATED", bounds: .init(width: 500, height: 300))
+        let controller = RemoteWindow(surface: surface) { _ in }
+        let window = try XCTUnwrap(controller.window)
+        XCTAssertEqual(window.title, surface.title)
+        XCTAssertEqual(window.titleVisibility, .hidden)
+        XCTAssertTrue(window.titlebarAppearsTransparent)
+        XCTAssertTrue(window.styleMask.contains([.fullSizeContentView, .resizable]))
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            XCTAssertTrue(try XCTUnwrap(window.standardWindowButton(button)).isHidden)
+        }
+
+        let canvas = try XCTUnwrap(window.contentView)
+        canvas.layoutSubtreeIfNeeded()
+        let controls = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteWindowControls }.first)
+        let center = NSPoint(x: controls.frame.midX, y: controls.frame.maxY - 22)
+        let edge = NSPoint(x: controls.frame.minX + 2, y: center.y)
+        func trackingEvent(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.enterExitEvent(with: type, location: center, modifierFlags: [], timestamp: 0,
+                                                windowNumber: window.windowNumber, context: nil,
+                                                eventNumber: 0, trackingNumber: 0, userData: nil))
+        }
+
+        XCTAssertEqual(controls.frame.maxY, canvas.bounds.maxY)
+        XCTAssertFalse(controls.isRevealed)
+        XCTAssertNil(controls.hitTest(center))
+        controls.mouseEntered(with: try trackingEvent(.mouseEntered))
+        XCTAssertTrue(controls.isRevealed)
+        XCTAssertNotNil(controls.hitTest(center))
+        XCTAssertNil(controls.hitTest(edge))
+        controls.mouseExited(with: try trackingEvent(.mouseExited))
+        XCTAssertFalse(controls.isRevealed)
+        XCTAssertNil(controls.hitTest(center))
+
+        let capsule = try XCTUnwrap(controls.subviews.first as? NSVisualEffectView)
+        let stack = try XCTUnwrap(capsule.subviews.first as? NSStackView)
+        let close = try XCTUnwrap(stack.arrangedSubviews.last as? NSButton)
+        var requestedClose = false
+        var closed = false
+        controller.requestClose = { requestedClose = true }
+        controller.didClose = { closed = true }
+        close.performClick(nil)
+        XCTAssertTrue(requestedClose)
+        XCTAssertFalse(closed)
+    }
+
+    @MainActor
     func testSimulatedChannelRoundTripsFramesAndInput() async throws {
         let (a, b) = try ProxyChannel.pair()
         let parent = ProxyChannel(input: a, output: a)
