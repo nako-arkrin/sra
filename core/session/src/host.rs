@@ -56,6 +56,7 @@ struct Suspended {
 
 #[derive(Clone)]
 struct Launched {
+    quit_owned: bool,
     app: AppId,
     new_instance: bool,
     created_windows: BTreeSet<u64>,
@@ -920,6 +921,7 @@ impl Runtime<'_> {
                 };
                 let id = launch.instance;
                 let managed = self.launched.entry(id).or_insert_with(|| Launched {
+                    quit_owned: launch.new_instance,
                     app: app.clone(),
                     new_instance: launch.new_instance,
                     created_windows: BTreeSet::new(),
@@ -933,17 +935,43 @@ impl Runtime<'_> {
                     app: Some(app),
                     instance: Some(AppInstanceId { value: id }),
                     running: true,
+                    can_quit: managed.quit_owned,
                 }))
                 .await?;
                 self.sync_windows(&policy, tx).await?;
             }
-            command @ (Body::AppActivate(_) | Body::AppTerminate(_)) => {
-                let (instance, terminate) = match command {
-                    Body::AppActivate(value) => (value.instance, false),
-                    Body::AppTerminate(value) => (value.instance, true),
-                    _ => unreachable!(),
-                };
-                let id = instance.context("missing AppInstanceID")?;
+            Body::AppQuitRequest(sra_protocol::AppQuitRequest { instance })
+            | Body::AppTerminate(sra_protocol::AppInstance { instance }) => {
+                let requested = instance.is_some_and(|id| {
+                    self.launched.get(&id.value).is_some_and(|launched| {
+                        launched.quit_owned
+                            && policy.apps.allows(&launched.app.value)
+                            && self.host.trust.knows(&self.peer)
+                            && self
+                                .host
+                                .platform
+                                .quit_owned(id.value, &launched.app, &self.peer)
+                                .unwrap_or(false)
+                    })
+                });
+                if let Some(id) = instance {
+                    self.host.platform.window_stage(
+                        if requested {
+                            "app_quit_requested"
+                        } else {
+                            "app_quit_rejected"
+                        },
+                        id.value,
+                    );
+                }
+                tx.send(Body::AppQuitResult(sra_protocol::AppQuitResult {
+                    instance,
+                    requested,
+                }))
+                .await?;
+            }
+            Body::AppActivate(value) => {
+                let id = value.instance.context("missing AppInstanceID")?;
                 let Some(launched) = self.launched.get(&id.value) else {
                     return reject(tx, "application instance is not managed by this session").await;
                 };
@@ -957,19 +985,7 @@ impl Runtime<'_> {
                     )
                     .await;
                 }
-                if terminate {
-                    self.host.platform.terminate(id.value)?;
-                    let app = self.launched.remove(&id.value).map(|launched| launched.app);
-                    tx.send(Body::AppStateChanged(AppStateChanged {
-                        app,
-                        instance: Some(id),
-                        running: false,
-                    }))
-                    .await?;
-                    self.sync_windows(&policy, tx).await?;
-                } else {
-                    self.host.platform.activate(id.value)?;
-                }
+                self.host.platform.activate(id.value)?;
             }
             Body::WindowFocus(reference) => {
                 if let Some(window) = reference.window
@@ -1124,6 +1140,11 @@ impl Runtime<'_> {
         let known: BTreeSet<_> = updated.keys().copied().collect();
         for entry in updated.values_mut() {
             entry.window.app = Some(entry.app.clone());
+            entry.window.can_quit = entry.window.instance.is_some_and(|id| {
+                self.launched
+                    .get(&id.value)
+                    .is_some_and(|app| app.quit_owned)
+            });
             if entry
                 .window
                 .parent
@@ -1520,6 +1541,7 @@ impl Runtime<'_> {
         };
         let id = launch.instance;
         let managed = self.launched.entry(id).or_insert_with(|| Launched {
+            quit_owned: false,
             app: incoming.app.clone(),
             new_instance: launch.new_instance,
             created_windows: BTreeSet::new(),
@@ -1534,6 +1556,7 @@ impl Runtime<'_> {
                 app: Some(incoming.app),
                 instance: Some(AppInstanceId { value: id }),
                 running: true,
+                can_quit: false,
             }))
             .await?;
         }
@@ -2099,6 +2122,7 @@ mod tests {
                     app: AppId {
                         value: "editor".into(),
                     },
+                    quit_owned: false,
                     new_instance: true,
                     created_windows: BTreeSet::new(),
                 },
@@ -2189,6 +2213,7 @@ mod tests {
                 result.instance,
                 Launched {
                     app: app.clone(),
+                    quit_owned: false,
                     new_instance: true,
                     created_windows: BTreeSet::new(),
                 },

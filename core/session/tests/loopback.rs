@@ -389,6 +389,7 @@ async fn scenario() -> Result<()> {
         unreachable!()
     };
     let instance = window.instance.unwrap().value;
+    assert!(window.can_quit);
     let window = window.window.unwrap();
     assert_ne!(window.value, existing);
     assert!(
@@ -718,6 +719,27 @@ async fn scenario() -> Result<()> {
     };
     assert_eq!(window.window.unwrap().value, existing);
     assert_ne!(existing, hidden);
+    assert!(!window.can_quit);
+    for (id, requested) in [(existing, false), (instance, true)] {
+        let instance_id = Some(sra_protocol::AppInstanceId { value: id });
+        restored
+            .channels
+            .control
+            .tx
+            .send(Body::AppQuitRequest(sra_protocol::AppQuitRequest {
+                instance: instance_id,
+            }))
+            .await?;
+        assert_eq!(
+            until(&mut restored, |body| matches!(body, Body::AppQuitResult(_))).await?,
+            Body::AppQuitResult(sra_protocol::AppQuitResult {
+                instance: instance_id,
+                requested
+            }),
+        );
+    }
+    assert!(platform.is_running(existing));
+    assert!(!platform.is_running(instance));
     restored.close();
     accept.abort();
     Ok(())

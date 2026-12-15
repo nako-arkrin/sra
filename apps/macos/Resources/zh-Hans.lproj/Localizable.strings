@@ -73,6 +73,10 @@
 "Input was not sent because the Host could not verify the target window." = "主机无法确认目标窗口，未发送输入。";
 "The app opened on the Host, but no shareable window was found." = "应用已在主机打开，但没有找到可共享的窗口";
 "A window was found, but no picture has arrived yet." = "已找到窗口，但还没收到画面";
+"Close the last remote window?" = "关闭最后一个远程窗口？";
+"Keep Running on the Host" = "在主机后台继续运行";
+"Quit Application" = "退出应用";
+"The Host did not accept the request to quit this application." = "主机没有接受退出此应用的请求。";
 "Input was not sent: the Host could not identify an Accessibility window." = "未发送输入：主机未能通过辅助功能确认目标窗口。";
 "Input was not sent: a key or mouse button was still held on the previous target." = "未发送输入：切换目标时仍有按键或鼠标按钮按住。";
 "Input was not sent: the target window was not focused on the Host." = "未发送输入：目标窗口在主机上未聚焦。";

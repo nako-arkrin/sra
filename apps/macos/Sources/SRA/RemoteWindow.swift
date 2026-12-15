@@ -137,6 +137,7 @@ struct RemoteSurface: Codable, Identifiable {
     let title: String
     var bounds: Bounds?
     var instance: WireID<UInt64>? = nil
+    var canQuit: Bool? = nil
     var id: UInt64 { window.value }
 }
 
@@ -158,6 +159,7 @@ struct DetachedProxyWindows {
 final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private let canvas: RemoteCanvas
     var didClose: (() -> Void)?
+    var requestClose: (() -> Void)?
     var didSetMinimized: ((Bool) -> Void)?
     var didBecomeKey: (() -> Void)?
     var requestTextContext: ((String) -> Void)? {
@@ -195,6 +197,12 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         didClose?()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let requestClose else { return true }
+        requestClose()
+        return false
     }
 
     func windowDidMiniaturize(_ notification: Notification) { didSetMinimized?(true) }
