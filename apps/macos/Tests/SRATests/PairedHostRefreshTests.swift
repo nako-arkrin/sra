@@ -14,6 +14,30 @@ final class PairedHostRefreshTests: XCTestCase {
     }
 
     @MainActor
+    func testOfflinePairedHostCanRefreshUsingOnlyARelay() throws {
+        try XCTSkipUnless(SecureEnclave.isAvailable)
+        let profile = "SRARelayRefresh-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: profile))
+        let trust = try CoreTrust(profile: profile)
+        let client = CoreSession(profile: profile, name: "Client", defaults: defaults, localTailscaleIPv4: { nil })
+        defer {
+            client.start(role: nil, keepTrustWhenInactive: false)
+            defaults.removePersistentDomain(forName: profile)
+            try? FileManager.default.removeItem(at: trust.directory)
+        }
+        let publicKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        try trust.savePeers(Data((publicKey.map { String(format: "%02x", $0) }.joined() + "\n").utf8))
+        let host = try XCTUnwrap(trust.trustedIDs.first)
+        client.start(role: .client, keepTrustWhenInactive: false)
+        XCTAssertTrue(client.devices.isEmpty)
+        XCTAssertTrue(client.lastEndpoints.isEmpty)
+        XCTAssertFalse(client.canRefreshConnection(to: host))
+        let relay = try XCTUnwrap(RelayConfiguration(address: "192.0.2.10:4242", id: String(repeating: "a", count: 64)))
+        XCTAssertTrue(client.applyRelay(relay))
+        XCTAssertTrue(client.canRefreshConnection(to: host))
+    }
+
+    @MainActor
     func testRefreshRetriesSavedEndpointOfflineAndKeepsOnlineSession() async throws {
         try XCTSkipUnless(SecureEnclave.isAvailable)
         let hostProfile = "SRARefreshHost-\(UUID())"
