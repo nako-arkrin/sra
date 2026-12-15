@@ -338,6 +338,16 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testFileDropAcceptanceIsPausedDuringReconnect() {
+        let canvas = RemoteCanvas(id: 8, onDropFiles: { _ in }) { _ in }
+        XCTAssertTrue(canvas.acceptsFileDrops)
+        canvas.reconnecting = true
+        XCTAssertFalse(canvas.acceptsFileDrops)
+        canvas.reconnecting = false
+        XCTAssertTrue(canvas.acceptsFileDrops)
+    }
+
+    @MainActor
     func testSimulatedChannelRoundTripsFramesAndInput() async throws {
         let (a, b) = try ProxyChannel.pair()
         let parent = ProxyChannel(input: a, output: a)
