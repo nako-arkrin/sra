@@ -20,9 +20,34 @@ use sra_transport::{Channels, Sender};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
-    Approval, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT, PRE_AUTH_TIMEOUT, Trust, auth,
-    exchange, files::FileStaging, valid_clipboard,
+    Approval, HOST_BUSY_CLOSE_CODE, HostBusy, NOT_PAIRED_CLOSE_CODE, NotPaired, PAIRING_TIMEOUT,
+    PRE_AUTH_TIMEOUT, Trust, auth, exchange, files::FileStaging, valid_clipboard,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub enum HostSessionPhase {
+    Pairing,
+    Negotiation,
+    Admission,
+    SessionSetup,
+}
+
+impl HostSessionPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pairing => "pairing",
+            Self::Negotiation => "negotiation",
+            Self::Admission => "admission",
+            Self::SessionSetup => "session_setup",
+        }
+    }
+}
+
+impl std::fmt::Display for HostSessionPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 const MAX_SHARED_WINDOWS: usize = 8;
 const MAX_OPENED_INSTANCES: usize = 32;
@@ -149,7 +174,8 @@ impl Host {
                 .await?;
                 Ok((channels, peer))
             })
-            .await?;
+            .await
+            .context(HostSessionPhase::Pairing)?;
         let (request, support) = tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
             let has_video = self.platform.video_encoder().is_some();
             let platform_caps = self.platform.capabilities();
@@ -177,7 +203,10 @@ impl Host {
             let request = channels.control.rx.receive().await?;
             Ok::<_, anyhow::Error>((request, support.capabilities))
         })
-        .await??;
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(std::convert::identity)
+        .context(HostSessionPhase::Negotiation)?;
         if let Body::AppList(request) = &request {
             ensure!(!request.response, "expected catalog request");
             ensure!(both_trusted, NotPaired);
@@ -191,20 +220,26 @@ impl Host {
             return Ok(());
         }
         drop(pending);
-        let _active = self.admit_session()?;
+        let _active = self
+            .admit_session()
+            .inspect_err(|_| connection.close(HOST_BUSY_CLOSE_CODE.into(), b"host already in use"))
+            .context(HostSessionPhase::Admission)?;
         let Suspended {
             id,
             launched,
             paused,
             ..
-        } = self.open(peer, request)?;
+        } = self
+            .open(peer, request)
+            .context(HostSessionPhase::SessionSetup)?;
         channels
             .control
             .tx
             .send(Body::SessionOpen(SessionOpen {
                 session: Some(id.clone()),
             }))
-            .await?;
+            .await
+            .context(HostSessionPhase::SessionSetup)?;
         let caps = |cap| support.contains(&(cap as i32));
         let compression = if caps(Capability::Lz4) {
             Compression::Lz4Block
@@ -272,21 +307,25 @@ impl Host {
             files_cap: caps(Capability::Files),
             compression,
         };
-        let policy = runtime.policy()?;
-        runtime
-            .sync_windows(&policy, &mut channels.control.tx)
-            .await?;
-        runtime
-            .update_clipboard_permission(policy.clipboard, &mut channels.control.tx, true)
-            .await?;
-        runtime
-            .update_file_permission(policy.files, &mut channels.control.tx, true)
-            .await?;
-        channels
-            .control
-            .tx
-            .send(Body::SessionReady(SessionReady {}))
-            .await?;
+        async {
+            let policy = runtime.policy()?;
+            runtime
+                .sync_windows(&policy, &mut channels.control.tx)
+                .await?;
+            runtime
+                .update_clipboard_permission(policy.clipboard, &mut channels.control.tx, true)
+                .await?;
+            runtime
+                .update_file_permission(policy.files, &mut channels.control.tx, true)
+                .await?;
+            channels
+                .control
+                .tx
+                .send(Body::SessionReady(SessionReady {}))
+                .await
+        }
+        .await
+        .context(HostSessionPhase::SessionSetup)?;
         self.consume_resume(peer, &id);
         status(peer, true);
         let result = tokio::select! {
@@ -325,8 +364,8 @@ impl Host {
         Ok((peer, pending))
     }
 
-    fn admit_session(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        self.active.try_acquire().context("host already in use")
+    fn admit_session(&self) -> Result<tokio::sync::SemaphorePermit<'_>, HostBusy> {
+        self.active.try_acquire().map_err(|_| HostBusy)
     }
 
     async fn send_catalog(&self, peer: DeviceId, tx: &mut Sender) -> Result<()> {
