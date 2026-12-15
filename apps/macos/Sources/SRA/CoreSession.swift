@@ -639,6 +639,9 @@ final class CoreSession: ObservableObject {
             "action": "open_with_app",
         ])
         if ok {
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            dockBackgroundApps.remove(app.id)
+            #endif
             fileTransferStatus = String(localized: "Sending \(url.lastPathComponent) to \(app.name)…")
         } else {
             fileTransferStatus = nil
