@@ -263,11 +263,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
 @MainActor
 final class RemoteWindowControls: NSView {
-    private static let capsuleRadius: CGFloat = 16
     private let capsule = NSVisualEffectView()
     private var hoverArea: NSTrackingArea?
-    private var pointerInRevealStrip = false
-    private var awaitingCapsule = false
     private(set) var isRevealed = false
     private let requestClose: () -> Void
 
@@ -279,7 +276,7 @@ final class RemoteWindowControls: NSView {
         capsule.blendingMode = .withinWindow
         capsule.state = .active
         capsule.wantsLayer = true
-        capsule.layer?.cornerRadius = Self.capsuleRadius
+        capsule.layer?.cornerRadius = 16
         capsule.layer?.masksToBounds = true
         capsule.alphaValue = 0
         capsule.translatesAutoresizingMaskIntoConstraints = false
@@ -335,24 +332,11 @@ final class RemoteWindowControls: NSView {
 
     override func mouseEntered(with event: NSEvent) { updateHover(with: event) }
     override func mouseMoved(with event: NSEvent) { updateHover(with: event) }
-    override func mouseExited(with event: NSEvent) {
-        pointerInRevealStrip = false
-        reveal(false)
-    }
+    override func mouseExited(with event: NSEvent) { reveal(false) }
 
     private func updateHover(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        let inRevealStrip = bounds.contains(point) && point.y >= bounds.maxY - 5
-        let enteredRevealStrip = inRevealStrip && !pointerInRevealStrip
-        pointerInRevealStrip = inRevealStrip
-        let nearCapsule = capsule.frame.insetBy(dx: -6, dy: -6).contains(point)
-        if isRevealed {
-            if nearCapsule { awaitingCapsule = false }
-            reveal(nearCapsule || (awaitingCapsule && inRevealStrip))
-        } else if enteredRevealStrip {
-            awaitingCapsule = !nearCapsule
-            reveal(true)
-        }
+        reveal(bounds.contains(point) && (isRevealed || point.y >= bounds.maxY - 5))
     }
 
     private func reveal(_ revealed: Bool) {
@@ -365,9 +349,7 @@ final class RemoteWindowControls: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard isRevealed, let superview,
-              NSBezierPath(roundedRect: capsule.frame, xRadius: Self.capsuleRadius, yRadius: Self.capsuleRadius)
-                  .contains(convert(point, from: superview)) else { return nil }
+        guard isRevealed, let superview, capsule.frame.contains(convert(point, from: superview)) else { return nil }
         return (super.hitTest(point) as? NSButton) ?? self
     }
 
