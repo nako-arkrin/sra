@@ -196,8 +196,20 @@ impl Node {
     }
     pub async fn run(&self, mut commands: CommandReceiver) -> Result<()> {
         let mut requested = self.resume.clone().filter(|_| self.approval.is_none());
+        let start = Instant::now();
+        let mut elapsed = None;
+        let mut attempts = 0;
         let (mut client, mut path) = tokio::select! {
-            result = self.connect(requested.clone()) => result?,
+            result = self.connect(requested.clone()) => match result {
+                Ok(connection) => connection,
+                Err(error) => {
+                    self.callbacks.event("connect_failed", json!({
+                        "reason": if error.is::<NotPaired>() { "unpaired" } else { "failed" },
+                        "elapsed_ms": start.elapsed().as_millis(),
+                    }));
+                    return Err(error);
+                }
+            },
             _ = commands.disconnect.changed() => {
                 self.callbacks.event("disconnected", Value::Null);
                 return Ok(());
@@ -209,27 +221,34 @@ impl Node {
                 "connected",
                 json!({ "capabilities": client.negotiated, "path": path.kind,
                     "session": hex::encode(&client.session.value),
-                    "resumed": requested.as_ref() == Some(&client.session), }),
+                    "resumed": requested.as_ref() == Some(&client.session),
+                    "reconnect_attempts": attempts,
+                    "elapsed_ms": elapsed.unwrap_or_else(|| start.elapsed().as_millis()), }),
             );
-            let outcome = tokio::select! {
-                result = self.interact(&mut client, &mut commands) => result,
-                _ = path.closed() => Err(anyhow::anyhow!("relay route closed")),
+            let reason = tokio::select! {
+                result = self.interact(&mut client, &mut commands) => result.err().map(|_| "transport"),
+                _ = path.closed() => Some("relay"),
             };
             commands.set_connected(false);
             client.close();
-            let Err(error) = outcome else {
+            let Some(reason) = reason else {
                 break;
             };
             let session = client.session.clone();
             requested = Some(session.clone());
             self.callbacks.event(
                 "reconnecting",
-                json!({ "seconds": RECONNECT_GRACE.as_secs(), "reason": error.to_string() }),
+                json!({ "seconds": RECONNECT_GRACE.as_secs(), "reason": reason }),
             );
-            let deadline = Instant::now() + RECONNECT_GRACE;
+            let started = Instant::now();
+            let deadline = started + RECONNECT_GRACE;
+            attempts = 0;
             let recover = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
+                    attempts += 1;
+                    self.callbacks
+                        .event("reconnect_attempt", json!({ "count": attempts }));
                     let wait = Duration::from_secs(12)
                         .min(deadline.saturating_duration_since(Instant::now()));
                     match tokio::time::timeout(wait, self.connect(Some(session.clone()))).await {
@@ -239,19 +258,38 @@ impl Node {
                     }
                 }
             };
-            (client, path) = tokio::select! {
+            let result = tokio::select! {
                 result = tokio::time::timeout_at(deadline, recover) => {
                     match result {
-                        Ok(Ok(client)) => client,
-                        Ok(Err(error)) => {
-                            self.callbacks.event("disconnected", Value::Null);
-                            return Err(error);
-                        }
-                        Err(_) => break,
+                        Ok(result) => result.map(Some),
+                        Err(_) => Ok(None),
                     }
                 },
-                _ = commands.disconnect.changed() => break,
+                _ = commands.disconnect.changed() => Ok(None),
             };
+            let duration = started.elapsed().as_millis();
+            match result {
+                Ok(Some(connection)) => {
+                    (client, path) = connection;
+                    elapsed = Some(duration);
+                }
+                result => {
+                    let reason = if result.is_err() {
+                        "unpaired"
+                    } else if Instant::now() >= deadline {
+                        "timeout"
+                    } else {
+                        "stopped"
+                    };
+                    self.callbacks.event(
+                        "disconnected",
+                        json!({
+                            "reason": reason, "count": attempts, "elapsed_ms": duration,
+                        }),
+                    );
+                    return result.map(|_| ());
+                }
+            }
         }
         self.callbacks.event("disconnected", Value::Null);
         Ok(())

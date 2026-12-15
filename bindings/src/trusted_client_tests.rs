@@ -792,6 +792,7 @@ fn check_saved_session(force_close: bool) -> anyhow::Result<()> {
             let reconnecting = until("reconnecting")?;
             assert_eq!(reconnecting["data"]["seconds"], 30);
             assert!(!reconnecting["data"]["reason"].as_str().unwrap().is_empty());
+            assert_eq!(reconnecting["data"]["reason"], "transport");
             let mut resumed = false;
             let mut replayed_window = false;
             for _ in 0..20 {
@@ -799,6 +800,8 @@ fn check_saved_session(force_close: bool) -> anyhow::Result<()> {
                 assert_ne!(message["event"], "disconnected");
                 if message["event"] == "connected" {
                     assert_eq!(message["data"]["resumed"], true);
+                    assert!(message["data"]["reconnect_attempts"].as_u64().unwrap() >= 1);
+                    assert!(message["data"]["elapsed_ms"].as_u64().is_some());
                     assert_eq!(message["data"]["session"], session.as_str());
                     resumed = true;
                 } else if message["data"]["WindowCreate"]["window"]["value"] == window {

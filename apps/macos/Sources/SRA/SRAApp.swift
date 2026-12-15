@@ -27,6 +27,7 @@ struct SRAApp: App {
     @FocusedValue(\.findApplications) private var findApplications
 
     init() {
+        _ = StageDiagnostics.buffer
         let args = CommandLine.arguments
         let profile = args.firstIndex(of: "--sra-profile").flatMap { index in
             args.indices.contains(index + 1) ? args[index + 1] : nil
@@ -102,7 +103,7 @@ struct SRAApp: App {
         }
 
         MenuBarExtra(isInserted: .constant(hostRunsInBackground)) {
-            HostMenu(core: model.core, paused: sharingPaused) {
+            HostMenu(core: model.core, role: role, paused: sharingPaused) {
                 sharingPaused.toggle()
                 syncServices()
             }
@@ -196,6 +197,7 @@ private struct HostMenuLabel: View {
 
 private struct HostMenu: View {
     @ObservedObject var core: CoreSession
+    let role: DeviceRole
     let paused: Bool
     let toggleSharing: () -> Void
     @Environment(\.openWindow) private var openWindow
@@ -215,6 +217,7 @@ private struct HostMenu: View {
         }
         Button("Open SRA", action: openLauncher)
         Button(paused ? "Start Sharing" : "Stop Sharing", action: toggleSharing)
+        CopyDiagnosticsButton(role: role)
         Divider()
         Button("Quit SRA") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
@@ -692,6 +695,20 @@ struct AppSearchField: NSViewRepresentable {
     }
 }
 
+struct CopyDiagnosticsButton: View {
+    let role: DeviceRole
+
+    var body: some View {
+        Button("Copy Diagnostics") { copy(to: .general) }
+    }
+
+    func copy(to pasteboard: NSPasteboard, buffer: DiagnosticBuffer = StageDiagnostics.buffer) {
+        let report = buffer.report(role: role)
+        pasteboard.clearContents()
+        pasteboard.setString(report, forType: .string)
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var core: CoreSession
@@ -711,6 +728,7 @@ struct SettingsView: View {
                 if CoreSession.experimentalRemoteWindows, role.connects {
                     Toggle("Play remote app audio", isOn: $core.playAppAudio)
                 }
+                CopyDiagnosticsButton(role: role)
             }
             .formStyle(.grouped)
             .tabItem { Label("General", systemImage: "gear") }

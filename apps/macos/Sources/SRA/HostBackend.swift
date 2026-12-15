@@ -145,12 +145,19 @@ final class MacHostBackend {
         case "local_input_active": return Data((HostLocalInput.isActive() ? "true" : "false").utf8)
         case "windows": return await listWindows()
         case "window_stage":
-            if let stage = try? JSONDecoder().decode(WindowStage.self, from: body) {
-                if stage.name == "window_session_policy_rejected" {
+            if let stage = try? JSONDecoder().decode(WindowStage.self, from: body),
+               let event = StageDiagnostics.Event(rawValue: stage.name) {
+                if event == .windowPolicyRejected {
                     guard let surface = windows[stage.window], launchDiagnostics[surface.pid] != nil,
                           sessionPolicyLogged.insert(stage.window).inserted else { return Data() }
                 }
-                StageDiagnostics.log.notice("host \(stage.name, privacy: .public) window=\(stage.window, privacy: .public)")
+                switch event {
+                case .windowCreateSent, .windowPolicyRejected, .firstFrameSent, .streamResyncRequested:
+                    StageDiagnostics.record(.host, event, window: stage.window)
+                case .quitRequested, .quitRejected:
+                    StageDiagnostics.record(.host, event)
+                default: break
+                }
             }
             return Data()
         case "launch": return await launch(body)
@@ -220,11 +227,11 @@ final class MacHostBackend {
     private func prepareVirtualDisplay() -> Bool {
         guard virtualDisplay.enabled else { return true }
         guard AXIsProcessTrusted() else {
-            StageDiagnostics.log.error("host virtual_display_unavailable reason=accessibility")
+            StageDiagnostics.record(.host, .virtualDisplayUnavailable, .accessibility)
             return false
         }
         guard virtualDisplay.prepare() else {
-            StageDiagnostics.log.error("host virtual_display_unavailable reason=display_creation")
+            StageDiagnostics.record(.host, .virtualDisplayUnavailable, .display_creation)
             return false
         }
         return true
@@ -302,9 +309,15 @@ final class MacHostBackend {
 
     func launch(_ body: Data) async -> Data? {
         struct Launch: Decodable { let value: String; let peer: String }
-        guard let payload = try? JSONDecoder().decode(Launch.self, from: body),
-              canLaunch(payload.value, for: payload.peer) else { return nil }
+        StageDiagnostics.record(.host, .launchRequest)
+        var result: StageDiagnostics.Detail = .malformed
+        defer { StageDiagnostics.record(.host, .launchResult, result) }
+        guard let payload = try? JSONDecoder().decode(Launch.self, from: body) else { return nil }
+        result = .policy
+        guard canLaunch(payload.value, for: payload.peer) else { return nil }
+        result = .permission
         guard screenRecordingAllowed() else { return Data(#""screen_recording_denied""#.utf8) }
+        result = .unavailable
         guard let app = catalogApp(id: payload.value),
               let url = app.launchURL, prepareVirtualDisplay() else { return nil }
         let placementEpoch = virtualDisplay.placementEpoch
@@ -313,17 +326,19 @@ final class MacHostBackend {
         configuration.activates = false
         configuration.createsNewApplicationInstance = true
         configuration.promptsUserIfNeeded = false
+        result = .policy
         guard canLaunch(app.id, for: payload.peer) else { return nil }
+        result = .workspace
         guard let process = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration) else { return nil }
         let pid = process.processIdentifier
-        StageDiagnostics.log.notice("host app_launched pid=\(pid, privacy: .public) bundle=\(app.bundleID, privacy: .public)")
+        result = .identity
         guard !existing.contains(pid), process.bundleIdentifier == app.bundleID,
               process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == url,
               let instance = instanceID(for: process) else {
-            StageDiagnostics.log.notice("host launch_identity_rejected pid=\(pid, privacy: .public)")
             return nil
         }
         guard canLaunch(app.id, for: payload.peer) else {
+            result = .policy
             process.terminate()
             return nil
         }
@@ -332,14 +347,14 @@ final class MacHostBackend {
                                              canQuit: true, placementEpoch: placementEpoch)
         let now = ContinuousClock.now
         launchDiagnostics[pid] = (now.advanced(by: .seconds(10)), now)
-        StageDiagnostics.log.notice("host launch_bound pid=\(pid, privacy: .public) instance=\(instance, privacy: .public)")
+        result = .ok
         return try? JSONSerialization.data(withJSONObject: ["instance": instance, "new_instance": true, "created_windows": []])
     }
 
     private func quitOwned(_ body: Data) -> Bool {
         struct Request: Decodable { let instance: UInt64; let app: String; let peer: String }
         guard let request = try? JSONDecoder().decode(Request.self, from: body) else { return false }
-        StageDiagnostics.log.notice("host app_quit_request instance=\(request.instance, privacy: .public)")
+        StageDiagnostics.record(.host, .quitRequest)
         guard let owned = ownedLaunches[request.instance], owned.canQuit, owned.peer == request.peer,
               owned.app == request.app, canLaunch(request.app, for: request.peer),
               let process = NSRunningApplication(processIdentifier: owned.identity.pid),
@@ -478,13 +493,13 @@ final class MacHostBackend {
                 content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             } catch {
                 if !report.isEmpty {
-                    StageDiagnostics.log.error("host window_enumeration_error error=\(StageDiagnostics.captureError(error), privacy: .public)")
+                    StageDiagnostics.record(.host, .windowEnumerationError, code: (error as NSError).code)
                 }
                 content = nil
             }
         } else {
-            for pid in report {
-                StageDiagnostics.log.notice("host window_enumeration_blocked pid=\(pid, privacy: .public) reason=screen_recording_or_stopped")
+            if !report.isEmpty {
+                StageDiagnostics.record(.host, .windowEnumerationError, .recording_or_stopped)
             }
             content = nil
         }
@@ -503,7 +518,7 @@ final class MacHostBackend {
             let pid = window.owningApplication?.processID
             func reportCandidate(_ reason: String) {
                 guard let pid, report.contains(pid) else { return }
-                StageDiagnostics.log.notice("host window_candidate pid=\(pid, privacy: .public) cg_window=\(window.windowID, privacy: .public) result=\(reason, privacy: .public)")
+                StageDiagnostics.record(.host, .windowCandidate, .init(sanitizing: reason))
             }
             if let reason = Self.windowCandidateRejection(layer: window.windowLayer, frame: window.frame,
                                                           onScreen: window.isOnScreen, active: window.isActive) {
@@ -521,7 +536,7 @@ final class MacHostBackend {
             let surface = Surface(id: id, instance: instance, app: app, pid: owner.processID, window: window)
             guard placeOnVirtualDisplay(surface, process: process) else { reportCandidate("virtual_display"); continue }
             next[id] = surface
-            reportCandidate("eligible_window_\(id)")
+            if report.contains(owner.processID) { StageDiagnostics.record(.host, .windowCandidate, .eligible, window: id) }
             let rect = window.frame
             catalogEntries.append(["app": ["value": app.id], "window": [
                 "window": ["value": id], "instance": ["value": instance], "parent": NSNull(),
@@ -537,11 +552,11 @@ final class MacHostBackend {
                 guard let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, report.contains(pid),
                       let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                       !seen.contains(id) else { continue }
-                StageDiagnostics.log.notice("host window_candidate pid=\(pid, privacy: .public) cg_window=\(id, privacy: .public) result=not_in_sc")
+                StageDiagnostics.record(.host, .windowCandidate, .not_in_sc)
             }
             for pid in report {
                 let owned = content.windows.filter { $0.owningApplication?.processID == pid }
-                StageDiagnostics.log.notice("host window_enumeration pid=\(pid, privacy: .public) total=\(owned.count, privacy: .public) on_screen=\(owned.filter(\.isOnScreen).count, privacy: .public) active=\(owned.filter(\.isActive).count, privacy: .public) eligible=\(next.values.filter { $0.pid == pid }.count, privacy: .public)")
+                StageDiagnostics.record(.host, .windowEnumeration, count: owned.count)
             }
         }
         windows = next
@@ -585,10 +600,10 @@ final class MacHostBackend {
             do {
                 let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: size.configuration())
                 let data = await Task.detached { Self.encode(image) }.value
-                if data == nil { self.reportScreenshotFailure(window: id, reason: "rgba_conversion") }
+                if data == nil { self.reportScreenshotFailure(window: id, reason: .rgba_conversion) }
                 return data
             } catch {
-                self.reportScreenshotFailure(window: id, reason: StageDiagnostics.captureError(error))
+                self.reportScreenshotFailure(window: id, reason: .failed, code: (error as NSError).code)
                 return nil
             }
         })
@@ -601,11 +616,11 @@ final class MacHostBackend {
         }
     }
 
-    private func reportScreenshotFailure(window: UInt64, reason: String) {
+    private func reportScreenshotFailure(window: UInt64, reason: StageDiagnostics.Detail, code: Int? = nil) {
         let now = ContinuousClock.now
         guard screenshotFailureAt[window].map({ $0.duration(to: now) >= .seconds(2) }) ?? true else { return }
         screenshotFailureAt[window] = now
-        StageDiagnostics.log.error("host fallback_screenshot_error window=\(window, privacy: .public) error=\(reason, privacy: .public)")
+        StageDiagnostics.record(.host, .screenshotError, reason, window: window, code: code)
     }
 
     private nonisolated static func encode(_ image: CGImage) -> Data? {
@@ -691,7 +706,7 @@ final class MacHostBackend {
         let localActivity = Data(#""local_input_active""#.utf8)
         guard !HostLocalInput.isActive() else { return localActivity }
         func unresolved(_ reason: String) -> Data {
-            StageDiagnostics.log.notice("host input_rejected window=\(surface.id, privacy: .public) pid=\(pid, privacy: .public) reason=\(reason, privacy: .public)")
+            StageDiagnostics.record(.host, .inputRejected, .init(sanitizing: reason), window: surface.id)
             return Data("\"input_target_unavailable:\(reason)\"".utf8)
         }
         let menuAction = input.event.menuAction

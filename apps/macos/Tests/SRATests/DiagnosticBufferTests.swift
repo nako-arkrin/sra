@@ -1,0 +1,49 @@
+import AppKit
+import XCTest
+@testable import SRA
+
+final class DiagnosticBufferTests: XCTestCase {
+    func testNewestEventsRemainInOrderWhenBufferWraps() {
+        let buffer = DiagnosticBuffer(capacity: 3)
+        buffer.append(.client, .connectAttempt)
+        buffer.append(.client, .connected)
+        buffer.append(.client, .windowCreate, window: 987654321)
+        buffer.append(.client, .firstFrameDecoded, window: 987654321)
+
+        let events = buffer.report(role: .client).split(separator: "\n").suffix(3)
+        XCTAssertEqual(events.map { $0.split(separator: " ", maxSplits: 1)[1] }, [
+            "client connected", "client window_create window=#1", "client first_frame_decoded window=#1",
+        ])
+    }
+
+    func testUntrustedReasonIsNeverCopiedVerbatim() {
+        let buffer = DiagnosticBuffer()
+        let privateValues = ["192.0.2.25:5900", "Taxes — confidential", "internal.example.net", "device-id 123456"]
+        for raw in privateValues {
+            buffer.append(.client, .connectionError, .init(sanitizing: raw))
+        }
+        buffer.append(.host, .inputRejected, .init(sanitizing: "no_ax_window"))
+        let report = buffer.report(role: .both)
+        for raw in privateValues { XCTAssertFalse(report.contains(raw)) }
+        XCTAssertTrue(report.contains("connection_error result=unknown"))
+        XCTAssertTrue(report.contains("input_rejected result=no_ax_window"))
+    }
+
+    @MainActor
+    func testCopyButtonWritesPlainTextForEveryRole() {
+        let buffer = DiagnosticBuffer()
+        buffer.append(.host, .hostStarted)
+        for (role, name) in [(DeviceRole.host, "host"), (.client, "client"), (.both, "host+client")] {
+            let pasteboard = NSPasteboard.withUniqueName()
+            defer { pasteboard.releaseGlobally() }
+            CopyDiagnosticsButton(role: role).copy(to: pasteboard, buffer: buffer)
+            XCTAssertEqual(pasteboard.types, [.string])
+            let report = pasteboard.string(forType: .string) ?? ""
+            XCTAssertTrue(report.hasPrefix("SRA Diagnostics\nVersion: "))
+            XCTAssertTrue(report.contains("\nCommit: "))
+            XCTAssertTrue(report.contains("\nmacOS: "))
+            XCTAssertTrue(report.contains("\nRole: \(name)\n"))
+            XCTAssertNotNil(report.range(of: #"\n\+[0-9]+ms host host_started$"#, options: .regularExpression))
+        }
+    }
+}

@@ -138,11 +138,12 @@ private final class WindowCapture {
                         } else {
                             try await source.start(size: size)
                             started = true
-                            StageDiagnostics.log.notice("host scstream_start_ok window=\(self.window, privacy: .public)")
+                            StageDiagnostics.record(.host, .streamStarted, window: self.window)
                         }
                     } catch {
-                        let operation = started ? "resize" : "start"
-                        StageDiagnostics.log.error("host scstream_failed window=\(self.window, privacy: .public) operation=\(operation, privacy: .public) error=\(StageDiagnostics.captureError(error), privacy: .public)")
+                        StageDiagnostics.record(.host, .streamError, started ? .resize : .start,
+                                                window: self.window, code: (error as NSError).code)
+                        StageDiagnostics.record(.host, .streamFallback, .failed, window: self.window)
                         fallback = true
                         if started {
                             await source.stop()
@@ -154,7 +155,7 @@ private final class WindowCapture {
             }
             let frame = source.frame(refresh: refresh)
             if frame != .failed { return frame }
-            StageDiagnostics.log.notice("host scstream_fallback window=\(self.window, privacy: .public) reason=stream_stopped_or_first_frame_timeout")
+            StageDiagnostics.record(.host, .streamFallback, .unavailable, window: self.window)
             fallback = true
             started = false
             await source.stop()
@@ -261,7 +262,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         if let window {
-            StageDiagnostics.log.error("host scstream_stopped window=\(window, privacy: .public) error=\(StageDiagnostics.captureError(error), privacy: .public)")
+            StageDiagnostics.record(.host, .streamStopped, window: window, code: (error as NSError).code)
         }
         lock.withLock {
             failed = true

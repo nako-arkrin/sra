@@ -2,11 +2,116 @@ import Foundation
 import OSLog
 
 enum StageDiagnostics {
-    static let log = Logger(subsystem: "io.github.nako-arkrin.sra", category: "stage")
+    static let buffer = DiagnosticBuffer()
+    private static let log = Logger(subsystem: "io.github.nako-arkrin.sra", category: "stage")
 
-    static func captureError(_ error: any Error) -> String {
-        let error = error as NSError
-        return "\(error.domain):\(error.code)"
+    enum Event: String {
+        case hostStarted = "host_started", peerConnected = "host_peer_connected", peerDisconnected = "host_peer_disconnected"
+        case discovered, connectAttempt = "connect_attempt", connectRejected = "connect_rejected"
+        case pairingRequested = "pairing_requested", pairingDecision = "pairing_decision"
+        case connected, handshake, connectionError = "connection_error", reconnecting, reconnectAttempt = "reconnect_attempt", disconnected
+        case launchRequest = "launch_request", launchResult = "launch_result", launchAcknowledged = "launch_ack"
+        case windowTimeout = "no_shareable_window", windowEnumeration = "window_enumeration"
+        case windowEnumerationError = "window_enumeration_error", windowCandidate = "window_candidate"
+        case windowCreate = "window_create", windowCreateSent = "window_create_sent"
+        case windowPolicyRejected = "window_session_policy_rejected", windowClosed = "window_closed"
+        case streamStarted = "scstream_start_ok", streamError = "scstream_failed", streamStopped = "scstream_stopped"
+        case streamFallback = "scstream_fallback", screenshotError = "fallback_screenshot_error"
+        case firstFrameSent = "first_frame_sent", firstFrameDecoded = "first_frame_decoded"
+        case firstFrameResync = "first_frame_resync", streamResyncRequested = "stream_resync_requested"
+        case firstFrameTimeout = "first_frame_timeout", proxyOpened = "proxy_created", proxyFailed = "proxy_failed"
+        case inputRejected = "input_rejected", quitRequest = "app_quit_request", quitResult = "app_quit_result"
+        case quitRequested = "app_quit_requested", quitRejected = "app_quit_rejected"
+        case virtualDisplayUnavailable = "virtual_display_unavailable"
+    }
+
+    enum Side: String { case host, client }
+
+    enum Detail: String {
+        case unknown, automatic, manual, accepted, declined, expired, busy, blocked, ok, failed
+        case direct, lan, tailscale, relay, resumed, fresh, stopped, timeout, transport, unpaired
+        case malformed, policy, permission, unavailable, workspace, identity, eligible
+        case layer, size, offscreen_inactive, other_app, sharing_policy, process_identity, virtual_display, not_in_sc
+        case recording_or_stopped, accessibility, display_creation, resize, start, rgba_conversion
+        case destroy, proxy_exit, session_ended
+        case local_input_active, input_target_unavailable, screen_recording_denied
+        case no_ax_window, held_input, not_focused, focus_not_confirmed, menu_recheck, text_recheck
+
+        init(sanitizing raw: String?) {
+            self = raw.flatMap(Self.init(rawValue:)) ?? .unknown
+        }
+    }
+
+    static func record(_ side: Side, _ event: Event, _ detail: Detail? = nil,
+                       window: UInt64? = nil, code: Int? = nil, count: Int? = nil, elapsedMs: Int? = nil) {
+        let message = buffer.append(side, event, detail, window: window, code: code, count: count, elapsedMs: elapsedMs)
+        switch event {
+        case .windowEnumerationError, .streamError, .streamStopped, .screenshotError, .virtualDisplayUnavailable:
+            log.error("\(message, privacy: .public)")
+        default:
+            log.notice("\(message, privacy: .public)")
+        }
+    }
+}
+
+final class DiagnosticBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let started = ContinuousClock.now
+    private var entries: [String?]
+    private var next = 0
+    private var windows: [StageDiagnostics.Side: [UInt64: Int]] = [:]
+    private var nextWindow = 0
+
+    init(capacity: Int = 500) {
+        precondition(capacity > 0)
+        entries = Array(repeating: nil, count: capacity)
+    }
+
+    @discardableResult
+    func append(_ side: StageDiagnostics.Side, _ event: StageDiagnostics.Event, _ detail: StageDiagnostics.Detail? = nil,
+                window: UInt64? = nil, code: Int? = nil, count: Int? = nil, elapsedMs: Int? = nil) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let time = started.duration(to: .now).components
+        let milliseconds = time.seconds * 1_000 + time.attoseconds / 1_000_000_000_000_000
+        var line = "+\(milliseconds)ms \(side.rawValue) \(event.rawValue)"
+        if let detail { line += " result=\(detail.rawValue)" }
+        if let window {
+            if windows[side]?[window] == nil {
+                if windows[side, default: [:]].count == entries.count { windows[side]?.removeAll() }
+                nextWindow += 1
+                windows[side, default: [:]][window] = nextWindow
+            }
+            if let number = windows[side]?[window] { line += " window=#\(number)" }
+        }
+        if let code { line += " code=\(code)" }
+        if let count { line += " count=\(count)" }
+        if let elapsedMs { line += " elapsed_ms=\(elapsedMs)" }
+        entries[next] = line
+        next = (next + 1) % entries.count
+        return line
+    }
+
+    func report(role: DeviceRole, bundle: Bundle = .main, os: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
+        func numericVersion(_ key: String) -> String {
+            guard let value = bundle.object(forInfoDictionaryKey: key) as? String,
+                  value.range(of: #"^[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil else { return "unknown" }
+            return value
+        }
+        let commit = bundle.object(forInfoDictionaryKey: "SRASourceCommit") as? String
+        let revision = commit.flatMap { $0.range(of: #"^[a-f0-9]{40}$"#, options: .regularExpression) == nil ? nil : $0 }
+        let mode = role == .both ? "host+client" : role == .host ? "host" : "client"
+        lock.lock()
+        let events = (entries[next...] + entries[..<next]).compactMap { $0 }
+        lock.unlock()
+        return [
+            "SRA Diagnostics",
+            "Version: \(numericVersion("CFBundleShortVersionString")) (build \(numericVersion("CFBundleVersion")))",
+            "Commit: \(revision ?? "unknown")",
+            "macOS: \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+            "Role: \(mode)",
+            "Events (relative to app start):",
+        ].joined(separator: "\n") + "\n" + (events.isEmpty ? "(no events yet)" : events.joined(separator: "\n"))
     }
 }
 

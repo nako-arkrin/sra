@@ -66,6 +66,9 @@ if "$trial"; then
     plutil -replace CFBundleName -string "$app_name" "$bundle/Contents/Info.plist"
     cp "$guide" "$package/"
 fi
+if revision="$(git rev-parse HEAD 2>/dev/null)"; then
+    plutil -insert SRASourceCommit -string "$revision" "$bundle/Contents/Info.plist"
+fi
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 rm -f "$zip"
