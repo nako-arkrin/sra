@@ -213,11 +213,19 @@ impl Host {
         };
         let (frames, mut frame_queue) = mpsc::channel::<PendingFrame>(1);
         let mut graphics_tx = channels.graphics.tx;
+        let platform = &self.platform;
         let graphics = async move {
             while let Some(frame) = frame_queue.recv().await {
+                let first = match &frame.body {
+                    Body::FrameUpdate(frame) if frame.number == 1 => frame.window,
+                    _ => None,
+                };
                 graphics_tx.send(frame.body).await?;
                 if let Some(refreshed) = frame.refreshed {
                     refreshed.store(true, Ordering::Release);
+                }
+                if let Some(id) = first {
+                    platform.window_stage("first_frame_sent", id.value);
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -635,7 +643,9 @@ impl Runtime<'_> {
                                 }
                                 let now = Instant::now();
                                 if last_input_rejection.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2)) {
-                                    reject(&mut control.tx, "input_target_unavailable").await?;
+                                    let reason = error.downcast_ref::<sra_platform_api::InputTargetUnavailable>().and_then(|error| error.0);
+                                    let message = reason.map(|reason| format!("input_target_unavailable:{reason}"));
+                                    reject(&mut control.tx, message.as_deref().unwrap_or("input_target_unavailable")).await?;
                                     last_input_rejection = Some(now);
                                 }
                             }
@@ -1099,7 +1109,15 @@ impl Runtime<'_> {
             .platform
             .windows()?
             .into_iter()
-            .filter(|entry| self.visible(entry, policy))
+            .filter(|entry| {
+                let visible = self.visible(entry, policy);
+                if !visible && let Some(window) = entry.window.window {
+                    self.host
+                        .platform
+                        .window_stage("window_session_policy_rejected", window.value);
+                }
+                visible
+            })
             .take(MAX_SHARED_WINDOWS)
             .map(|entry| (entry.window.window.unwrap().value, entry))
             .collect();
@@ -1172,6 +1190,7 @@ impl Runtime<'_> {
                 }
             } else {
                 tx.send(Body::WindowCreate(new.clone())).await?;
+                self.host.platform.window_stage("window_create_sent", id);
                 if self.qoi {
                     self.encoders.insert(id, Encoder::default());
                     tx.send(Body::StreamAttach(stream_for(id))).await?;

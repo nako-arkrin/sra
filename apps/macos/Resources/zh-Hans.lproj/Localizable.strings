@@ -71,6 +71,14 @@
 "Screen Recording" = "屏幕录制";
 "Host has not authorized Screen Recording." = "Host 未授权屏幕录制";
 "Input was not sent because the Host could not verify the target window." = "主机无法确认目标窗口，未发送输入。";
+"The app opened on the Host, but no shareable window was found." = "应用已在主机打开，但没有找到可共享的窗口";
+"A window was found, but no picture has arrived yet." = "已找到窗口，但还没收到画面";
+"Input was not sent: the Host could not identify an Accessibility window." = "未发送输入：主机未能通过辅助功能确认目标窗口。";
+"Input was not sent: a key or mouse button was still held on the previous target." = "未发送输入：切换目标时仍有按键或鼠标按钮按住。";
+"Input was not sent: the target window was not focused on the Host." = "未发送输入：目标窗口在主机上未聚焦。";
+"Input was not sent: the Host could not confirm focus after raising the target window." = "未发送输入：主机提起目标窗口后未能确认焦点。";
+"Input was not sent: the Host could not verify the menu action." = "未发送输入：主机未能复核菜单操作。";
+"Input was not sent: the Host could not verify the editable text target." = "未发送输入：主机未能复核可编辑文本目标。";
 "The Host is in use locally. Remote input is paused." = "主机正在本地使用，远程输入已暂停。";
 "Experimental remote windows" = "实验性远程窗口";
 "Try opening a shared app after pairing. Remote windows are not yet verified end to end." = "配对后可尝试打开共享应用。远程窗口尚未通过端到端实测。";

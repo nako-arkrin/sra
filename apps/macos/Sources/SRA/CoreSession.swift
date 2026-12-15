@@ -1,5 +1,6 @@
 import CSRA
 import Foundation
+import OSLog
 
 struct PairingPrompt: Identifiable {
     static let lifetime: Duration = .seconds(30)
@@ -162,6 +163,7 @@ final class CoreSession: ObservableObject {
     }
     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
     private var pendingWindows: [UInt64: (surface: RemoteSurface, frame: RemoteFrameInbox.Frame?, latency: StageLatency?)] = [:]
+    private var launchWatch = LaunchStageWatch()
     private var windowSurfaces: [UInt64: RemoteSurface] = [:]
     private var detachedWindows = DetachedProxyWindows()
     private var remoteWindows: [UInt64: String] = [:]
@@ -677,13 +679,34 @@ final class CoreSession: ObservableObject {
 
     private func applyWindowEvent(_ payload: [String: Any]) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
-        if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
+        if let state = payload["AppStateChanged"] as? [String: Any], state["running"] as? Bool == true,
+           let instance = (state["instance"] as? [String: NSNumber])?["value"]?.uint64Value {
+            let token = launchWatch.launched(instance)
+            StageDiagnostics.log.notice("client launch_ack instance=\(instance, privacy: .public)")
+            Task { [weak self] in
+                try? await Task.sleep(for: LaunchStageWatch.windowTimeout)
+                guard let self, self.launchWatch.missingWindow(instance: instance, token: token) else { return }
+                StageDiagnostics.log.notice("client no_shareable_window instance=\(instance, privacy: .public)")
+                self.error = String(localized: "The app opened on the Host, but no shareable window was found.")
+            }
+        } else if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
            let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data),
            remoteWindows[surface.id] == nil, pendingWindows.count < 8 {
             windowSurfaces[surface.id] = surface
             pendingWindows[surface.id] = (surface, nil, nil)
+            let id = surface.id
+            let token = launchWatch.found(window: id, instance: surface.instance?.value)
+            StageDiagnostics.log.notice("client window_create window=\(id, privacy: .public) instance=\(surface.instance?.value ?? 0, privacy: .public)")
+            Task { [weak self] in
+                try? await Task.sleep(for: LaunchStageWatch.frameTimeout)
+                guard let self, self.launchWatch.missingFrame(window: id, token: token) else { return }
+                StageDiagnostics.log.notice("client first_frame_timeout window=\(id, privacy: .public)")
+                self.error = String(localized: "A window was found, but no picture has arrived yet.")
+            }
         } else if let destroy = payload["WindowDestroy"] as? [String: Any],
                   let id = (destroy["window"] as? [String: NSNumber])?["value"]?.uint64Value {
+            StageDiagnostics.log.notice("client window_closed window=\(id, privacy: .public) reason=WindowDestroy")
+            _ = launchWatch.end(window: id)
             windowSurfaces.removeValue(forKey: id)
             detachedWindows.remove(id)
             removeRemoteWindow(id)
@@ -691,6 +714,7 @@ final class CoreSession: ObservableObject {
                   let id = (minimize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
                   remoteWindows[id] == nil, let surface = windowSurfaces[id] {
             // A resumed session reports windows this device had closed; keep them closed until relaunched.
+            _ = launchWatch.end(window: id)
             pendingWindows.removeValue(forKey: id)
             detachedWindows.insert(surface)
         } else if let resize = payload["WindowResize"] as? [String: Any],
@@ -722,17 +746,32 @@ final class CoreSession: ObservableObject {
         #endif
     }
 
-    static func windowRejection(_ reason: String) -> String {
+    static func windowRejection(_ reason: String, bundle: Bundle = .main) -> String {
         switch reason {
-        case "screen_recording_denied": return String(localized: "Host has not authorized Screen Recording.")
+        case "screen_recording_denied": return String(localized: "Host has not authorized Screen Recording.", bundle: bundle)
         case "input_target_unavailable":
-            return String(localized: "Input was not sent because the Host could not verify the target window.")
+            return String(localized: "Input was not sent because the Host could not verify the target window.", bundle: bundle)
+        case "input_target_unavailable:no_ax_window":
+            return String(localized: "Input was not sent: the Host could not identify an Accessibility window.", bundle: bundle)
+        case "input_target_unavailable:held_input":
+            return String(localized: "Input was not sent: a key or mouse button was still held on the previous target.", bundle: bundle)
+        case "input_target_unavailable:not_focused":
+            return String(localized: "Input was not sent: the target window was not focused on the Host.", bundle: bundle)
+        case "input_target_unavailable:focus_not_confirmed":
+            return String(localized: "Input was not sent: the Host could not confirm focus after raising the target window.", bundle: bundle)
+        case "input_target_unavailable:menu_recheck":
+            return String(localized: "Input was not sent: the Host could not verify the menu action.", bundle: bundle)
+        case "input_target_unavailable:text_recheck":
+            return String(localized: "Input was not sent: the Host could not verify the editable text target.", bundle: bundle)
         default: return reason
         }
     }
 
     private func displayRemoteFrame(_ frame: RemoteFrameInbox.Frame, window: UInt64) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        if launchWatch.end(window: window) {
+            StageDiagnostics.log.notice("client first_frame_decoded window=\(window, privacy: .public)")
+        }
         if let app = remoteWindows[window] {
             proxies[app]?.proxy.channel.display(frame, id: window)
         } else if pendingWindows[window] != nil {
@@ -757,6 +796,7 @@ final class CoreSession: ObservableObject {
                     guard let self, self.proxies[app.id]?.token == token else { return }
                     self.proxies.removeValue(forKey: app.id)
                     for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
+                        StageDiagnostics.log.notice("client window_closed window=\(id, privacy: .public) reason=proxy_exit")
                         self.remoteWindows.removeValue(forKey: id)
                         self.windowLatencyThrottles.removeValue(forKey: id)
                         self.deactivateProxy(id)
@@ -767,6 +807,7 @@ final class CoreSession: ObservableObject {
                 proxies[app.id] = (token, proxy)
             }
             remoteWindows[id] = app.id
+            StageDiagnostics.log.notice("client proxy_created window=\(id, privacy: .public)")
             if let channel = proxies[app.id]?.proxy.channel {
                 if latency != nil {
                     _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
@@ -847,6 +888,7 @@ final class CoreSession: ObservableObject {
         stopRemoteAudio()
         remoteInputPaused = false
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        launchWatch = LaunchStageWatch()
         pendingWindows.removeAll()
         windowSurfaces.removeAll()
         detachedWindows = DetachedProxyWindows()
