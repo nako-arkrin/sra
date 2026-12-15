@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,6 +42,7 @@ pub struct Host {
     pending: Semaphore,
     approvals: Arc<Semaphore>,
     suspended: Mutex<BTreeMap<DeviceId, Suspended>>,
+    listen_port: Option<u16>,
 }
 
 /// A paired peer's last session, kept until the peer resumes it, is revoked or the Host stops.
@@ -70,7 +72,13 @@ impl Host {
             pending: Semaphore::new(MAX_PENDING_HANDSHAKES),
             approvals: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             suspended: Mutex::default(),
+            listen_port: None,
         }
+    }
+
+    pub fn with_listen_port(mut self, port: u16) -> Self {
+        self.listen_port = Some(port);
+        self
     }
 
     pub fn policy(&self, peer: &DeviceId) -> PeerPolicy {
@@ -313,6 +321,16 @@ impl Host {
     async fn send_catalog(&self, peer: DeviceId, tx: &mut Sender) -> Result<()> {
         ensure!(self.trust.knows(&peer), NotPaired);
         let apps = self.platform.apps()?;
+        let tailscale_address = self.listen_port.and_then(|port| {
+            self.platform.tailscale_ipv4().map(|address| {
+                address
+                    .parse::<Ipv4Addr>()
+                    .ok()
+                    .filter(|ip| matches!(ip.octets(), [100, 64..=127, _, _]))
+                    .map(|ip| SocketAddrV4::new(ip, port).to_string())
+                    .unwrap_or_default()
+            })
+        });
         ensure!(self.trust.knows(&peer), NotPaired);
         let policy = self.policy(&peer);
         let apps = apps
@@ -326,6 +344,7 @@ impl Host {
         tx.send(Body::AppList(AppList {
             response: true,
             apps,
+            tailscale_address,
         }))
         .await
     }

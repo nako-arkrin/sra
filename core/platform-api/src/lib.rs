@@ -89,6 +89,9 @@ pub trait WindowRenderer: Send + Sync {
 
 pub trait AppDiscovery: Send + Sync {
     fn apps(&self) -> Result<Vec<App>>;
+    fn tailscale_ipv4(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait AppLauncher: Send + Sync {

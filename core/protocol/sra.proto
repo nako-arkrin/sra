@@ -39,7 +39,11 @@ message App {
   repeated string file_extensions = 4;
   repeated string content_types = 5;
 }
-message AppList { bool response = 1; repeated App apps = 2; }
+message AppList {
+    bool response = 1;
+    repeated App apps = 2;
+    optional string tailscale_address = 3;
+}
 message AppLaunch { AppId app = 1; }
 message AppInstance { AppInstanceId instance = 1; }
 message AppStateChanged { AppId app = 1; AppInstanceId instance = 2; bool running = 3; }

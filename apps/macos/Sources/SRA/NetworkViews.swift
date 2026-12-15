@@ -5,6 +5,7 @@ extension ConnectionRoute {
         switch self {
         case .lan: "Local Network"
         case .direct: "Direct Connection"
+        case .tailscale: "Tailscale"
         case .relay: "Self-Hosted Relay"
         }
     }
@@ -13,6 +14,7 @@ extension ConnectionRoute {
         switch self {
         case .lan: "wifi"
         case .direct: "arrow.left.arrow.right"
+        case .tailscale: "network"
         case .relay: "server.rack"
         }
     }
@@ -42,7 +44,7 @@ struct NetworkSettings: View {
                         Text(core.connected == nil ? "Not Connected" : "Unknown")
                     }
                 }
-                Text("SRA tries the local network, then the Mac’s direct address if supplied, then your relay if configured.")
+                Text("SRA tries the local network first. Paired Macs can reconnect over Tailscale without a relay. Manual connections can also use a direct address or a configured relay.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -80,11 +82,6 @@ struct NetworkSettings: View {
                 Text("Saving does not confirm that the relay is reachable. Relay changes keep direct connections open and apply to new outgoing connections.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                if role.hosts && role.connects && core.hosting && core.relay != nil {
-                    Text("While this Mac is sharing with a relay configured, connect to other Macs manually.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
             }
         }
         .formStyle(.grouped)
