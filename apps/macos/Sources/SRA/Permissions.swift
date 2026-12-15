@@ -23,6 +23,10 @@ final class Permissions: ObservableObject {
 
     enum NetworkStatus {
         case unchecked, checking, unverified, blocked, unavailable
+
+        func allowsAppCards(on activeRoute: ConnectionRoute?) -> Bool {
+            self != .blocked || (activeRoute != nil && activeRoute != .lan)
+        }
     }
 
     @Published private(set) var screen = false

@@ -4,6 +4,16 @@ import XCTest
 @testable import SRA
 
 final class PairedHostRefreshTests: XCTestCase {
+    func testLocalNetworkDenialDoesNotDisableAppCardsOnAnActiveNonLANRoute() {
+        let blocked = Permissions.NetworkStatus.blocked
+        XCTAssertTrue(blocked.allowsAppCards(on: .tailscale))
+        XCTAssertTrue(blocked.allowsAppCards(on: .relay))
+        XCTAssertTrue(blocked.allowsAppCards(on: .direct))
+        XCTAssertFalse(blocked.allowsAppCards(on: .lan))
+        XCTAssertFalse(blocked.allowsAppCards(on: nil))
+        XCTAssertTrue(Permissions.NetworkStatus.unchecked.allowsAppCards(on: .lan))
+    }
+
     func testAutomaticRouteIncludesRememberedEndpointButNotUnconfirmedDirectOrRelay() {
         let endpoint = "192.0.2.10:4242"
         let routes = NetworkAddresses(lan: nil, direct: ["192.0.2.20:4242"],
