@@ -255,7 +255,7 @@ final class CoreSession: ObservableObject {
     }
     private var manualConnection = false
     private var allowsPairing = false
-    private var pendingDirectAddress: (address: String, lan: String?, tailscale: String?)?
+    private var pendingDirectAddress: (address: String, lan: String?, tailscale: String?, requiresEndpointMatch: Bool)?
     private var automaticTailscaleAttempt: String?
     private var resumableSessions: ResumableSessions {
         didSet {
@@ -1327,7 +1327,8 @@ final class CoreSession: ObservableObject {
         guard let handle, role?.connects == true, peer != deviceID, connected == nil, connecting == nil,
               !disconnecting, !reconnecting, catalogRequests[peer] == nil,
               sra_peer_is_trusted_for(handle, peer, false) else { return false }
-        let routes = networkAddresses(for: peer, manual: true, trustedOnly: true, directAddress: directAddress)
+        let routes = networkAddresses(for: peer, manual: true, trustedOnly: true, directAddress: directAddress,
+                                      reauthorize: true)
         return routes.lan != nil || !routes.direct.isEmpty || relay != nil
     }
 
@@ -1337,15 +1338,21 @@ final class CoreSession: ObservableObject {
     }
 
     private func networkAddresses(for peer: String, manual: Bool, trustedOnly: Bool,
-                                  directAddress: String? = nil, tailscaleAvailable: Bool? = nil) -> NetworkAddresses {
+                                  directAddress: String? = nil, tailscaleAvailable: Bool? = nil,
+                                  reauthorize: Bool = false) -> NetworkAddresses {
         let direct = directAddress ?? directAddresses[peer]
         let hasTailscale = { tailscaleAvailable ?? (self.localTailscaleIPv4() != nil) }
         let tailscale = trustedOnly
             ? tailscaleAddresses.endpoints[peer].flatMap { hasTailscale() ? $0 : nil }
             : nil
-        let remembered = trustedOnly && directAddress == nil
+        let remembered = trustedOnly && (directAddress == nil || reauthorize)
             ? lastEndpoints[peer].flatMap { Tailscale.endpoint($0) == nil || hasTailscale() ? $0 : nil }
             : nil
+        if reauthorize, let directAddress {
+            let fallback = remembered == directAddress ? [] : remembered.map { [$0] } ?? []
+            return NetworkAddresses(lan: addresses[peer], direct: [directAddress] + fallback,
+                                    tailscale: tailscale, allowsFallback: manual)
+        }
         return NetworkAddresses(lan: addresses[peer], direct: direct.map { [$0] } ?? [],
                                 tailscale: tailscale, allowsFallback: manual, remembered: remembered)
     }
@@ -1355,7 +1362,8 @@ final class CoreSession: ObservableObject {
         let pairedHost = paired.contains { $0.id == device.id }
         let trustedOnly = requirePaired || !manual || (pairedHost && !reauthorize)
         let routes = networkAddresses(for: device.id, manual: manual, trustedOnly: trustedOnly || pairedHost,
-                                      directAddress: directAddress, tailscaleAvailable: tailscaleAvailable)
+                                      directAddress: directAddress, tailscaleAvailable: tailscaleAvailable,
+                                      reauthorize: reauthorize)
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
               connecting == nil, connected == nil, !disconnecting, catalogRequests[device.id] == nil else {
@@ -1376,7 +1384,7 @@ final class CoreSession: ObservableObject {
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
             allowsPairing = !trustedOnly
-            pendingDirectAddress = directAddress.map { ($0, routes.lan, routes.tailscale) }
+            pendingDirectAddress = directAddress.map { ($0, routes.lan, routes.tailscale, reauthorize && routes.direct.count > 1) }
             names[device.id] = device.name
             defaults.set(names, forKey: "pairedDeviceNames")
         } else {
@@ -1508,6 +1516,7 @@ final class CoreSession: ObservableObject {
                 automaticHosts.manualHosts.remove(connected)
                 resumableSessions.record(payload["session"] as? String, for: connected)
                 if let pending = pendingDirectAddress,
+                   !pending.requiresEndpointMatch || payload["endpoint"] as? String == pending.address,
                    let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pending.address, lan: pending.lan,
                                                                                 via: route, tailscale: pending.tailscale) {
                     directAddresses[connected] = confirmedAddress

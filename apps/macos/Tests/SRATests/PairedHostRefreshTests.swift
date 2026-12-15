@@ -178,9 +178,25 @@ final class PairedHostRefreshTests: XCTestCase {
         try await eventually("Explicit retry prompts A to approve") { a.prompt?.host == true && b.prompt?.host == false }
         XCTAssertEqual(a.prompt?.code, b.prompt?.code)
         XCTAssertNil(b.lastEndpoints[aID])
+        a.answer(false)
+        try await eventually("Declined retry disconnects") { b.connecting == nil }
+
+        b.start(role: nil, keepTrustWhenInactive: false)
+        try await eventually("B releases its listening socket") { !b.isHostStopping }
+        let bStorage = try CoreTrust(profile: bProfile)
+        try bStorage.saveEndpoint(currentAddress, for: aID, authenticatedPeer: aID)
+        b.start(role: .client, keepTrustWhenInactive: false)
+        XCTAssertTrue(b.devices.isEmpty)
+        XCTAssertEqual(b.lastEndpoints[aID], currentAddress)
+        let staleAddress = "127.0.0.1:1"
+        b.pairAgain(to: aDevice, directAddress: staleAddress)
+        try await eventually("Stale override falls back to the authenticated saved address") {
+            a.prompt?.host == true && b.prompt?.host == false
+        }
         a.answer(true)
         try await eventually("A's local approval permits the session") { b.connected == aID }
         XCTAssertEqual(b.lastEndpoints[aID], currentAddress)
+        XCTAssertNil(b.directAddresses[aID])
         b.disconnect()
         try await eventually("B disconnects before A restarts") { b.connected == nil && a.hostPeers.isEmpty }
 
