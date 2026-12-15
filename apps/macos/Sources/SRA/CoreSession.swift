@@ -522,7 +522,10 @@ final class CoreSession: ObservableObject {
             updateHostPolicy(for: prompt.peer)
         }
         self.prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst()
-        if sra_pair_approve(handle, prompt.id, approved) != 0 {
+        let result = sra_pair_approve(handle, prompt.id, approved)
+        StageDiagnostics.record(prompt.host ? .host : .client, .pairingDecision, approved ? .accepted : .declined,
+                                code: Int(result))
+        if result != 0 {
             approvedHostPeers.removeValue(forKey: prompt.peer)
             if approved { showPairingExpired() }
         }
@@ -534,6 +537,7 @@ final class CoreSession: ObservableObject {
         promptQueue.removeAll { pending in
             guard pending.secondsRemaining(at: now) == 0 else { return false }
             _ = sra_pair_approve(handle, pending.id, false)
+            StageDiagnostics.record(pending.host ? .host : .client, .pairingDecision, .expired)
             return true
         }
         guard let prompt, prompt.secondsRemaining(at: now) == 0 else { return }
@@ -543,6 +547,7 @@ final class CoreSession: ObservableObject {
             manualConnection = false
         }
         _ = sra_pair_approve(handle, prompt.id, false)
+        StageDiagnostics.record(prompt.host ? .host : .client, .pairingDecision, .expired)
         showPairingExpired()
     }
 
@@ -601,7 +606,10 @@ final class CoreSession: ObservableObject {
         let restored = restoreDetachedWindows(for: app.id)
         if focusProxy(for: app.id) || restored { return }
         #endif
-        sendRemoteCommand(["command": "launch", "app": app.id])
+        StageDiagnostics.record(.client, .launchRequest)
+        if !sendRemoteCommand(["command": "launch", "app": app.id]) {
+            StageDiagnostics.record(.client, .launchResult, .failed)
+        }
     }
 
     func dockCatalog(selection: String?) -> DockHostCatalog {
@@ -783,11 +791,11 @@ final class CoreSession: ObservableObject {
                 if dockBackgroundApps.contains(app) { return }
             }
             let token = launchWatch.launched(instance)
-            StageDiagnostics.log.notice("client launch_ack instance=\(instance, privacy: .public)")
+            StageDiagnostics.record(.client, .launchAcknowledged)
             Task { [weak self] in
                 try? await Task.sleep(for: LaunchStageWatch.windowTimeout)
                 guard let self, self.launchWatch.missingWindow(instance: instance, token: token) else { return }
-                StageDiagnostics.log.notice("client no_shareable_window instance=\(instance, privacy: .public)")
+                StageDiagnostics.record(.client, .windowTimeout, .timeout)
                 let message = String(localized: "The app opened on the Host, but no shareable window was found.")
                 if !RemoteAppClose.noWindowChoices(canQuit: canQuit).isEmpty {
                     self.offerAppClose(message: message, instance: instance, canQuit: true, keepRunning: {})
@@ -796,9 +804,9 @@ final class CoreSession: ObservableObject {
                 }
             }
         } else if let result = payload["AppQuitResult"] as? [String: Any],
-                  let instance = (result["instance"] as? [String: NSNumber])?["value"]?.uint64Value,
+                  (result["instance"] as? [String: NSNumber])?["value"] != nil,
                   let requested = result["requested"] as? Bool {
-            StageDiagnostics.log.notice("client app_quit_result instance=\(instance, privacy: .public) requested=\(requested, privacy: .public)")
+            StageDiagnostics.record(.client, .quitResult, requested ? .accepted : .declined)
             if !requested { error = String(localized: "The Host did not accept the request to quit this application.") }
         } else if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
                   let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data) {
@@ -834,11 +842,11 @@ final class CoreSession: ObservableObject {
             }
             pendingWindows[surface.id] = (surface, nil, nil)
             launchWatch.cancel(instance: surface.instance?.value)
-            StageDiagnostics.log.notice("client window_create window=\(id, privacy: .public) instance=\(surface.instance?.value ?? 0, privacy: .public)")
+            StageDiagnostics.record(.client, .windowCreate, window: id)
             openPendingWindow(id)
         } else if let destroy = payload["WindowDestroy"] as? [String: Any],
                   let id = (destroy["window"] as? [String: NSNumber])?["value"]?.uint64Value {
-            StageDiagnostics.log.notice("client window_closed window=\(id, privacy: .public) reason=WindowDestroy")
+            StageDiagnostics.record(.client, .windowClosed, .destroy, window: id)
             forgetRemoteWindow(id)
         } else if let minimize = payload["WindowMinimize"] as? [String: Any],
                   let id = (minimize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
@@ -865,6 +873,20 @@ final class CoreSession: ObservableObject {
             finishWindowReconnect()
         } else if let rejection = payload["RequestRejected"] as? [String: Any],
                   let reason = rejection["reason"] as? String, !reason.isEmpty {
+            switch reason {
+            case "application is not shared", "too many app instances in this session":
+                StageDiagnostics.record(.client, .launchResult, .policy)
+            case "platform could not launch application":
+                StageDiagnostics.record(.client, .launchResult, .failed)
+            case "screen_recording_denied":
+                StageDiagnostics.record(.client, .launchResult, .permission)
+            case "local_input_active", "input_target_unavailable":
+                StageDiagnostics.record(.client, .inputRejected, .init(sanitizing: reason))
+            case let reason where reason.hasPrefix("input_target_unavailable:"):
+                let category = String(reason.dropFirst("input_target_unavailable:".count))
+                StageDiagnostics.record(.client, .inputRejected, .init(sanitizing: category))
+            default: break
+            }
             switch reason {
             case "local_input_active", "local_input_resumed":
                 remoteInputPaused = reason == "local_input_active" && !activeProxyWindows.isEmpty
@@ -934,7 +956,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func recordFirstFrame(_ id: UInt64) {
-        StageDiagnostics.log.notice("client first_frame_decoded window=\(id, privacy: .public)")
+        StageDiagnostics.record(.client, .firstFrameDecoded, window: id)
         if error == String(localized: "A window was found, but no picture has arrived yet.") {
             error = nil
         }
@@ -950,14 +972,14 @@ final class CoreSession: ObservableObject {
                       self.activeProxyWindows.contains(id),
                       self.launchWatch.missingFrame(window: id, token: token) else { return }
                 let attempt = index + 1
-                StageDiagnostics.log.notice("client first_frame_resync window=\(id, privacy: .public) attempt=\(attempt, privacy: .public)")
+                StageDiagnostics.record(.client, .firstFrameResync, window: id, count: attempt)
                 self.sendRemoteCommand(["command": "resync", "window": id])
             }
             try? await Task.sleep(for: LaunchStageWatch.firstFrameTimeoutRemainder)
             guard let self, self.generation == currentGeneration, !self.reconnecting,
                   self.activeProxyWindows.contains(id) else { return }
             self.launchWatch.reportFrameTimeout(window: id, token: token) {
-                StageDiagnostics.log.notice("client first_frame_timeout window=\(id, privacy: .public)")
+                StageDiagnostics.record(.client, .firstFrameTimeout, .timeout, window: id)
                 self.error = String(localized: "A window was found, but no picture has arrived yet.")
             }
         }
@@ -977,7 +999,7 @@ final class CoreSession: ObservableObject {
                     guard let self, self.proxies[app.id]?.token == token else { return }
                     self.proxies.removeValue(forKey: app.id)
                     for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
-                        StageDiagnostics.log.notice("client window_closed window=\(id, privacy: .public) reason=proxy_exit")
+                        StageDiagnostics.record(.client, .windowClosed, .proxy_exit, window: id)
                         _ = self.launchWatch.end(window: id)
                         self.remoteWindows.removeValue(forKey: id)
                         self.windowLatencyThrottles.removeValue(forKey: id)
@@ -990,7 +1012,7 @@ final class CoreSession: ObservableObject {
                 proxies[app.id] = (token, proxy)
             }
             remoteWindows[id] = app.id
-            StageDiagnostics.log.notice("client proxy_created window=\(id, privacy: .public)")
+            StageDiagnostics.record(.client, .proxyOpened, window: id)
             if let proxy = proxies[app.id]?.proxy {
                 if latency != nil {
                     _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
@@ -1010,6 +1032,7 @@ final class CoreSession: ObservableObject {
                 sendRemoteCommand(["command": "restore", "window": id])
             }
         } catch {
+            StageDiagnostics.record(.client, .proxyFailed, window: id, code: (error as NSError).code)
             self.error = error.localizedDescription
         }
     }
@@ -1081,7 +1104,7 @@ final class CoreSession: ObservableObject {
 
     private func requestAppQuit(_ instance: UInt64) {
         guard dockInstances.canQuit(instance) else { return }
-        StageDiagnostics.log.notice("client app_quit_request instance=\(instance, privacy: .public)")
+        StageDiagnostics.record(.client, .quitRequest)
         sendRemoteCommand(["command": "quit", "instance": instance])
     }
 
@@ -1184,6 +1207,9 @@ final class CoreSession: ObservableObject {
         pendingWindows.removeAll()
         windowSurfaces.removeAll()
         if !preservingBackground { detachedWindows = DetachedProxyWindows() }
+        for id in remoteWindows.keys {
+            StageDiagnostics.record(.client, .windowClosed, .session_ended, window: id)
+        }
         remoteWindows.removeAll()
         windowLatencyThrottles.removeAll()
         activeProxyWindows.removeAll()
@@ -1239,12 +1265,16 @@ final class CoreSession: ObservableObject {
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
               connecting == nil, connected == nil, !disconnecting, catalogRequests[device.id] == nil else {
-            if manual { error = CoreError.failed.localizedDescription }
+            if manual {
+                StageDiagnostics.record(.client, .connectRejected, .blocked)
+                error = CoreError.failed.localizedDescription
+            }
             return
         }
         let session = trustedOnly ? resumableSessions.session(for: device.id) : nil
         let automaticTailscale = !manual && routes.tailscale != nil
         let result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
+        StageDiagnostics.record(.client, .connectAttempt, manual ? .manual : .automatic, code: Int(result))
         if result == 0 {
             connecting = device.id
             automaticTailscaleAttempt = automaticTailscale ? device.id : nil
@@ -1278,11 +1308,13 @@ final class CoreSession: ObservableObject {
            hostGeneration != 0, hostGeneration != sra_host_generation(handle) { return }
         switch kind {
         case "host_started":
+            StageDiagnostics.record(.host, .hostStarted)
             hosting = true
             hostPort = (payload["port"] as? NSNumber)?.uint16Value
             if let hostPort { defaults.set(Int(hostPort), forKey: "lastHostUDPPort") }
         case "host_peer":
             guard let peer = payload["peer"] as? String, let connected = payload["connected"] as? Bool else { return }
+            StageDiagnostics.record(.host, connected ? .peerConnected : .peerDisconnected)
             hostPeers.removeAll { $0.id == peer }
             if connected { hostPeers.append(RemoteDevice(id: peer, name: displayName(peer))) }
             hostBackend?.setHostPeers(Set(hostPeers.map(\.id)))
@@ -1291,6 +1323,9 @@ final class CoreSession: ObservableObject {
                   let address = payload["address"] as? String, !address.contains("[") else { return }
             found[id] = (RemoteDevice(id: id, name: name), address)
         case "discovery_ended":
+            if Set(devices.map(\.id)) != Set(found.keys) {
+                StageDiagnostics.record(.client, .discovered, count: found.count)
+            }
             devices = found.values.map(\.0).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             addresses = found.mapValues(\.1)
             found = [:]
@@ -1324,11 +1359,13 @@ final class CoreSession: ObservableObject {
                   let peer = payload["peer"] as? String, let code = payload["code"] as? String,
                   let role = payload["role"] as? String else { return }
             let host = role == "host"
+            StageDiagnostics.record(host ? .host : .client, .pairingRequested)
             if !host && !allowsPairing && connecting == peer {
                 automaticHosts.manualHosts.insert(peer)
             }
             if (!host && (!allowsPairing || disconnecting)) || promptQueue.count >= 3 {
                 _ = sra_pair_approve(handle, token, false)
+                StageDiagnostics.record(host ? .host : .client, .pairingDecision, .blocked)
                 return
             }
             let request = PairingPrompt(id: token, peer: peer, device: displayName(peer), code: code, host: host,
@@ -1347,7 +1384,9 @@ final class CoreSession: ObservableObject {
             #endif
             connected = connecting ?? connected
             let route = (payload["path"] as? String).flatMap(ConnectionRoute.init(rawValue:))
-            StageDiagnostics.log.notice("client connected path=\(route?.rawValue ?? "unknown", privacy: .public) resumed=\(resumed, privacy: .public)")
+            StageDiagnostics.record(.client, .connected, .init(sanitizing: route?.rawValue),
+                                    count: payload["reconnect_attempts"] as? Int, elapsedMs: payload["elapsed_ms"] as? Int)
+            StageDiagnostics.record(.client, .handshake, resumed ? .resumed : .fresh)
             connectionRoute = route
             if let connected {
                 automaticHosts.manualHosts.remove(connected)
@@ -1421,8 +1460,7 @@ final class CoreSession: ObservableObject {
                 }
             }
         case "reconnecting":
-            let reason = payload["reason"] as? String ?? "unknown"
-            StageDiagnostics.log.notice("client reconnecting path=\(self.connectionRoute?.rawValue ?? "unknown", privacy: .public) reason=\(reason, privacy: .public)")
+            StageDiagnostics.record(.client, .reconnecting, .init(sanitizing: payload["reason"] as? String))
             stageLatency = nil
             summaryLatencyThrottle = LatencyThrottle()
             stopRemoteAudio()
@@ -1448,7 +1486,15 @@ final class CoreSession: ObservableObject {
             connected = nil
             connectionRoute = nil
             reconnecting = true
+        case "reconnect_attempt":
+            StageDiagnostics.record(.client, .reconnectAttempt, count: payload["count"] as? Int)
+        case "connect_failed":
+            StageDiagnostics.record(.client, .connectionError, .init(sanitizing: payload["reason"] as? String),
+                                    elapsedMs: payload["elapsed_ms"] as? Int)
         case "disconnected":
+            StageDiagnostics.record(.client, .disconnected,
+                                    disconnecting ? .manual : .init(sanitizing: payload["reason"] as? String),
+                                    count: payload["count"] as? Int, elapsedMs: payload["elapsed_ms"] as? Int)
             finishFailedTailscaleAttempt()
             closeRemoteWindows()
             filesAllowed = false
