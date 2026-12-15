@@ -125,6 +125,7 @@ async fn input_to_frame_latency() -> Result<()> {
 
     let mut decoder = Decoder::default();
     let mut latencies = Vec::with_capacity(samples);
+    let mut stages: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(samples));
     for i in 1..=samples + warmup {
         let event = InputEvent {
             window: Some(window),
@@ -144,8 +145,23 @@ async fn input_to_frame_latency() -> Result<()> {
         loop {
             let body = tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??;
             if let Body::FrameUpdate(frame) = body {
+                let decode_started = Instant::now();
                 decoder.apply(&frame)?;
+                let decode = decode_started.elapsed();
                 if decoder.image().is_some_and(|img| img.rgba[0] == color(i)) {
+                    if i > warmup {
+                        let read = frame.capture_us.expect("frame read timing");
+                        let encode = frame.encode_us.expect("encoding timing");
+                        let values = [
+                            f64::from(read) / 1_000.0,
+                            f64::from(encode) / 1_000.0,
+                            client.rtt().as_secs_f64() * 1_000.0,
+                            decode.as_secs_f64() * 1_000.0,
+                        ];
+                        for (stage, value) in stages.iter_mut().zip(values) {
+                            stage.push(value);
+                        }
+                    }
                     break;
                 }
             }
@@ -169,5 +185,21 @@ async fn input_to_frame_latency() -> Result<()> {
         sorted[sorted.len() - 1],
         latencies.iter().sum::<f64>() / latencies.len() as f64
     );
+    for (name, values) in ["mock_frame_read", "encode", "loopback_rtt", "decode"]
+        .into_iter()
+        .zip(stages)
+    {
+        let mut values = values;
+        values.sort_by(f64::total_cmp);
+        let percentile =
+            |p: f64| values[((p * values.len() as f64).ceil() as usize).clamp(1, values.len()) - 1];
+        println!(
+            "SRA_STAGE {name} n={} p50={:.3}ms p95={:.3}ms max={:.3}ms",
+            values.len(),
+            percentile(0.50),
+            percentile(0.95),
+            values[values.len() - 1]
+        );
+    }
     Ok(())
 }

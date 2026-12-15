@@ -48,7 +48,7 @@ struct WindowCaptureSize: Equatable {
         if #available(macOS 14.2, *) { config.includeChildWindows = true }
         config.colorSpaceName = CGColorSpace.sRGB
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+        config.minimumFrameInterval = CMTime(value: 16, timescale: 1_000)
         config.queueDepth = 3
         config.scalesToFit = true
         return config

@@ -472,7 +472,11 @@ impl CaptureWork {
             CaptureUpdate::Frame(image) => {
                 let encode_start = Instant::now();
                 let frame = self.encoder.update_adaptive_at(
-                    self.window, image, compression, video, encode_start,
+                    self.window,
+                    image,
+                    compression,
+                    video,
+                    encode_start,
                 )?;
                 let encode_us = encode_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
                 Ok(frame.map(|mut frame| {
@@ -520,7 +524,12 @@ impl Drop for Runtime<'_> {
             .capture_live
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = false;
-        for window in self.encoders.keys().copied().chain(self.capture_job.as_ref().map(|job| job.window)) {
+        for window in self
+            .encoders
+            .keys()
+            .copied()
+            .chain(self.capture_job.as_ref().map(|job| job.window))
+        {
             self.host.platform.stop_capture(window);
         }
         if let Some(video) = &self.video_encoder {

@@ -6,7 +6,7 @@ struct StageLatency: Codable, Equatable {
 
         func title(in bundle: Bundle = .main) -> String {
             switch self {
-            case .capture: String(localized: "Capture", bundle: bundle)
+            case .capture: String(localized: "Frame Read", bundle: bundle)
             case .encode: String(localized: "Encode", bundle: bundle)
             case .rtt: String(localized: "Network RTT", bundle: bundle)
             case .decode: String(localized: "Decode", bundle: bundle)

@@ -151,8 +151,19 @@ final class WindowCaptureTests: XCTestCase {
         }
 
         func frame(refresh: Bool) -> WindowCaptureFrame { failed ? .failed : output.frame(refresh: refresh) }
-        func waitForStart() async { await XCTWaiter.fulfillment(of: [started], timeout: 2) }
-        func waitForResize() async { await XCTWaiter.fulfillment(of: [resized], timeout: 2) }
-        func waitForStop() async { await XCTWaiter.fulfillment(of: [finished], timeout: 2) }
+        func waitForStart() async {
+            let result = await XCTWaiter.fulfillment(of: [started], timeout: 2)
+            XCTAssertEqual(result, .completed)
+        }
+
+        func waitForResize() async {
+            let result = await XCTWaiter.fulfillment(of: [resized], timeout: 2)
+            XCTAssertEqual(result, .completed)
+        }
+
+        func waitForStop() async {
+            let result = await XCTWaiter.fulfillment(of: [finished], timeout: 2)
+            XCTAssertEqual(result, .completed)
+        }
     }
 }

@@ -14,7 +14,7 @@ final class StageLatencyTests: XCTestCase {
         XCTAssertEqual(latency.milliseconds(.rtt), 12)
         XCTAssertEqual(latency.milliseconds(.decode), 1.8)
         XCTAssertEqual(latency.summary().replacingOccurrences(of: ",", with: "."),
-                       "Capture 4.2 ms · Encode 3.1 ms · Network RTT 12.0 ms · Decode 1.8 ms")
+                       "Frame Read 4.2 ms · Encode 3.1 ms · Network RTT 12.0 ms · Decode 1.8 ms")
     }
 
     func testSimplifiedChineseLabels() throws {
@@ -23,7 +23,7 @@ final class StageLatencyTests: XCTestCase {
         let bundle = try XCTUnwrap(Bundle(url: appDirectory.appendingPathComponent("Resources/zh-Hans.lproj")))
         let latency = StageLatency(captureUs: 4200, encodeUs: 6800, rttUs: 18500, decodeUs: 2100)
         XCTAssertEqual(latency.summary(in: bundle).replacingOccurrences(of: ",", with: "."),
-                       "抓屏 4.2 毫秒 · 编码 6.8 毫秒 · 网络往返 18.5 毫秒 · 解码 2.1 毫秒")
+                       "取帧 4.2 毫秒 · 编码 6.8 毫秒 · 网络往返 18.5 毫秒 · 解码 2.1 毫秒")
         XCTAssertEqual(bundle.localizedString(forKey: "Show Window Latency Overlay", value: nil, table: nil),
                        "显示窗口延迟浮层")
     }
@@ -32,7 +32,7 @@ final class StageLatencyTests: XCTestCase {
         let latency = try decode(#"{"capture_us":null,"rtt_us":1000,"decode_us":0}"#)
         XCTAssertNil(latency.captureUs)
         XCTAssertNil(latency.encodeUs)
-        XCTAssertEqual(latency.label(.capture), "Capture —")
+        XCTAssertEqual(latency.label(.capture), "Frame Read —")
         XCTAssertEqual(latency.label(.encode), "Encode —")
         XCTAssertNil(latency.slowestProcessingStage)
     }
