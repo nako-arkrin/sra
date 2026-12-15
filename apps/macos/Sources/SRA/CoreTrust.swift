@@ -1,65 +1,149 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
 enum CoreError: LocalizedError {
-    case failed, keychain(OSStatus), invalidTrust
+    case failed, secureStorageUnavailable, invalidTrust
 
     var errorDescription: String? {
         switch self {
         case .failed: String(localized: "The shared connection service could not complete this request.")
-        case .keychain(let code): SecCopyErrorMessageString(code, nil) as String? ?? "Keychain (\(code))"
+        case .secureStorageUnavailable: String(localized: "This Mac cannot open Secure Enclave pairing storage.")
         case .invalidTrust: String(localized: "This Mac’s stored pairing information is invalid.")
         }
     }
 }
 
-struct CoreTrust {
+final class CoreTrust: @unchecked Sendable {
     let directory: URL
-    let allowlist: URL
-    private let service: String
-    private(set) var trustedIDs = Set<String>()
-    private var snapshot = Data()
+    let seed: Data
+    let createdIdentity: Bool
+    private let file: URL
+    private let wrapping: Wrapping
+    private let key: SymmetricKey
+    private let lock = NSLock()
+    private var snapshot: Data
+    private var active = true
 
-    init(profile: String) throws {
-        service = "io.github.nako-arkrin.sra.core.\(profile)"
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        allowlist = directory.appendingPathComponent("peers")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        do {
-            if let stored = try read("peers") {
-                trustedIDs = try Self.peerIDs(stored)
-                snapshot = stored
-                try stored.write(to: allowlist, options: .atomic)
+    private struct PairingState: Codable {
+        let seed: Data
+        let peers: Data
+    }
+
+    private struct Wrapping: Codable {
+        let enclave: Data
+        let publicKey: Data
+
+        func deriveKey() throws -> SymmetricKey {
+            let publicKey = try P256.KeyAgreement.PublicKey(x963Representation: publicKey)
+            let privateKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: enclave)
+            return try Self.deriveKey(privateKey, publicKey: publicKey)
+        }
+
+        static func make() throws -> (Self, SymmetricKey) {
+            guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                                               .privateKeyUsage, nil) else {
+                throw CoreError.secureStorageUnavailable
             }
+            let privateKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
+            let publicKey = P256.KeyAgreement.PrivateKey().publicKey
+            return (.init(enclave: privateKey.dataRepresentation, publicKey: publicKey.x963Representation),
+                    try deriveKey(privateKey, publicKey: publicKey))
+        }
+
+        private static func deriveKey(_ privateKey: SecureEnclave.P256.KeyAgreement.PrivateKey,
+                                      publicKey: P256.KeyAgreement.PublicKey) throws -> SymmetricKey {
+            try privateKey.sharedSecretFromKeyAgreement(with: publicKey).hkdfDerivedSymmetricKey(
+                using: SHA256.self, salt: Data(), sharedInfo: Data("SRA local trust v1".utf8), outputByteCount: 32)
+        }
+    }
+
+    private struct Envelope: Codable {
+        let wrapping: Wrapping
+        let sealed: Data
+    }
+
+    static func storageDirectory(profile: String, root: URL? = nil) throws -> URL {
+        let support = try root ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                           appropriateFor: nil, create: true)
+        let profileHash = SHA256.hash(data: Data(profile.utf8)).map { String(format: "%02x", $0) }.joined()
+        return support.appendingPathComponent("SRA/LocalPairing/v1", isDirectory: true)
+            .appendingPathComponent(profileHash, isDirectory: true)
+    }
+
+    init(profile: String, root: URL? = nil) throws {
+        guard SecureEnclave.isAvailable else { throw CoreError.secureStorageUnavailable }
+        directory = try Self.storageDirectory(profile: profile, root: root)
+        file = directory.appendingPathComponent("pairing.sealed")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        if let (envelope, key, state) = try Self.load(file) {
+            self.key = key
+            wrapping = envelope.wrapping
+            seed = state.seed
+            snapshot = state.peers
+            createdIdentity = false
+        } else {
+            (wrapping, key) = try Wrapping.make()
+            seed = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            snapshot = Data()
+            createdIdentity = true
+            try Self.save(.init(seed: seed, peers: snapshot), wrapping: wrapping, key: key, to: file)
+        }
+    }
+
+    private static func load(_ file: URL) throws -> (Envelope, SymmetricKey, PairingState)? {
+        let bytes: Data
+        do {
+            bytes = try Data(contentsOf: file)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        }
+        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: bytes),
+              (try? P256.KeyAgreement.PublicKey(x963Representation: envelope.wrapping.publicKey)) != nil,
+              let cipher = try? AES.GCM.SealedBox(combined: envelope.sealed) else { return nil }
+        let key: SymmetricKey
+        do {
+            key = try envelope.wrapping.deriveKey()
         } catch {
-            try? FileManager.default.removeItem(at: directory)
-            throw error
+            throw CoreError.secureStorageUnavailable
+        }
+        guard let clear = try? AES.GCM.open(cipher, using: key),
+              let state = try? JSONDecoder().decode(PairingState.self, from: clear),
+              state.seed.count == 32, (try? peerIDs(state.peers)) != nil else { return nil }
+        return (envelope, key, state)
+    }
+
+    var peers: Data { lock.withLock { snapshot } }
+    var trustedIDs: Set<String> { (try? Self.peerIDs(peers)) ?? [] }
+
+    func stopSaving() {
+        lock.withLock { active = false }
+    }
+
+    func savePeers(_ peers: Data) throws {
+        try lock.withLock {
+            guard active else { throw CoreError.failed }
+            guard snapshot != peers else { return }
+            try Self.save(.init(seed: seed, peers: peers), wrapping: wrapping, key: key, to: file)
+            snapshot = peers
         }
     }
 
-    func seed() throws -> Data {
-        if let seed = try read("seed") {
-            guard seed.count == 32 else { throw CoreError.invalidTrust }
-            return seed
-        }
-        var seed = Data(count: 32)
-        let status = seed.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
-        guard status == errSecSuccess else { throw CoreError.keychain(status) }
-        try write(seed, account: "seed")
-        return seed
-    }
-
-    mutating func update() throws -> Bool {
-        guard FileManager.default.fileExists(atPath: allowlist.path) else { return false }
-        let new = try Data(contentsOf: allowlist)
-        guard new != snapshot else { return false }
-        let ids = try Self.peerIDs(new)
-        try write(new, account: "peers")
-        snapshot = new
-        trustedIDs = ids
-        return true
+    private static func save(_ state: PairingState, wrapping: Wrapping, key: SymmetricKey, to file: URL) throws {
+        let plaintext = try JSONEncoder().encode(state)
+        guard let sealed = try AES.GCM.seal(plaintext, using: key).combined else { throw CoreError.failed }
+        let ciphertext = try JSONEncoder().encode(Envelope(wrapping: wrapping, sealed: sealed))
+        var template = Array(file.deletingLastPathComponent().appendingPathComponent(".pairing.XXXXXX").path.utf8CString)
+        let fd = mkstemp(&template)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { _ = unlink(template) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: ciphertext)
+        try handle.synchronize()
+        try handle.close()
+        guard rename(template, file.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     static func peerIDs(_ data: Data) throws -> Set<String> {
@@ -76,29 +160,4 @@ struct CoreTrust {
         })
     }
 
-    private func query(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-         kSecAttrAccount as String: account]
-    }
-
-    private func read(_ account: String) throws -> Data? {
-        var query = query(account)
-        query[kSecReturnData as String] = true
-        var value: CFTypeRef?
-        let result = SecItemCopyMatching(query as CFDictionary, &value)
-        if result == errSecItemNotFound { return nil }
-        guard result == errSecSuccess, let data = value as? Data else { throw CoreError.keychain(result) }
-        return data
-    }
-
-    private func write(_ data: Data, account: String) throws {
-        var query = query(account)
-        let update = [kSecValueData as String: data]
-        let result = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        if result == errSecSuccess { return }
-        guard result == errSecItemNotFound else { throw CoreError.keychain(result) }
-        query[kSecValueData as String] = data
-        let added = SecItemAdd(query as CFDictionary, nil)
-        guard added == errSecSuccess else { throw CoreError.keychain(added) }
-    }
 }

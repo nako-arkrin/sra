@@ -14,7 +14,25 @@ pub struct Trust(Arc<TrustStore>);
 struct TrustStore {
     state: Mutex<TrustState>,
     changes: watch::Sender<()>,
-    path: Option<PathBuf>,
+    persistence: Persistence,
+}
+
+type SaveTrust = dyn Fn(&str) -> Result<()> + Send + Sync;
+
+enum Persistence {
+    Memory,
+    File(PathBuf),
+    Callback(Box<SaveTrust>),
+}
+
+impl Persistence {
+    fn save(&self, list: &Allowlist) -> Result<()> {
+        match self {
+            Self::Memory => Ok(()),
+            Self::File(path) => Ok(list.save(path)?),
+            Self::Callback(save) => save(&list.encode()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -26,24 +44,34 @@ struct TrustState {
 
 impl Default for Trust {
     fn default() -> Self {
-        Self::new(Allowlist::default(), None)
+        Self::new(Allowlist::default(), Persistence::Memory)
     }
 }
 
 impl Trust {
-    fn new(allowlist: Allowlist, path: Option<PathBuf>) -> Self {
+    fn new(allowlist: Allowlist, persistence: Persistence) -> Self {
         Self(Arc::new(TrustStore {
             state: Mutex::new(TrustState {
                 allowlist,
                 ..TrustState::default()
             }),
             changes: watch::Sender::new(()),
-            path,
+            persistence,
         }))
     }
 
     pub fn load(path: PathBuf) -> Result<Self> {
-        Ok(Self::new(Allowlist::load(&path)?, Some(path)))
+        Ok(Self::new(Allowlist::load(&path)?, Persistence::File(path)))
+    }
+
+    pub fn with_persistence(
+        peers: &str,
+        save: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Ok(Self::new(
+            Allowlist::decode(peers)?,
+            Persistence::Callback(Box::new(save)),
+        ))
     }
 
     pub fn knows(&self, peer: &DeviceId) -> bool {
@@ -60,10 +88,7 @@ impl Trust {
         state.revoked_at.insert(*peer, epoch);
         state.allowlist.revoke(peer);
         self.0.changes.send_replace(());
-        if let Some(path) = &self.0.path {
-            state.allowlist.save(path)?;
-        }
-        Ok(())
+        self.0.persistence.save(&state.allowlist)
     }
 
     pub(super) fn epoch(&self) -> u64 {
@@ -121,11 +146,9 @@ impl PairingAttempt {
         self.check(&state)?;
         if !state.allowlist.contains(&self.key) {
             state.allowlist.approve(self.key);
-            if let Some(path) = &self.trust.0.path
-                && let Err(error) = state.allowlist.save(path)
-            {
+            if let Err(error) = self.trust.0.persistence.save(&state.allowlist) {
                 state.allowlist.revoke(&self.peer);
-                return Err(error.into());
+                return Err(error);
             }
         }
         Ok(())
@@ -136,6 +159,36 @@ impl PairingAttempt {
 mod tests {
     use super::*;
     use sra_security::Identity;
+
+    #[test]
+    fn callback_saves_before_pairing_and_restores_only_persisted_peers() -> Result<()> {
+        let saved = Arc::new(Mutex::new(String::new()));
+        let snapshot = Arc::clone(&saved);
+        let trust = Trust::with_persistence("", move |peers| {
+            *snapshot.lock().unwrap() = peers.to_owned();
+            Ok(())
+        })?;
+        let peer = Identity::generate();
+        trust
+            .attempt(peer.public_key(), trust.epoch())?
+            .0
+            .finish()?;
+        let restored = Trust::with_persistence(&saved.lock().unwrap(), |_| Ok(()))?;
+        assert!(restored.knows(&peer.id()));
+        trust.revoke(&peer.id())?;
+        assert!(saved.lock().unwrap().is_empty());
+
+        let unavailable = Trust::with_persistence("", |_| anyhow::bail!("unavailable"))?;
+        assert!(
+            unavailable
+                .attempt(peer.public_key(), unavailable.epoch())?
+                .0
+                .finish()
+                .is_err()
+        );
+        assert!(!unavailable.knows(&peer.id()));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn revoke_cancels_old_attempts_but_allows_a_new_pairing() -> Result<()> {

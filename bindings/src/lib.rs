@@ -27,6 +27,8 @@ use tokio::{
 
 pub type SraEventCallback =
     Option<extern "C" fn(context: *mut c_void, json: *const u8, length: usize)>;
+pub type SraSaveTrustCallback =
+    Option<extern "C" fn(context: *mut c_void, peers: *const u8, length: usize) -> i32>;
 pub type SraFrameCallback = Option<
     extern "C" fn(
         context: *mut c_void,
@@ -210,9 +212,6 @@ pub unsafe extern "C" fn sra_create(
     frame: SraFrameCallback,
     context: *mut c_void,
 ) -> *mut SraHandle {
-    let Ok(runtime) = Runtime::new() else {
-        return std::ptr::null_mut();
-    };
     let trust = if trust_path.is_null() {
         Trust::default()
     } else {
@@ -223,6 +222,64 @@ pub unsafe extern "C" fn sra_create(
             return std::ptr::null_mut();
         };
         trust
+    };
+    unsafe { create_node(seed, trust, event, frame, context) }
+}
+
+/// Create a node whose allowlist is kept in memory and saved by the caller.
+/// The callback must return zero only after saving the whole UTF-8 allowlist.
+///
+/// # Safety
+/// Nonnull seed points to 32 readable bytes. Peers points to len readable bytes,
+/// or is null with len zero. Context must remain valid until sra_destroy returns.
+/// Save runs synchronously under the trust lock; it must not call back into SRA.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_create_with_trust(
+    seed: *const u8,
+    peers: *const u8,
+    len: usize,
+    save: SraSaveTrustCallback,
+    event: SraEventCallback,
+    frame: SraFrameCallback,
+    context: *mut c_void,
+) -> *mut SraHandle {
+    let Some(save) = save else {
+        return std::ptr::null_mut();
+    };
+    let peers = if len == 0 {
+        ""
+    } else {
+        if peers.is_null() || len > isize::MAX as usize {
+            return std::ptr::null_mut();
+        }
+        let Ok(peers) = (unsafe { std::str::from_utf8(std::slice::from_raw_parts(peers, len)) })
+        else {
+            return std::ptr::null_mut();
+        };
+        peers
+    };
+    let context_address = context as usize;
+    let Ok(trust) = Trust::with_persistence(peers, move |peers| {
+        anyhow::ensure!(
+            save(context_address as *mut c_void, peers.as_ptr(), peers.len()) == 0,
+            "could not save pairing information"
+        );
+        Ok(())
+    }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { create_node(seed, trust, event, frame, context) }
+}
+
+unsafe fn create_node(
+    seed: *const u8,
+    trust: Trust,
+    event: SraEventCallback,
+    frame: SraFrameCallback,
+    context: *mut c_void,
+) -> *mut SraHandle {
+    let Ok(runtime) = Runtime::new() else {
+        return std::ptr::null_mut();
     };
     let identity = if seed.is_null() {
         Identity::generate()

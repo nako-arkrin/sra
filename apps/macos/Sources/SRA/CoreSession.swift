@@ -104,14 +104,16 @@ struct ReconnectWindowSnapshot {
 private final class EventContext {
     weak var session: CoreSession?
     let generation: UUID
+    let trust: CoreTrust
     private let frameLock = NSLock()
     private var frameInbox = RemoteFrameInbox()
     let audio = RemoteAudioInbox()
     let videoCodec = VideoToolboxCodec()
 
-    init(_ session: CoreSession, generation: UUID) {
+    init(_ session: CoreSession, generation: UUID, trust: CoreTrust) {
         self.session = session
         self.generation = generation
+        self.trust = trust
     }
 
     var frames: RemoteFrameInbox { frameLock.withLock { frameInbox } }
@@ -210,6 +212,7 @@ final class CoreSession: ObservableObject {
     private var context: UnsafeMutableRawPointer?
     private var generation = UUID()
     private var trust: CoreTrust?
+    private var publishedTrustSnapshot: Data?
     private var addresses: [String: String] = [:]
     @Published private(set) var directAddresses: [String: String]
     @Published private(set) var tailscaleAddresses: PairedTailscaleAddresses {
@@ -287,17 +290,31 @@ final class CoreSession: ObservableObject {
         guard needsHandle else { return }
         do {
             let trust = try CoreTrust(profile: profile)
-            let seed: Data
-            do {
-                seed = try trust.seed()
-            } catch {
-                try? FileManager.default.removeItem(at: trust.directory)
-                throw error
+            if trust.createdIdentity {
+                names = [:]
+                directAddresses = [:]
+                tailscaleAddresses = PairedTailscaleAddresses()
+                automaticHosts = AutomaticHostSelection(manualHosts: [])
+                resumableSessions = ResumableSessions()
+                defaults.removeObject(forKey: "pairedDeviceNames")
+                defaults.removeObject(forKey: "crossNetworkDirectAddresses")
+                model?.openWindowPeers = []
+                model?.fileSharingPeers = []
             }
-            let context = Unmanaged.passRetained(EventContext(self, generation: generation)).toOpaque()
-            let handle = seed.withUnsafeBytes { bytes in
-                trust.allowlist.path.withCString { path in
-                    sra_create(bytes.bindMemory(to: UInt8.self).baseAddress, path, { context, json, count in
+            let context = Unmanaged.passRetained(EventContext(self, generation: generation, trust: trust)).toOpaque()
+            let handle = trust.seed.withUnsafeBytes { bytes in
+                trust.peers.withUnsafeBytes { peers in
+                    sra_create_with_trust(bytes.bindMemory(to: UInt8.self).baseAddress,
+                                          peers.bindMemory(to: UInt8.self).baseAddress, UInt(peers.count), { context, bytes, count in
+                        guard let context, let bytes, count <= Int.max else { return -1 }
+                        let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
+                        do {
+                            try owner.trust.savePeers(Data(bytes: bytes, count: Int(count)))
+                            return 0
+                        } catch {
+                            return -1
+                        }
+                    }, { context, json, count in
                         guard let context, let json, count <= Int.max else { return }
                         let contextObject = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
                         let data = Data(bytes: json, count: Int(count))
@@ -329,7 +346,6 @@ final class CoreSession: ObservableObject {
             }
             guard let handle else {
                 Unmanaged<EventContext>.fromOpaque(context).release()
-                try? FileManager.default.removeItem(at: trust.directory)
                 throw CoreError.failed
             }
             self.handle = handle
@@ -384,7 +400,7 @@ final class CoreSession: ObservableObject {
                     }
                 }, context)
             }
-            publishPaired()
+            pollTrust()
             if role?.hosts == true { startHost(handle, context: context) }
             if connects { _ = sra_discover(handle, 1_500) }
             timer = Task { [weak self] in
@@ -1557,16 +1573,12 @@ final class CoreSession: ObservableObject {
     }
 
     private func pollTrust() {
-        do {
-            if try trust?.update() == true { publishPaired() }
-        } catch {
-            self.error = error.localizedDescription
-            timer?.cancel()
-        }
+        guard let snapshot = trust?.peers, snapshot != publishedTrustSnapshot else { return }
+        publishedTrustSnapshot = snapshot
+        publishPaired((try? CoreTrust.peerIDs(snapshot)) ?? [])
     }
 
-    private func publishPaired() {
-        let trusted = trust?.trustedIDs ?? []
+    private func publishPaired(_ trusted: Set<String>) {
         tailscaleAddresses.retain(trusted)
         library.retainPaired(trusted)
         catalogRefresh = catalogRefresh.filter { trusted.contains($0.key) }
@@ -1580,8 +1592,8 @@ final class CoreSession: ObservableObject {
         timer?.cancel()
         closeRemoteWindows()
         hostBackend?.stop()
+        trust?.stopSaving()
         if let handle, let context {
-            let directory = trust?.directory
             let handleAddress = UInt(bitPattern: handle)
             let contextAddress = UInt(bitPattern: context)
             DispatchQueue.global(qos: .utility).async {
@@ -1589,13 +1601,14 @@ final class CoreSession: ObservableObject {
                 if let context = UnsafeMutableRawPointer(bitPattern: contextAddress) {
                     Unmanaged<EventContext>.fromOpaque(context).release()
                 }
-                if let directory { try? FileManager.default.removeItem(at: directory) }
             }
         }
         handle = nil
         context = nil
         generation = UUID()
         trust = nil
+        publishedTrustSnapshot = nil
+        paired = []
         prompt = nil
         promptQueue = []
         approvedHostPeers = [:]
