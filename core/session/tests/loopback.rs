@@ -70,6 +70,7 @@ struct CatalogLoopback {
     interactive_trust: Trust,
     catalog_key: Identity,
     catalog_trust: Trust,
+    server: Arc<Host>,
     platform: Arc<MockPlatform>,
     finished: tokio::sync::mpsc::UnboundedReceiver<Result<()>>,
 }
@@ -100,6 +101,7 @@ impl CatalogLoopback {
         let (completed, finished) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn({
             let approval = approval.clone();
+            let host = host.clone();
             async move {
                 while let Some(incoming) = listener.accept().await {
                     if let Ok(connection) = incoming.await {
@@ -120,6 +122,7 @@ impl CatalogLoopback {
             interactive_trust: Trust::default(),
             catalog_key,
             catalog_trust: Trust::default(),
+            server: host,
             platform,
             finished,
         };
@@ -329,6 +332,66 @@ async fn background_window_stays_paused_through_rescans_and_reconnect() -> Resul
         };
         assert_eq!(frame.window, Some(window));
         resumed.close();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_peer_needs_explicit_access_to_an_existing_remote_window() -> Result<()> {
+    tokio::time::timeout(WAIT, async {
+        let (mut fixture, mut owner) = CatalogLoopback::start().await?;
+        owner.channels.control.tx.send(launch("editor")).await?;
+        let Body::WindowCreate(original) =
+            until(&mut owner, |body| matches!(body, Body::WindowCreate(_))).await?
+        else {
+            unreachable!()
+        };
+        owner
+            .channels
+            .control
+            .tx
+            .send(Body::WindowMinimize(WindowRef {
+                window: original.window,
+            }))
+            .await?;
+        apps(&mut owner).await?;
+        owner.close();
+        let _ = fixture
+            .finished
+            .recv()
+            .await
+            .context("session did not end")?;
+
+        let mut other = Client::connect_trusted(
+            &fixture.endpoint,
+            fixture.address,
+            fixture.host,
+            &fixture.catalog_key,
+            &fixture.catalog_trust,
+            None,
+        )
+        .await?;
+        assert!(matches!(
+            until(&mut other, |body| matches!(
+                body,
+                Body::SessionReady(_) | Body::WindowCreate(_)
+            ))
+            .await?,
+            Body::SessionReady(_)
+        ));
+        let peer = fixture.catalog_key.id();
+        let mut policy = fixture.server.policy(&peer);
+        policy.allow_existing_windows = true;
+        fixture.server.set_policy(peer, policy);
+        let Body::WindowCreate(shared) =
+            until(&mut other, |body| matches!(body, Body::WindowCreate(_))).await?
+        else {
+            unreachable!()
+        };
+        assert_eq!(shared.window, original.window);
+        assert!(!shared.can_quit);
+        other.close();
         Ok(())
     })
     .await?
