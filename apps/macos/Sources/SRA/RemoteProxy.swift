@@ -248,18 +248,19 @@ enum RemoteProxyHelper {
         quit.target = app
         appItem.submenu = submenu
         let channel = ProxyChannel(input: .standardInput, output: .standardOutput)
+        var windows: [UInt64: RemoteWindow] = [:]
         let menu = RemoteMenuBar(applicationItem: appItem) { input in
+            guard windows[input.window.value]?.acceptsRemoteInteraction == true else { return }
             channel.send(.init(kind: .input, id: input.window.value, input: input))
         }
         app.mainMenu = menu.menu
         let delegate = RemoteProxyAppDelegate(channel: channel)
         app.delegate = delegate
-        var windows: [UInt64: RemoteWindow] = [:]
         var contexts: [UInt64: RemoteWindowContext] = [:]
         var keyID: UInt64?
         let refresh = Timer(timeInterval: 0.4, repeats: true) { _ in
             MainActor.assumeIsolated {
-                guard app.isActive, let id = keyID else { return }
+                guard app.isActive, let id = keyID, windows[id]?.acceptsRemoteInteraction == true else { return }
                 channel.send(.init(kind: .requestContext, id: id))
             }
         }

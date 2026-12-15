@@ -318,6 +318,7 @@ final class RemoteProxyTests: XCTestCase {
                                     title: "SIMULATED", bounds: .init(width: 500, height: 300))
         var inputs: [RemoteInput] = []
         let controller = RemoteWindow(surface: surface) { inputs.append($0) }
+        controller.display(Data(count: 4), width: 1, height: 1)
         let window = try XCTUnwrap(controller.window)
         XCTAssertEqual(window.title, surface.title)
         XCTAssertEqual(window.titleVisibility, .hidden)
@@ -488,6 +489,7 @@ final class RemoteProxyTests: XCTestCase {
                                     title: "SIMULATED", bounds: .init(width: 500, height: 300))
         var inputs: [RemoteInput] = []
         let controller = RemoteWindow(surface: surface) { inputs.append($0) }
+        controller.display(Data(count: 4), width: 1, height: 1)
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView)
         canvas.layoutSubtreeIfNeeded()
@@ -630,6 +632,7 @@ final class RemoteProxyTests: XCTestCase {
                                     title: "SIMULATED", bounds: .init(width: 500, height: 300))
         var requests = 0
         let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: { _ in requests += 1 })
+        controller.display(Data(count: 500 * 300 * 4), width: 500, height: 300)
         let window = try XCTUnwrap(controller.window)
         let start = Notification(name: NSWindow.willStartLiveResizeNotification)
         let end = Notification(name: NSWindow.didEndLiveResizeNotification)

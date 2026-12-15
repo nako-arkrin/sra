@@ -12,6 +12,8 @@ enum StageDiagnostics {
 
 struct LaunchStageWatch {
     static let windowTimeout: Duration = .seconds(8)
+    static let firstFrameResyncDelays: [Duration] = [.seconds(1), .seconds(2)]
+    static let firstFrameTimeoutRemainder: Duration = .seconds(3)
     static let frameTimeout: Duration = .seconds(6)
 
     private var launches: [UInt64: UUID] = [:]
@@ -45,4 +47,11 @@ struct LaunchStageWatch {
     }
 
     func missingFrame(window: UInt64, token: UUID) -> Bool { frames[window] == token }
+
+    func isWaiting(for window: UInt64) -> Bool { frames[window] != nil }
+
+    mutating func keepFrameWaits(for windows: Set<UInt64>) {
+        launches.removeAll()
+        frames = frames.filter { windows.contains($0.key) }
+    }
 }

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use sra_graphics::{Decoder, FrameStatus, VideoDecoder};
 use sra_protocol::{
     AppId, AppLaunch, AppList, AudioSubscription, Body, Capability, ClipboardSync, FileTransfer,
-    FileTransferAction, FileTransferResult, FrameUpdate, InputEvent, SessionId, Stream, WindowId,
-    WindowRef,
+    FileTransferAction, FileTransferResult, FrameUpdate, InputEvent, SessionId, Stream, StreamId,
+    WindowId, WindowRef,
 };
 use sra_relay::Relay;
 use sra_security::{DeviceId, Identity};
@@ -50,6 +50,9 @@ pub(crate) enum Command {
         window: u64,
     },
     Restore {
+        window: u64,
+    },
+    Resync {
         window: u64,
     },
     Focus {
@@ -263,7 +266,7 @@ impl Node {
             .capabilities
             .contains(&(Capability::WindowResizeSync as i32));
         let mut windows = WindowDecoders::new(self.video_decoder.as_deref());
-        let mut pending = BTreeMap::<u64, FrameUpdate>::new();
+        let mut pending = EarlyFrames::default();
         let mut clipboard_allowed = false;
         let audio = client.audio_receiver();
         let audio_cap = self.callbacks.audio.is_some()
@@ -311,7 +314,7 @@ impl Node {
                                     if let Some(instance) = window.instance {
                                         window_instances.insert(id.value, instance.value);
                                     }
-                                    if let Some(frame) = pending.remove(&id.value) {
+                                    if let Some(frame) = pending.take(id.value) {
                                         self.frame(frame, decoder, &mut control.tx, rtt_us()).await?;
                                     }
                                 }
@@ -319,7 +322,7 @@ impl Node {
                             Body::WindowDestroy(window) => {
                                 if let Some(id) = window.window {
                                     windows.remove(id.value);
-                                    pending.remove(&id.value);
+                                    pending.take(id.value);
                                     if let Some(instance) = window_instances.remove(&id.value)
                                         && !window_instances.values().any(|value| *value == instance)
                                     {
@@ -338,7 +341,7 @@ impl Node {
                             Body::FrameUpdate(frame) | Body::RegionUpdate(frame) => frame,
                             Body::StreamResync(stream) => {
                                 if let Some(id) = stream.window {
-                                    pending.remove(&id.value);
+                                    pending.take(id.value);
                                     if let Some(video) = &self.video_decoder {
                                         video.reset(id.value);
                                     }
@@ -351,8 +354,8 @@ impl Node {
                         let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
                         if let Some(decoder) = windows.windows.get_mut(&id) {
                             self.frame(frame, decoder, &mut control.tx, rtt_us()).await?;
-                        } else if pending.len() < 2 {
-                            pending.entry(id).or_insert(frame);
+                        } else {
+                            pending.insert(id, frame);
                         }
                     }
                     event = clipboard.rx.receive() => {
@@ -372,6 +375,19 @@ impl Node {
                             })).await?,
                             Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
                             Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
+                            Command::Resync { window } => {
+                                if windows.windows.contains_key(&window) {
+                                    if let Some(video) = &self.video_decoder {
+                                        video.reset(window);
+                                    }
+                                    control
+                                        .send(Body::StreamResync(Stream {
+                                            window: Some(WindowId { value: window }),
+                                            stream: Some(StreamId { value: window }),
+                                        }))
+                                        .await?;
+                                }
+                            }
                             Command::Focus { window } => control.send(Body::WindowFocus(window_ref(window))).await?,
                             Command::ResizeWindow { window, width, height } => {
                                 if window_resize {
@@ -611,6 +627,21 @@ impl Node {
     }
 }
 
+#[derive(Default)]
+struct EarlyFrames(BTreeMap<u64, FrameUpdate>);
+
+impl EarlyFrames {
+    fn insert(&mut self, window: u64, frame: FrameUpdate) {
+        if self.0.len() < 2 {
+            self.0.entry(window).or_insert(frame);
+        }
+    }
+
+    fn take(&mut self, window: u64) -> Option<FrameUpdate> {
+        self.0.remove(&window)
+    }
+}
+
 struct WindowDecoders<'a> {
     windows: BTreeMap<u64, Decoder>,
     video: Option<&'a dyn VideoDecoder>,
@@ -696,5 +727,27 @@ mod tests {
             decoders.remove(10);
         }
         assert_eq!(*video.0.lock().unwrap(), vec![10, 20]);
+    }
+
+    #[test]
+    fn early_frames_wait_for_matching_window_and_stay_bounded() {
+        let first = (10 << 32) | 7;
+        let another_instance = (11 << 32) | 7;
+        let mut frames = EarlyFrames::default();
+        frames.insert(first, FrameUpdate::default());
+        frames.insert(first, FrameUpdate::default());
+        frames.insert(another_instance, FrameUpdate::default());
+        frames.insert(42, FrameUpdate::default());
+        assert!(frames.take(42).is_none());
+        assert!(frames.take(another_instance).is_some());
+        assert!(frames.take(first).is_some());
+        assert!(frames.take(first).is_none());
+    }
+
+    #[test]
+    fn resync_command_deserializes_with_window_id() {
+        let parsed: Command =
+            serde_json::from_str(r#"{"command":"resync","window":42}"#).expect("valid command");
+        assert!(matches!(parsed, Command::Resync { window: 42 }));
     }
 }
