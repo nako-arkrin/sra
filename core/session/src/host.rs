@@ -1037,14 +1037,23 @@ impl Runtime<'_> {
             Body::AppQuitRequest(sra_protocol::AppQuitRequest { instance })
             | Body::AppTerminate(sra_protocol::AppInstance { instance }) => {
                 let requested = instance.is_some_and(|id| {
-                    self.launched.get(&id.value).is_some_and(|launched| {
-                        launched.quit_owned
-                            && policy.apps.allows(&launched.app.value)
+                    let app = self
+                        .launched
+                        .get(&id.value)
+                        .map(|launched| launched.app.clone())
+                        .or_else(|| {
+                            self.windows.values().find_map(|entry| {
+                                (entry.window.instance == Some(id) && self.visible(entry, &policy))
+                                    .then(|| entry.app.clone())
+                            })
+                        });
+                    app.is_some_and(|app| {
+                        policy.apps.allows(&app.value)
                             && self.host.trust.knows_for(&self.peer, Direction::Inbound)
                             && self
                                 .host
                                 .platform
-                                .quit_owned(id.value, &launched.app, &self.peer)
+                                .quit_owned(id.value, &app, &self.peer)
                                 .unwrap_or(false)
                     })
                 });
@@ -1303,11 +1312,7 @@ impl Runtime<'_> {
         let known: BTreeSet<_> = updated.keys().copied().collect();
         for entry in updated.values_mut() {
             entry.window.app = Some(entry.app.clone());
-            entry.window.can_quit = entry.window.instance.is_some_and(|id| {
-                self.launched
-                    .get(&id.value)
-                    .is_some_and(|app| app.quit_owned)
-            });
+            entry.window.can_quit = entry.window.instance.is_some();
             if entry
                 .window
                 .parent

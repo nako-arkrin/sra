@@ -25,6 +25,7 @@ enum RemoteAppClose {
                 alert.addButton(withTitle: String(localized: "Quit Application")).keyEquivalent = ""
             }
         }
+        alert.addButton(withTitle: String(localized: "Cancel")).keyEquivalent = "\u{1b}"
         return alert
     }
 }

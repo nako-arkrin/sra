@@ -1187,15 +1187,15 @@ final class CoreSession: ObservableObject {
         let currentGeneration = generation
         appClosePromptActive = true
         defer { appClosePromptActive = false }
-        let alert = RemoteAppClose.alert(message: message,
-                                         canQuit: canQuit && instance.map(dockInstances.canQuit) == true)
+        let showQuit = canQuit && instance.map(dockInstances.canQuit) == true
+        let alert = RemoteAppClose.alert(message: message, canQuit: showQuit)
         NSApp.activate()
         let response = alert.runModal()
         guard generation == currentGeneration, connected == host, !disconnecting, !reconnecting else { return }
-        if response == .alertSecondButtonReturn, canQuit, let instance {
-            requestAppQuit(instance)
-        } else {
+        if response == .alertFirstButtonReturn {
             keepRunning()
+        } else if showQuit, response == .alertSecondButtonReturn, let instance {
+            requestAppQuit(instance)
         }
     }
 

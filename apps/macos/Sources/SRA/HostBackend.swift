@@ -6,6 +6,10 @@ import OSLog
 import ScreenCaptureKit
 
 enum HostLocalInput {
+    static let syntheticTag: Int64 = 0x5352_4149 // "SRAI"
+    private static let lock = NSLock()
+    private static var lastSynthetic: [CGEventType: CFAbsoluteTime] = [:]
+
     static let eventTypes: [CGEventType] = [
         .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
         .leftMouseDown, .leftMouseUp, .leftMouseDragged,
@@ -13,10 +17,32 @@ enum HostLocalInput {
         .otherMouseDown, .otherMouseUp, .otherMouseDragged,
     ]
 
+    static func recordSynthetic(_ type: CGEventType, at now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        lock.withLock { lastSynthetic[type] = now }
+    }
+
+    static func resetSynthetic() {
+        lock.withLock { lastSynthetic.removeAll() }
+    }
+
+    static func isExplainedBySynthetic(type: CGEventType, age: TimeInterval,
+                                       now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> Bool {
+        let recorded: CFAbsoluteTime? = lock.withLock { lastSynthetic[type] }
+        guard let recorded else { return false }
+        let elapsed = now - recorded
+        guard elapsed >= -0.05, elapsed < 3.5 else { return false }
+        return abs(age - elapsed) < 0.25 || (elapsed < 0.15 && age < 0.25)
+    }
+
     static func isActive(secondsSince: (CGEventSourceStateID, CGEventType) -> TimeInterval = {
         CGEventSource.secondsSinceLastEventType($0, eventType: $1)
     }) -> Bool {
-        eventTypes.contains { secondsSince(.hidSystemState, $0) < 3 }
+        let now = CFAbsoluteTimeGetCurrent()
+        return eventTypes.contains { type in
+            let age = secondsSince(.hidSystemState, type)
+            guard age < 3 else { return false }
+            return !isExplainedBySynthetic(type: type, age: age, now: now)
+        }
     }
 
     static func makeRemoteSource() -> CGEventSource? { CGEventSource(stateID: .privateState) }
@@ -388,10 +414,17 @@ final class MacHostBackend {
         struct Request: Decodable { let instance: UInt64; let app: String; let peer: String }
         guard let request = try? JSONDecoder().decode(Request.self, from: body) else { return false }
         StageDiagnostics.record(.host, .quitRequest)
-        guard let owned = ownedLaunches[request.instance], owned.canQuit, owned.peer == request.peer,
-              owned.app == request.app, canLaunch(request.app, for: request.peer),
-              let process = NSRunningApplication(processIdentifier: owned.identity.pid),
-              Self.matchesQuitTarget(owned.identity, current: LaunchIdentity(process)) else { return false }
+        guard canLaunch(request.app, for: request.peer) else { return false }
+        if let owned = ownedLaunches[request.instance],
+           owned.peer == request.peer, owned.app == request.app,
+           let process = NSRunningApplication(processIdentifier: owned.identity.pid),
+           Self.matchesQuitTarget(owned.identity, current: LaunchIdentity(process)) {
+            return process.terminate()
+        }
+        guard let surface = windows.values.first(where: { $0.instance == request.instance && $0.app.id == request.app }),
+              let process = NSRunningApplication(processIdentifier: surface.pid),
+              let launchDate = process.launchDate,
+              launchDate == processes[surface.pid]?.launchDate else { return false }
         return process.terminate()
     }
 
@@ -816,6 +849,7 @@ final class MacHostBackend {
             guard let self, !Task.isCancelled, !self.stopped, self.buttons == 0,
                   !HostLocalInput.isActive() else { return }
             self.savedHostCursor = nil
+            HostLocalInput.recordSynthetic(.mouseMoved)
             CGWarpMouseCursorPosition(target)
             CGAssociateMouseAndMouseCursorPosition(1)
         }
@@ -887,7 +921,10 @@ final class MacHostBackend {
            !(flags.contains(.maskCommand) && [UInt32(0x2b), 0x14, 0x0b].contains(key.usage)) {
             let event = CGEvent(keyboardEventSource: remoteEventSource, virtualKey: code, keyDown: key.pressed)
             event?.flags = flags
+            event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
             if process.isActive {
+                HostLocalInput.recordSynthetic(key.pressed ? .keyDown : .keyUp)
+                if !flags.isEmpty { HostLocalInput.recordSynthetic(.flagsChanged) }
                 event?.post(tap: .cghidEventTap)
             } else {
                 event?.postToPid(pid)
@@ -901,6 +938,7 @@ final class MacHostBackend {
             let dragging = buttons != 0 && buttons == point.buttons
             if buttonChanged || dragging {
                 captureHostCursorBeforeWarp()
+                HostLocalInput.recordSynthetic(.mouseMoved)
                 CGWarpMouseCursorPosition(pointer)
                 CGAssociateMouseAndMouseCursorPosition(1)
             }
@@ -908,12 +946,16 @@ final class MacHostBackend {
                 (UInt32(1), CGMouseButton.left, CGEventType.leftMouseDown, CGEventType.leftMouseUp),
                 (UInt32(2), .right, .rightMouseDown, .rightMouseUp)
             ] where (buttons ^ point.buttons) & bit != 0 {
-                let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: (point.buttons & bit != 0) ? down : up,
+                let mouseType = (point.buttons & bit != 0) ? down : up
+                let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: mouseType,
                                     mouseCursorPosition: pointer, mouseButton: button)
                 event?.flags = flags
+                event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
                 event?.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, point.clickCount ?? 1)))
                 event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(surface.window.windowID))
                 event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(surface.window.windowID))
+                HostLocalInput.recordSynthetic(mouseType)
+                if !flags.isEmpty { HostLocalInput.recordSynthetic(.flagsChanged) }
                 event?.post(tap: .cghidEventTap)
             }
             if buttons == point.buttons {
@@ -921,9 +963,11 @@ final class MacHostBackend {
                 let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: type, mouseCursorPosition: pointer,
                                     mouseButton: buttons & 2 != 0 ? .right : .left)
                 event?.flags = flags
+                event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
                 if dragging {
                     event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(surface.window.windowID))
                     event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(surface.window.windowID))
+                    HostLocalInput.recordSynthetic(type)
                     event?.post(tap: .cghidEventTap)
                 } else {
                     event?.postToPid(pid)
@@ -935,6 +979,7 @@ final class MacHostBackend {
             }
         } else if let scroll = input.event.scroll {
             captureHostCursorBeforeWarp()
+            HostLocalInput.recordSynthetic(.mouseMoved)
             CGWarpMouseCursorPosition(pointer)
             CGAssociateMouseAndMouseCursorPosition(1)
             let event = CGEvent(scrollWheelEvent2Source: remoteEventSource, units: .pixel, wheelCount: 2,
@@ -942,6 +987,9 @@ final class MacHostBackend {
                                 wheel2: Int32(max(-120, min(120, scroll.dx))), wheel3: 0)
             event?.location = pointer
             event?.flags = flags
+            event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+            HostLocalInput.recordSynthetic(.scrollWheel)
+            if !flags.isEmpty { HostLocalInput.recordSynthetic(.flagsChanged) }
             event?.post(tap: .cghidEventTap)
             scheduleHostCursorRestore()
         }

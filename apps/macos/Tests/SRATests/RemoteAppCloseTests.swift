@@ -10,8 +10,8 @@ final class RemoteAppCloseTests: XCTestCase {
         XCTAssertEqual(RemoteAppClose.choices(canQuit: true), [.keepRunning, .quit])
         XCTAssertEqual(RemoteAppClose.choices(canQuit: false), [.keepRunning])
         let alert = RemoteAppClose.alert(message: "Close", canQuit: true)
-        XCTAssertEqual(alert.buttons.map(\.keyEquivalent), ["\r", ""])
-        XCTAssertEqual(RemoteAppClose.alert(message: "Close", canQuit: false).buttons.count, 1)
+        XCTAssertEqual(alert.buttons.map(\.keyEquivalent), ["\r", "", "\u{1b}"])
+        XCTAssertEqual(RemoteAppClose.alert(message: "Close", canQuit: false).buttons.count, 2)
     }
 
     func testNoWindowChoicesRequireOwnership() {

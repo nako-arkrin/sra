@@ -394,7 +394,7 @@ async fn second_peer_needs_explicit_access_to_an_existing_remote_window() -> Res
             unreachable!()
         };
         assert_eq!(shared.window, original.window);
-        assert!(!shared.can_quit);
+        assert!(shared.can_quit);
         other.close();
         Ok(())
     })
@@ -879,8 +879,8 @@ async fn scenario() -> Result<()> {
     };
     assert_eq!(window.window.unwrap().value, existing);
     assert_ne!(existing, hidden);
-    assert!(!window.can_quit);
-    for (id, requested) in [(existing, false), (instance, true)] {
+    assert!(window.can_quit);
+    for (id, requested) in [(existing, true), (instance, true)] {
         let instance_id = Some(sra_protocol::AppInstanceId { value: id });
         restored
             .channels

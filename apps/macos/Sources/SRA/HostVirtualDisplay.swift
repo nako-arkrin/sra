@@ -130,7 +130,37 @@ final class HostVirtualDisplay {
                        y: display.minY + max(32, (display.height - window.height) / 2))
     }
 
-    private static func unmirrorAndPosition(id: CGDirectDisplayID, origin: CGPoint?) {
+    private static func selectActiveDisplayMode(id: CGDirectDisplayID, mode: DisplayMode) {
+        let wantW = Int(mode.width)
+        let wantH = Int(mode.height)
+        let wantPW = mode.hiDPI ? wantW * 2 : wantW
+        let wantPH = mode.hiDPI ? wantH * 2 : wantH
+        if let current = CGDisplayCopyDisplayMode(id),
+           current.width == wantW, current.height == wantH,
+           current.pixelWidth == wantPW, current.pixelHeight == wantPH {
+            return
+        }
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+        guard let allModes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] else { return }
+        let matched = allModes.first(where: {
+            $0.width == wantW && $0.height == wantH && $0.pixelWidth == wantPW && $0.pixelHeight == wantPH
+        }) ?? allModes.first(where: {
+            $0.width == wantW && $0.height == wantH && (mode.hiDPI ? $0.pixelWidth > $0.width : $0.pixelWidth == $0.width)
+        })
+        guard let matched else { return }
+        var configuration: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&configuration) == .success, let configuration else { return }
+        if CGConfigureDisplayWithDisplayMode(configuration, id, matched, nil) == .success {
+            if CGCompleteDisplayConfiguration(configuration, .forSession) != .success {
+                CGCancelDisplayConfiguration(configuration)
+            }
+        } else {
+            CGCancelDisplayConfiguration(configuration)
+        }
+    }
+
+    private static func unmirrorAndPosition(id: CGDirectDisplayID, origin: CGPoint?, mode: DisplayMode) {
+        selectActiveDisplayMode(id: id, mode: mode)
         let needsUnmirror = CGDisplayIsInMirrorSet(id) != 0
         let needsOrigin = origin.map { CGDisplayBounds(id).origin != $0 } ?? false
         guard needsUnmirror || needsOrigin else { return }
@@ -158,11 +188,22 @@ final class HostVirtualDisplay {
         let origin = extendedOrigin(existing: existing.prefix(Int(count)).map { CGDisplayBounds($0) })
         var id: CGDirectDisplayID = 0
         guard let display = SRACreateVirtualDisplayWithSize(&id, mode.width, mode.height, mode.hiDPI ? 1 : 0) else { return nil }
-        unmirrorAndPosition(id: id, origin: origin)
-        return Screen(bounds: { [display, id, origin, existing, main] in
+        final class ModeBox { var value: DisplayMode; init(_ value: DisplayMode) { self.value = value } }
+        let activeMode = ModeBox(mode)
+        unmirrorAndPosition(id: id, origin: origin, mode: activeMode.value)
+        return Screen(bounds: { [display, id, origin, existing, main, activeMode] in
             withExtendedLifetime(display) {
+                let target = activeMode.value
+                if let current = CGDisplayCopyDisplayMode(id) {
+                    let wantPW = target.hiDPI ? Int(target.width) * 2 : Int(target.width)
+                    let wantPH = target.hiDPI ? Int(target.height) * 2 : Int(target.height)
+                    if current.width != Int(target.width) || current.height != Int(target.height) ||
+                       current.pixelWidth != wantPW || current.pixelHeight != wantPH {
+                        selectActiveDisplayMode(id: id, mode: target)
+                    }
+                }
                 if CGDisplayIsInMirrorSet(id) != 0 {
-                    unmirrorAndPosition(id: id, origin: origin)
+                    unmirrorAndPosition(id: id, origin: origin, mode: target)
                 }
                 let bounds = CGDisplayBounds(id)
                 guard CGDisplayIsActive(id) != 0,
@@ -172,9 +213,10 @@ final class HostVirtualDisplay {
                       !existing.contains(main) || CGMainDisplayID() == main else { return nil }
                 return bounds
             }
-        }, updateMode: { [display, id, origin] next in
+        }, updateMode: { [display, id, origin, activeMode] next in
+            activeMode.value = next
             _ = SRAUpdateVirtualDisplaySize(display, next.width, next.height, next.hiDPI ? 1 : 0)
-            unmirrorAndPosition(id: id, origin: origin)
+            unmirrorAndPosition(id: id, origin: origin, mode: next)
         })
     }
 }

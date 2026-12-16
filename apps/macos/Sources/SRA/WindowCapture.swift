@@ -59,6 +59,7 @@ struct WindowCaptureSize: Equatable {
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
         if #available(macOS 14.2, *) { config.includeChildWindows = true }
+        if #available(macOS 15.0, *) { config.presenterOverlayPrivacyAlertSetting = .never }
         config.colorSpaceName = CGColorSpace.sRGB
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.minimumFrameInterval = CMTime(value: 16, timescale: 1_000)
