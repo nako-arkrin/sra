@@ -6,6 +6,7 @@ extension ConnectionRoute {
         case .lan: "Local Network"
         case .direct: "Direct Connection"
         case .tailscale: "Tailscale"
+        case .holePunch: "Auto Hole Punch"
         case .relay: "Self-Hosted Relay"
         }
     }
@@ -15,6 +16,7 @@ extension ConnectionRoute {
         case .lan: "wifi"
         case .direct: "arrow.left.arrow.right"
         case .tailscale: "network"
+        case .holePunch: "bolt.horizontal.circle"
         case .relay: "server.rack"
         }
     }
@@ -44,7 +46,7 @@ struct NetworkSettings: View {
                         Text(core.connected == nil ? "Not Connected" : "Unknown")
                     }
                 }
-                Text("SRA tries the local network first. Paired Macs can reconnect over Tailscale without a relay. Manual connections can also use a direct address or a configured relay.")
+                Text("SRA tries the local network first. Paired Macs can reconnect over Tailscale without a relay. When you connect across networks, paired Macs can automatically try a direct connection using UDP hole punching through the configured self-hosted relay. If that fails, the relay forwards the connection.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

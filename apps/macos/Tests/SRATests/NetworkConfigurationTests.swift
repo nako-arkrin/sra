@@ -4,6 +4,16 @@ import XCTest
 @testable import SRA
 
 final class NetworkConfigurationTests: XCTestCase {
+    func testHolePunchRouteIsRecognizedWithoutRememberingItsEndpoint() {
+        let route = ConnectionRoute(rawValue: "hole_punch")
+        XCTAssertEqual(route, .holePunch)
+        XCTAssertEqual(StageDiagnostics.Detail(sanitizing: route?.rawValue), .holePunch)
+        XCTAssertFalse(ConnectionRoute.holePunch.remembersEndpoint)
+        XCTAssertTrue(ConnectionRoute.direct.remembersEndpoint)
+        let endpoint = "192.0.2.20:4242"
+        XCTAssertNil(ConnectionRoute.confirmedDirectAddress(endpoint, lan: endpoint, via: route, tailscale: endpoint))
+    }
+
     func testOnlyAConnectionToTheEnteredAddressConfirmsIt() {
         let pending = "192.0.2.20:4242"
         XCTAssertEqual(ConnectionRoute.confirmedDirectAddress(pending, lan: nil, via: .direct), pending)

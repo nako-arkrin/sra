@@ -15,7 +15,7 @@ use sra_protocol::{
     WindowId, WindowRef,
 };
 use sra_relay::Relay;
-use sra_security::{DeviceId, Identity};
+use sra_security::{DeviceId, Direction, Identity};
 use sra_session::{
     Client, MAX_FILE_CHUNK, MAX_FILE_SIZE, NotPaired, PairingCode, RECONNECT_GRACE, Trust,
     sanitize_filename,
@@ -199,7 +199,13 @@ impl Node {
             show_code,
             resume,
             &self.capabilities(),
-            network::connect(&self.addresses, self.relay, &self.identity, self.host),
+            network::connect(
+                &self.addresses,
+                self.relay,
+                &self.identity,
+                self.host,
+                self.trust.knows_for(&self.host, Direction::Outbound),
+            ),
         )
         .await
     }
@@ -232,6 +238,7 @@ impl Node {
             };
             commands.set_connected(false);
             client.close();
+            path.drain_close().await;
             let Some(reason) = reason else {
                 break;
             };

@@ -3,6 +3,14 @@ import Foundation
 
 enum ConnectionRoute: String {
     case lan, direct, tailscale, relay
+    case holePunch = "hole_punch"
+
+    var remembersEndpoint: Bool {
+        switch self {
+        case .lan, .direct, .tailscale: true
+        case .holePunch, .relay: false
+        }
+    }
 
     static func confirmedDirectAddress(_ pending: String, lan: String?, via route: Self?, tailscale: String? = nil) -> String? {
         if route == .direct || (route == .lan && lan.flatMap(NetworkAddresses.numericEndpoint) == pending)
