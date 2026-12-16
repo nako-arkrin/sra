@@ -185,6 +185,12 @@ final class CoreSession: ObservableObject {
     private let name: String
     private let defaults: UserDefaults
     private let localTailscaleIPv4: () -> String?
+    private let presenceClient = TailscalePresenceClient()
+    private var presenceSharing = TailscalePresenceSharing()
+    private var presenceRefresh: Task<Void, Never>?
+    private var refreshingPeer: String?
+    private var presenceHosts: [String: TailscaleDiscoveredHost] = [:]
+    private var lanDevices: [String: RemoteDevice] = [:]
     private var summaryLatencyThrottle = LatencyThrottle()
     weak var model: AppModel?
     private var hostBackend: MacHostBackend?
@@ -255,7 +261,7 @@ final class CoreSession: ObservableObject {
     }
     private var manualConnection = false
     private var allowsPairing = false
-    private var pendingDirectAddress: (address: String, lan: String?, tailscale: String?, requiresEndpointMatch: Bool)?
+    private var pendingDirectAddress: (address: String, lan: String?, requiresEndpointMatch: Bool)?
     private var automaticTailscaleAttempt: String?
     private var resumableSessions: ResumableSessions {
         didSet {
@@ -427,6 +433,7 @@ final class CoreSession: ObservableObject {
                     guard !Task.isCancelled, let self else { return }
                     self.expirePairingPrompts()
                     self.pollTrust()
+                    if self.hostPort != nil { self.syncTailscalePresenceResponder() }
                 }
             }
         } catch {
@@ -489,6 +496,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func stopHost(_ handle: OpaquePointer) {
+        presenceSharing.stop()
         if let token = prompt?.hostToken { _ = sra_pair_approve(handle, token, false) }
         for token in promptQueue.compactMap(\.hostToken) { _ = sra_pair_approve(handle, token, false) }
         promptQueue.removeAll { $0.host }
@@ -534,12 +542,12 @@ final class CoreSession: ObservableObject {
         return sra_set_relay(handle, nil, nil) == 0
     }
 
-    func connectManually(to device: RemoteDevice, directAddress: String? = nil) {
+    func connectManually(to device: RemoteDevice, directAddress: String? = nil, allowsLocalNetwork: Bool = true) {
         guard connected == nil, connecting == nil, !disconnecting else {
             error = String(localized: "Disconnect from the current Mac before connecting to another.")
             return
         }
-        connect(device, manual: true, directAddress: directAddress)
+        connect(device, manual: true, directAddress: directAddress, allowsLocalNetwork: allowsLocalNetwork)
     }
 
     func connectManually(to id: String, directAddress: String?) {
@@ -1309,7 +1317,7 @@ final class CoreSession: ObservableObject {
     }
 
     func canRefreshConnection(to peer: String, allowsLocalNetwork: Bool = true) -> Bool {
-        guard let handle, role?.connects == true, !disconnecting, !reconnecting,
+        guard let handle, role?.connects == true, !disconnecting, !reconnecting, refreshingPeer == nil,
               sra_peer_is_trusted_for(handle, peer, false) else { return false }
         if connected == peer { return true }
         return connected == nil && connecting == nil && catalogRequests[peer] == nil
@@ -1318,8 +1326,20 @@ final class CoreSession: ObservableObject {
 
     func refreshConnection(to device: RemoteDevice, allowsLocalNetwork: Bool = true) {
         guard canRefreshConnection(to: device.id, allowsLocalNetwork: allowsLocalNetwork) else { return }
+        refreshTailscalePresence()
         if connected == device.id {
             requestCatalog()
+        } else if let refresh = presenceRefresh {
+            let generation = self.generation
+            refreshingPeer = device.id
+            Task { [weak self] in
+                await refresh.value
+                guard let self, self.generation == generation else { return }
+                self.refreshingPeer = nil
+                guard self.connected == nil,
+                      self.canRefreshConnection(to: device.id, allowsLocalNetwork: allowsLocalNetwork) else { return }
+                self.connect(device, manual: true, requirePaired: true, allowsLocalNetwork: allowsLocalNetwork)
+            }
         } else {
             connect(device, manual: true, requirePaired: true, allowsLocalNetwork: allowsLocalNetwork)
         }
@@ -1369,7 +1389,7 @@ final class CoreSession: ObservableObject {
               sra_peer_is_trusted_for(handle, peer, false) else { return false }
         let routes = networkAddresses(for: peer, manual: true, trustedOnly: true, directAddress: directAddress,
                                       reauthorize: true)
-        return routes.lan != nil || !routes.direct.isEmpty || relay != nil
+        return routes.hasPath(relay: relay)
     }
 
     func pairAgain(to device: RemoteDevice, directAddress: String? = nil) {
@@ -1382,19 +1402,21 @@ final class CoreSession: ObservableObject {
                                   reauthorize: Bool = false, allowsLocalNetwork: Bool = true) -> NetworkAddresses {
         let direct = directAddress ?? directAddresses[peer]
         let hasTailscale = { tailscaleAvailable ?? (self.localTailscaleIPv4() != nil) }
-        let tailscale = trustedOnly
-            ? tailscaleAddresses.endpoints[peer].flatMap { hasTailscale() ? $0 : nil }
-            : nil
+        let tailscale = hasTailscale()
+            ? tailscaleAddresses.candidates(for: peer, discovery: presenceHosts[peer], trusted: trustedOnly)
+            : (saved: nil, discovered: nil)
         let remembered = trustedOnly && (directAddress == nil || reauthorize)
             ? lastEndpoints[peer].flatMap { Tailscale.endpoint($0) == nil || hasTailscale() ? $0 : nil }
             : nil
         if reauthorize, let directAddress {
             let fallback = remembered == directAddress ? [] : remembered.map { [$0] } ?? []
             return NetworkAddresses(lan: addresses[peer], direct: [directAddress] + fallback,
-                                    tailscale: tailscale, allowsFallback: manual, allowsLocalNetwork: allowsLocalNetwork)
+                                    tailscale: tailscale.saved, discoveredTailscale: tailscale.discovered,
+                                    allowsFallback: manual, allowsLocalNetwork: allowsLocalNetwork)
         }
         return NetworkAddresses(lan: addresses[peer], direct: direct.map { [$0] } ?? [],
-                                tailscale: tailscale, allowsFallback: manual, remembered: remembered,
+                                tailscale: tailscale.saved, discoveredTailscale: tailscale.discovered,
+                                allowsFallback: manual, remembered: remembered,
                                 allowsLocalNetwork: allowsLocalNetwork)
     }
 
@@ -1416,7 +1438,7 @@ final class CoreSession: ObservableObject {
             return
         }
         let session = trustedOnly ? resumableSessions.session(for: device.id) : nil
-        let automaticRemembered = !manual && (routes.tailscale != nil || !routes.direct.isEmpty)
+        let automaticRemembered = !manual && (routes.tailscale != nil || routes.discoveredTailscale != nil || !routes.direct.isEmpty)
         let result = sra_start_client_network_resume(handle, device.id, json, trustedOnly, session)
         StageDiagnostics.record(.client, .connectAttempt, manual ? .manual : .automatic, code: Int(result))
         if result == 0 {
@@ -1426,7 +1448,7 @@ final class CoreSession: ObservableObject {
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
             allowsPairing = !trustedOnly
-            pendingDirectAddress = directAddress.map { ($0, routes.lan, routes.tailscale, reauthorize && routes.direct.count > 1) }
+            pendingDirectAddress = directAddress.map { ($0, routes.lan, reauthorize && routes.direct.count > 1) }
             names[device.id] = device.name
             defaults.set(names, forKey: "pairedDeviceNames")
         } else {
@@ -1444,6 +1466,79 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    private func syncTailscalePresenceResponder() {
+        let id = deviceID
+        let name = self.name
+        presenceSharing.sync(localIP: localTailscaleIPv4(), hostPort: hostPort) { ip, port in
+            guard let id else { return nil }
+            return TailscalePresenceResponder(localIP: ip, id: id, name: name, quicPort: port)
+        }
+    }
+
+    private func publishDiscoveredHosts() {
+        let discovered = lanDevices.merging(presenceHosts.mapValues { RemoteDevice(id: $0.id, name: $0.name) }) {
+            lan, _ in lan
+        }
+        if Set(devices.map(\.id)) != Set(discovered.keys) {
+            StageDiagnostics.record(.client, .discovered, count: discovered.count)
+        }
+        devices = discovered.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func refreshTailscalePresence() {
+        guard presenceRefresh == nil else { return }
+        guard let ownID = deviceID, let ip = localTailscaleIPv4(), Tailscale.isIPv4(ip) else {
+            applyTailscalePresence([:])
+            return
+        }
+        let generation = self.generation
+        let client = presenceClient
+        presenceRefresh = Task { [weak self] in
+            let hosts = await client.discover(localIP: ip, ownID: ownID)
+            guard let self, self.generation == generation else { return }
+            self.presenceRefresh = nil
+            var discovered: [String: TailscaleDiscoveredHost] = [:]
+            if self.localTailscaleIPv4() == ip {
+                for host in hosts.sorted(by: { $0.endpoint < $1.endpoint }) where discovered[host.id] == nil {
+                    discovered[host.id] = host
+                }
+            }
+            self.applyTailscalePresence(discovered)
+            self.publishDiscoveredHosts()
+        }
+    }
+
+    private func applyTailscalePresence(_ discovered: [String: TailscaleDiscoveredHost]) {
+        if let peer = connected ?? connecting, let handle {
+            if let endpoint = discovered[peer]?.endpoint {
+                _ = sra_update_client_tailscale(handle, peer, endpoint)
+            } else {
+                _ = sra_update_client_tailscale(handle, peer, nil)
+            }
+        }
+        presenceHosts = discovered
+    }
+
+    private func connectAutomatically(tailscaleAvailable: Bool) {
+        guard connected == nil, connecting == nil, !disconnecting, refreshingPeer == nil else { return }
+        let nearby = devices.filter { catalogRequests[$0.id] == nil }
+        let nearbyIDs = Set(nearby.map(\.id))
+        let remembered = paired.filter {
+            !nearbyIDs.contains($0.id) && catalogRequests[$0.id] == nil
+                && networkAddresses(for: $0.id, manual: false, trustedOnly: true,
+                                    tailscaleAvailable: tailscaleAvailable).hasPath(relay: nil)
+        }
+        if let known = automaticHosts.nextHost(in: nearby, trusted: trust?.trustedIDs(for: .outbound) ?? [],
+                                               remembered: remembered,
+                                               preferred: lastDisconnectedHost.flatMap {
+                                                   let knownEndpoint = lastEndpoints[$0] != nil
+                                                       || (tailscaleAvailable && tailscaleAddresses.endpoints[$0] != nil)
+                                                   return knownEndpoint ? $0 : nil
+                                               }) {
+            connect(known, manual: false, tailscaleAvailable: tailscaleAvailable)
+        }
+    }
+
     private func event(_ raw: Data, generation: UUID) {
         guard generation == self.generation, let handle,
               let envelope = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
@@ -1457,6 +1552,7 @@ final class CoreSession: ObservableObject {
             hosting = true
             hostPort = (payload["port"] as? NSNumber)?.uint16Value
             if let hostPort { defaults.set(Int(hostPort), forKey: "lastHostUDPPort") }
+            syncTailscalePresenceResponder()
         case "host_peer":
             guard let peer = payload["peer"] as? String, let connected = payload["connected"] as? Bool else { return }
             StageDiagnostics.record(.host, connected ? .peerConnected : .peerDisconnected)
@@ -1472,41 +1568,23 @@ final class CoreSession: ObservableObject {
                   let address = payload["address"] as? String, !address.contains("[") else { return }
             found[id] = (RemoteDevice(id: id, name: name), address)
         case "discovery_ended":
-            if Set(devices.map(\.id)) != Set(found.keys) {
-                StageDiagnostics.record(.client, .discovered, count: found.count)
-            }
-            devices = found.values.map(\.0).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            lanDevices = found.mapValues(\.0)
             addresses = found.mapValues(\.1)
             found = [:]
+            refreshTailscalePresence()
+            publishDiscoveredHosts()
             for peer in library.availablePeers where addresses[peer] == nil && peer != connected {
                 library.markUnavailable(peer)
                 catalogRefresh.removeValue(forKey: peer)
             }
-            if connected == nil && connecting == nil && !disconnecting {
-                let tailscaleAvailable = (!tailscaleAddresses.endpoints.isEmpty || lastEndpoints.values.contains {
-                    Tailscale.endpoint($0) != nil
-                }) && localTailscaleIPv4() != nil
-                let nearby = devices.filter { catalogRequests[$0.id] == nil }
-                let remembered = paired.filter {
-                    addresses[$0.id] == nil && catalogRequests[$0.id] == nil
-                        && networkAddresses(for: $0.id, manual: false, trustedOnly: true,
-                                            tailscaleAvailable: tailscaleAvailable).hasPath(relay: nil)
-                }
-                if let known = automaticHosts.nextHost(in: nearby, trusted: trust?.trustedIDs(for: .outbound) ?? [],
-                                                       remembered: remembered,
-                                                       preferred: lastDisconnectedHost.flatMap {
-                                                           let knownEndpoint = lastEndpoints[$0] != nil
-                                                               || (tailscaleAvailable && tailscaleAddresses.endpoints[$0] != nil)
-                                                           return knownEndpoint ? $0 : nil
-                                                       }) {
-                    connect(known, manual: false, tailscaleAvailable: tailscaleAvailable)
-                }
-            }
             requestCatalog()
-            refreshLibrary()
-            Task { [weak self] in
+            Task { [weak self, refresh = presenceRefresh] in
+                await refresh?.value
+                guard let self, self.generation == generation else { return }
+                self.connectAutomatically(tailscaleAvailable: refresh != nil && self.localTailscaleIPv4() != nil)
+                self.refreshLibrary()
                 try? await Task.sleep(for: .seconds(1))
-                guard let self, self.generation == generation, let handle = self.handle else { return }
+                guard self.generation == generation, let handle = self.handle else { return }
                 _ = sra_discover(handle, 1_500)
             }
         case "pairing":
@@ -1554,15 +1632,20 @@ final class CoreSession: ObservableObject {
             StageDiagnostics.record(.client, .handshake, resumed ? .resumed : .fresh)
             connectionRoute = route
             if let connected {
+                let endpoint = payload["endpoint"] as? String
                 if route?.remembersEndpoint == true {
                     rememberEndpoint(payload, for: connected)
+                }
+                if route == .tailscale, payload["peer"] as? String == connected,
+                   sra_peer_is_trusted_for(handle, connected, false) {
+                    tailscaleAddresses.record(endpoint, for: connected, trusted: true)
                 }
                 automaticHosts.manualHosts.remove(connected)
                 resumableSessions.record(payload["session"] as? String, for: connected)
                 if let pending = pendingDirectAddress,
-                   !pending.requiresEndpointMatch || payload["endpoint"] as? String == pending.address,
+                   !pending.requiresEndpointMatch || endpoint == pending.address,
                    let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pending.address, lan: pending.lan,
-                                                                                via: route, tailscale: pending.tailscale) {
+                                                                                via: route, tailscale: endpoint) {
                     directAddresses[connected] = confirmedAddress
                     defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
                 }
@@ -1659,6 +1742,7 @@ final class CoreSession: ObservableObject {
             connected = nil
             connectionRoute = nil
             reconnecting = true
+            refreshTailscalePresence()
         case "reconnect_attempt":
             StageDiagnostics.record(.client, .reconnectAttempt, count: payload["count"] as? Int)
         case "disconnected":
@@ -1784,6 +1868,12 @@ final class CoreSession: ObservableObject {
 
     private func stop() {
         timer?.cancel()
+        presenceSharing.stop()
+        presenceRefresh?.cancel()
+        presenceRefresh = nil
+        refreshingPeer = nil
+        presenceHosts = [:]
+        lanDevices = [:]
         closeRemoteWindows()
         hostBackend?.stop()
         trust?.stopSaving()

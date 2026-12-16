@@ -26,7 +26,11 @@ SRA 在 Finder 和 Dock 使用新的蓝色双窗口应用图标。远程代理�
 
 ### 本轮整合实验包
 
-已配对的 Mac 在「跨网络连接」或「刷新连接」时，会先尝试可用的本地网络、直连地址和 Tailscale。两端若配置了同一台支持打洞的自建 `sra-relay`，SRA 会尝试 UDP 打洞直连；失败则由中继转发。可在「设置 → 网络」查看当前连接方式。打洞不会更改分方向授权，也不会把临时地址保存为下次的直连地址。
+若两台 Mac 已通过 Tailscale 互通，无需自建中继：被控 Mac 开始共享后，才会在自己的 Tailscale IPv4 地址上响应发现请求（UDP 42420），停止共享即停止响应。客户端只向 Tailscale 列出的在线 IPv4 节点发送查询，不扫描网段、端口或局域网。自愿发布的主机出现在「附近的 Mac」列表中，Bonjour 发现仍保留；首次配对仍由被控端核对六位码并批准，两个方向分别授权。如果发现端口被占用，共享仍会启动，但该主机不会通过 Tailscale 自动发布。
+
+主控 Mac 需运行已登录并连接的 Tailscale，且能执行 `tailscale status --json`，输出含在线节点及其 Tailscale IPv4 的 `Peer` 数据。SRA 不检查固定的 Tailscale 版本号；建议使用当前受支持的 [macOS 版本（优先官方独立安装版）](https://tailscale.com/kb/1065/macos-variants)。SRA 依次查找 `/Applications/Tailscale.app/Contents/MacOS/Tailscale`、`/opt/homebrew/bin/tailscale` 和 `/usr/local/bin/tailscale`。App 内置 CLI 可用时，无需另装命令行工具；可在主控 Mac 本机运行 `TAILSCALE_BE_CLI=1 /Applications/Tailscale.app/Contents/MacOS/Tailscale status --json` 检查（输出含设备信息，请勿对外分享）。被控 Mac 只需有可用的 Tailscale IPv4，无须安装 CLI；共享后才连接 Tailscale 也会开始响应。Tailnet 策略需已允许主控访问被控端的 UDP 42420 和当前 QUIC 端口。
+
+发现回复只提供临时试连地址，不会覆盖已保存的地址。主机的 QUIC 端口变化后，自动重连或点「刷新连接」可尝试新端口，不必手动输入。SRA 并行尝试可用的本地网络、直连和 Tailscale 地址，采用最先通过预期主机身份验证的连接；通过已认证的连接才更新保存的 Tailscale 地址。若直连失败且两端配置了同一台支持打洞的自建 `sra-relay`，则先尝试 UDP 打洞，再回退到中继转发。可在「设置 → 网络」查看当前连接方式。打洞不会把临时地址保存为下次的直连地址。
 
 **配套自建 `sra-relay` 与旧中继兼容说明：**
 - **获取与构建**：Apple Silicon Mac 可解压配套的 `SRA-Relay-macOS-arm64.zip`。其他平台请取得与此实验包对应的实验分支修订版，执行 `cargo build --locked --release -p sra-relay`（产物位于 `target/release/sra-relay`）。
