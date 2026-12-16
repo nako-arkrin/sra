@@ -9,7 +9,8 @@ use sra_input::InputState;
 use sra_platform_api::{
     AppDiscovery, AppLauncher, AudioCapture, CaptureUpdate, ClipboardProvider, FileHandler,
     IncomingFile, InputInjector, InputTargetUnavailable, LaunchResult, LocalInputActive,
-    ManagedWindow, PermissionManager, ScreenRecordingDenied, WindowCapture, WindowManager,
+    ManagedWindow, PermissionManager, ScreenRecordingDenied, VirtualDisplayUnavailable,
+    WindowCapture, WindowManager,
 };
 use sra_protocol::{
     AUDIO_PCM_BYTES, App, AppId, Capability, ClipboardSync, InputEvent, VideoCodec, VideoFrame,
@@ -220,10 +221,7 @@ impl AppLauncher for NativePlatform {
                 "peer": hex::encode(peer),
             }),
         )?;
-        if bytes == br#""screen_recording_denied""# {
-            return Err(ScreenRecordingDenied.into());
-        }
-        Ok(serde_json::from_slice(&bytes)?)
+        translate_launch_response(&bytes)
     }
 
     fn activate(&self, instance: u64) -> Result<()> {
@@ -353,12 +351,21 @@ impl FileHandler for NativePlatform {
                 "peer": hex::encode(peer),
             }),
         )?;
-        if bytes == br#""screen_recording_denied""# {
-            return Err(ScreenRecordingDenied.into());
-        }
-        Ok(serde_json::from_slice(&bytes)?)
+        translate_launch_response(&bytes)
     }
 }
+
+fn translate_launch_response(bytes: &[u8]) -> Result<LaunchResult> {
+    match bytes {
+        br#""screen_recording_denied""# => Err(ScreenRecordingDenied.into()),
+        br#""virtual_display_unavailable""# => Err(VirtualDisplayUnavailable::Creation.into()),
+        br#""virtual_display_accessibility_denied""# => {
+            Err(VirtualDisplayUnavailable::Accessibility.into())
+        }
+        _ => Ok(serde_json::from_slice(bytes)?),
+    }
+}
+
 impl PermissionManager for NativePlatform {
     fn capabilities(&self) -> Vec<Capability> {
         self.json("capabilities", &()).unwrap_or_default()
@@ -376,6 +383,29 @@ impl PermissionManager for NativePlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_virtual_display_launch_rejections() {
+        for (response, reason) in [
+            (
+                br#""virtual_display_unavailable""#.as_slice(),
+                "virtual_display_unavailable",
+            ),
+            (
+                br#""virtual_display_accessibility_denied""#.as_slice(),
+                "virtual_display_accessibility_denied",
+            ),
+        ] {
+            let error = translate_launch_response(response).unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<VirtualDisplayUnavailable>()
+                    .unwrap()
+                    .reason(),
+                reason
+            );
+        }
+    }
 
     #[test]
     fn preserves_only_known_input_rejection_categories() {

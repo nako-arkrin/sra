@@ -830,6 +830,8 @@ final class CoreSession: ObservableObject {
             return String(localized: "That application is no longer shared by the Host.")
         case "screen_recording_denied":
             return String(localized: "Host has not authorized Screen Recording.")
+        case "virtual_display_unavailable", "virtual_display_accessibility_denied":
+            return windowRejection(reason)
         case "transfer_queue_full":
             return String(localized: "Too many files were queued at once. Send fewer files at a time and try again.")
         default:
@@ -948,6 +950,8 @@ final class CoreSession: ObservableObject {
                 StageDiagnostics.record(.client, .launchResult, .failed)
             case "screen_recording_denied":
                 StageDiagnostics.record(.client, .launchResult, .permission)
+            case "virtual_display_unavailable", "virtual_display_accessibility_denied":
+                StageDiagnostics.record(.client, .launchResult, .virtual_display)
             case "local_input_active", "input_target_unavailable":
                 StageDiagnostics.record(.client, .inputRejected, .init(sanitizing: reason))
             case let reason where reason.hasPrefix("input_target_unavailable:"):
@@ -972,6 +976,10 @@ final class CoreSession: ObservableObject {
     static func windowRejection(_ reason: String, bundle: Bundle = .main) -> String {
         switch reason {
         case "screen_recording_denied": return String(localized: "Host has not authorized Screen Recording.", bundle: bundle)
+        case "virtual_display_unavailable":
+            return String(localized: "The Host could not create an independent virtual display. The app was not opened on a physical display.", bundle: bundle)
+        case "virtual_display_accessibility_denied":
+            return String(localized: "The Host has not authorized Accessibility to place windows on the virtual display. The app was not opened on a physical display.", bundle: bundle)
         case "input_target_unavailable":
             return String(localized: "Input was not sent because the Host could not verify the target window.", bundle: bundle)
         case "input_target_unavailable:no_ax_window":

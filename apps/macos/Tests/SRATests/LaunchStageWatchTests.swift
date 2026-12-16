@@ -50,6 +50,17 @@ final class LaunchStageWatchTests: XCTestCase {
     }
 
     @MainActor
+    func testChineseVirtualDisplayLaunchRejections() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let bundle = try XCTUnwrap(Bundle(url: root.appendingPathComponent("Resources/zh-Hans.lproj")))
+        XCTAssertEqual(CoreSession.windowRejection("virtual_display_unavailable", bundle: bundle),
+                       "主机无法创建独立虚拟显示器，应用未在实体显示器上打开。")
+        XCTAssertEqual(CoreSession.windowRejection("virtual_display_accessibility_denied", bundle: bundle),
+                       "主机未授权辅助功能，无法将窗口放到虚拟显示器上；应用未在实体显示器上打开。")
+    }
+
+    @MainActor
     func testWaitingReconnectAndTimeoutNeverReplayInteraction() throws {
         let surface = RemoteSurface(window: .init(value: (10 << 32) | 7), app: nil,
                                     title: "Test", bounds: .init(width: 400, height: 300))
