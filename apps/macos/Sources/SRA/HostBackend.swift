@@ -9,6 +9,10 @@ enum HostLocalInput {
     static let syntheticTag: Int64 = 0x5352_4149 // "SRAI"
     private static let lock = NSLock()
     private static var lastSynthetic: [CGEventType: CFAbsoluteTime] = [:]
+    private static var lastPhysicalAt: CFAbsoluteTime = 0
+    private static var monitorTap: CFMachPort?
+    private static var monitorSource: CFRunLoopSource?
+    private static var monitorActive = false
 
     static let eventTypes: [CGEventType] = [
         .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
@@ -17,12 +21,64 @@ enum HostLocalInput {
         .otherMouseDown, .otherMouseUp, .otherMouseDragged,
     ]
 
+    @MainActor
+    static func startMonitoring() {
+        guard !monitorActive, AXIsProcessTrusted() else { return }
+        var mask: CGEventMask = 0
+        for type in eventTypes { mask |= (1 << type.rawValue) }
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: { _, type, event, _ in
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let activeTap = HostLocalInput.lock.withLock({ HostLocalInput.monitorTap }) {
+                        CGEvent.tapEnable(tap: activeTap, enable: true)
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
+                if event.getIntegerValueField(.eventSourceUserData) != HostLocalInput.syntheticTag {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    HostLocalInput.lock.withLock { HostLocalInput.lastPhysicalAt = now }
+                }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: nil
+        ) else { return }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        lock.withLock {
+            monitorTap = tap
+            monitorSource = source
+            monitorActive = true
+        }
+    }
+
+    @MainActor
+    static func stopMonitoring() {
+        let (tap, source): (CFMachPort?, CFRunLoopSource?) = lock.withLock {
+            defer {
+                monitorTap = nil
+                monitorSource = nil
+                monitorActive = false
+            }
+            return (monitorTap, monitorSource)
+        }
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+    }
+
     static func recordSynthetic(_ type: CGEventType, at now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
         lock.withLock { lastSynthetic[type] = now }
     }
 
     static func resetSynthetic() {
-        lock.withLock { lastSynthetic.removeAll() }
+        lock.withLock {
+            lastSynthetic.removeAll()
+            lastPhysicalAt = 0
+        }
     }
 
     static func isExplainedBySynthetic(type: CGEventType, age: TimeInterval,
@@ -34,12 +90,19 @@ enum HostLocalInput {
         return abs(age - elapsed) < 0.25 || (elapsed < 0.15 && age < 0.25)
     }
 
-    static func isActive(secondsSince: (CGEventSourceStateID, CGEventType) -> TimeInterval = {
-        CGEventSource.secondsSinceLastEventType($0, eventType: $1)
-    }) -> Bool {
+    static func isActive(secondsSince: ((CGEventSourceStateID, CGEventType) -> TimeInterval)? = nil) -> Bool {
         let now = CFAbsoluteTimeGetCurrent()
+        if secondsSince == nil {
+            let (usingMonitor, lastPhysical): (Bool, CFAbsoluteTime) = lock.withLock {
+                (monitorActive, lastPhysicalAt)
+            }
+            if usingMonitor {
+                return lastPhysical > 0 && (now - lastPhysical) < 3
+            }
+        }
+        let query = secondsSince ?? { CGEventSource.secondsSinceLastEventType($0, eventType: $1) }
         return eventTypes.contains { type in
-            let age = secondsSince(.hidSystemState, type)
+            let age = query(.hidSystemState, type)
             guard age < 3 else { return false }
             return !isExplainedBySynthetic(type: type, age: age, now: now)
         }
@@ -174,7 +237,9 @@ final class MacHostBackend {
         case "audio": return audioBlocks(body)
         case "remote_input_allowed":
             return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
-        case "local_input_active": return Data((HostLocalInput.isActive() ? "true" : "false").utf8)
+        case "local_input_active":
+            HostLocalInput.startMonitoring()
+            return Data((HostLocalInput.isActive() ? "true" : "false").utf8)
         case "windows": return await listWindows()
         case "window_stage":
             if let stage = try? JSONDecoder().decode(WindowStage.self, from: body),
@@ -241,6 +306,7 @@ final class MacHostBackend {
 
     func stop() {
         stopped = true
+        HostLocalInput.stopMonitoring()
         stopAudio()
         windowCaptures.retain(windows: [])
         releaseInput()
@@ -870,6 +936,7 @@ final class MacHostBackend {
         let pid = surface.pid
         let app = AXUIElementCreateApplication(pid)
         let localActivity = Data(#""local_input_active""#.utf8)
+        HostLocalInput.startMonitoring()
         guard !HostLocalInput.isActive() else { return localActivity }
         func unresolved(_ reason: String) -> Data {
             StageDiagnostics.record(.host, .inputRejected, .init(sanitizing: reason), window: surface.id)
@@ -1190,18 +1257,43 @@ final class MacHostBackend {
         }
     }
 
+    private func hasOpenFloatingChild(pid: pid_t) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        return list.contains { info in
+            guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid else { return false }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer > 0 && layer <= 1000 else { return false }
+            if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0.01 { return false }
+            guard let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: dict) else { return false }
+            return rect.width >= 42 && rect.height >= 22
+        }
+    }
+
     private func isFocused(_ target: AXUIElement, in app: AXUIElement, pid: pid_t? = nil) -> Bool {
         var focused: CFTypeRef?
         if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
            let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
-            return CFEqual(focused, target)
+            if CFEqual(focused, target) { return true }
+            if let pid, NSRunningApplication(processIdentifier: pid)?.isActive == true {
+                var main: CFTypeRef?
+                if AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &main) == .success,
+                   let main, CFGetTypeID(main) == AXUIElementGetTypeID(), CFEqual(main, target) {
+                    return true
+                }
+                if hasOpenFloatingChild(pid: pid) { return true }
+            }
+            return false
         }
         if let pid, NSRunningApplication(processIdentifier: pid)?.isActive == true {
             var main: CFTypeRef?
             if AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &main) == .success,
-               let main, CFGetTypeID(main) == AXUIElementGetTypeID() {
-                return CFEqual(main, target)
+               let main, CFGetTypeID(main) == AXUIElementGetTypeID(), CFEqual(main, target) {
+                return true
             }
+            if hasOpenFloatingChild(pid: pid) { return true }
         }
         return false
     }

@@ -139,6 +139,11 @@ struct RemoteSurface: Codable, Identifiable {
     var instance: WireID<UInt64>? = nil
     var canQuit: Bool? = nil
     var id: UInt64 { window.value }
+
+    enum CodingKeys: String, CodingKey {
+        case window, app, title, bounds, instance
+        case canQuit = "can_quit"
+    }
 }
 
 struct DetachedProxyWindows {
