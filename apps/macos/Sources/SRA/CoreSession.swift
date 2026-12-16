@@ -1258,7 +1258,7 @@ final class CoreSession: ObservableObject {
             if let request = message.requestID { command["request_id"] = request }
             sendRemoteCommand(command)
         case .close:
-            if reconnecting {
+            if reconnecting || windowSurfaces[message.id]?.parent != nil {
                 detachProxy(message.id)
                 return
             }

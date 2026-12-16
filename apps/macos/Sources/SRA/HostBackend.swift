@@ -677,6 +677,31 @@ final class MacHostBackend {
                 ]
             ]])
         }
+        // Stream floating popovers / menus / sheets of already-shared layer-0 windows as independent child streams
+        // so `includeChildWindows = false` removes macOS's system sharing pill while keeping popovers interactive.
+        let parentsByPID = Dictionary(grouping: next.values, by: \.pid)
+        for window in content.windows {
+            guard window.windowLayer > 0, window.windowLayer <= 105, window.isOnScreen,
+                  let owner = window.owningApplication,
+                  let parents = parentsByPID[owner.processID], !parents.isEmpty else { continue }
+            let rect = window.frame
+            if window.windowLayer >= 100 {
+                guard rect.width >= 42, rect.height >= 22 else { continue }
+            } else {
+                guard rect.width >= 84, rect.height >= 48 else { continue }
+            }
+            let parent = parents.first(where: { $0.window.frame.intersects(rect) }) ?? parents[0]
+            guard let id = Self.windowID(window.windowID, instance: parent.instance),
+                  next[id] == nil else { continue }
+            let surface = Surface(id: id, instance: parent.instance, app: parent.app, pid: owner.processID, window: window)
+            next[id] = surface
+            catalogEntries.append(["app": ["value": parent.app.id], "window": [
+                "window": ["value": id], "instance": ["value": parent.instance], "parent": ["value": parent.id],
+                "title": window.title ?? parent.app.name, "bounds": [
+                    "x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)
+                ]
+            ]])
+        }
         if !report.isEmpty {
             let seen = Set(content.windows.map(\.windowID))
             let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -947,41 +972,54 @@ final class MacHostBackend {
             guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved("menu_recheck") }
         }
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
-        guard let target = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved("no_ax_window") }
-        let sameTarget = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID &&
-            inputTarget?.launchDate == launchDate && inputWindow.map { CFEqual($0, target) } == true
-        if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved("held_input") }
-        if !isFocused(target, in: app, pid: pid) {
-            guard buttons == 0, keys.isEmpty else { return unresolved("held_input") }
-            let previous = sameTarget ? buttons : 0
-            guard Self.canRaiseForInput(input.event, previousButtons: previous) else {
-                return hover ? Data() : unresolved("not_focused")
+        let isFloatingChild = surface.window.windowLayer > 0
+        let target: AXUIElement?
+        if isFloatingChild {
+            target = accessibilityWindow(surface, in: app)
+            if !process.isActive {
+                Self.activateProcess(pid, windowID: surface.window.windowID)
             }
-            guard !HostLocalInput.isActive() else { return localActivity }
-            guard await focusSurface(surface, target: target, in: app, process: process) else {
-                return HostLocalInput.isActive() ? localActivity : unresolved("focus_not_confirmed")
+        } else {
+            guard let resolvedTarget = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved("no_ax_window") }
+            target = resolvedTarget
+            let sameTarget = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID &&
+                inputTarget?.launchDate == launchDate && inputWindow.map { CFEqual($0, resolvedTarget) } == true
+            if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved("held_input") }
+            if !isFocused(resolvedTarget, in: app, pid: pid) {
+                guard buttons == 0, keys.isEmpty else { return unresolved("held_input") }
+                let previous = sameTarget ? buttons : 0
+                guard Self.canRaiseForInput(input.event, previousButtons: previous) else {
+                    return hover ? Data() : unresolved("not_focused")
+                }
+                guard !HostLocalInput.isActive() else { return localActivity }
+                guard await focusSurface(surface, target: resolvedTarget, in: app, process: process) else {
+                    return HostLocalInput.isActive() ? localActivity : unresolved("focus_not_confirmed")
+                }
+                guard !stopped, windows[input.window.value]?.instance == surface.instance else { return Data() }
             }
-            guard !stopped, windows[input.window.value]?.instance == surface.instance else { return Data() }
+            if !sameTarget {
+                releaseInput()
+                inputTarget = (pid, surface.window.windowID, launchDate, surface.window.frame)
+                inputWindow = resolvedTarget
+            }
+            guard isFocused(resolvedTarget, in: app, pid: pid) else { return unresolved("not_focused") }
         }
-        if !sameTarget {
-            releaseInput()
-            inputTarget = (pid, surface.window.windowID, launchDate, surface.window.frame)
-            inputWindow = target
-        }
-        guard isFocused(target, in: app, pid: pid) else { return unresolved("not_focused") }
         guard !HostLocalInput.isActive() else { return localActivity }
         let flags = RemoteInput.flags(input.modifiers)
         if let text = input.event.textInsert?.text ?? input.event.text {
-            guard let peer, canLaunch(surface.app.id, for: peer),
-                  editableSelection(in: app, target: target) != nil,
-                  isFocused(target, in: app), canLaunch(surface.app.id, for: peer) else { return unresolved("text_recheck") }
+            guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved("text_recheck") }
+            if let target {
+                guard editableSelection(in: app, target: target) != nil,
+                      isFocused(target, in: app, pid: pid), canLaunch(surface.app.id, for: peer) else { return unresolved("text_recheck") }
+            }
             guard !HostLocalInput.isActive() else { return localActivity }
             Self.postText(text, keyCode: input.event.textInsert?.macKeyCode, source: remoteEventSource, pid: pid)
         } else if let action = menuAction {
             guard let peer, canLaunch(surface.app.id, for: peer),
                   let item = menuTree(in: app).actions[action],
                   axAttribute(item, kAXEnabledAttribute) as? Bool == true,
-                  isFocused(target, in: app), canLaunch(surface.app.id, for: peer) else { return unresolved("menu_recheck") }
+                  target.map({ isFocused($0, in: app, pid: pid) }) ?? process.isActive,
+                  canLaunch(surface.app.id, for: peer) else { return unresolved("menu_recheck") }
             guard !HostLocalInput.isActive() else { return localActivity }
             guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { return unresolved("menu_recheck") }
         } else if let key = input.event.key, let code = RemoteInput.keyCode(for: key.usage),
@@ -998,7 +1036,7 @@ final class MacHostBackend {
             }
             if key.pressed { keys.insert(code) } else { keys.remove(code) }
         } else if let point = input.event.pointer {
-            let frame = accessibilityBounds(target) ?? surface.window.frame
+            let frame = target.flatMap(accessibilityBounds) ?? surface.window.frame
             pointer = CGPoint(x: frame.minX + max(0, min(0.999, point.x)) * frame.width,
                               y: frame.minY + max(0, min(0.999, point.y)) * frame.height)
             let buttonChanged = buttons != point.buttons

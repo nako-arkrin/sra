@@ -309,8 +309,17 @@ enum RemoteProxyHelper {
                     channel.send(.init(kind: .focus, id: surface.id))
                 }
                 windows[surface.id] = window
-                window.showWindow(nil)
-                window.window?.makeKeyAndOrderFront(nil)
+                if let parentID = surface.parent?.value, let parentWindow = windows[parentID] {
+                    window.positionRelative(to: parentWindow)
+                    if let childNSWindow = window.window {
+                        parentWindow.window?.addChildWindow(childNSWindow, ordered: .above)
+                    }
+                    window.showWindow(nil)
+                    window.window?.makeKeyAndOrderFront(nil)
+                } else {
+                    window.showWindow(nil)
+                    window.window?.makeKeyAndOrderFront(nil)
+                }
                 NSRunningApplication.current.activate(options: .activateAllWindows)
                 app.activate()
             case .close:
@@ -319,6 +328,9 @@ enum RemoteProxyHelper {
                 if keyID == message.id {
                     keyID = nil
                     menu.update(window: nil, items: [])
+                }
+                if let child = window?.window {
+                    child.parent?.removeChildWindow(child)
                 }
                 window?.didClose = nil
                 window?.close()

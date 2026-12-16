@@ -131,19 +131,30 @@ struct RemoteFileDrop: Codable, Equatable {
 }
 
 struct RemoteSurface: Codable, Identifiable {
-    struct Bounds: Codable { let width: Int; let height: Int }
+    struct Bounds: Codable {
+        var x: Int? = nil
+        var y: Int? = nil
+        let width: Int
+        let height: Int
+    }
     let window: WireID<UInt64>
     let app: WireID<String>?
     let title: String
     var bounds: Bounds?
     var instance: WireID<UInt64>? = nil
+    var parent: WireID<UInt64>? = nil
     var canQuit: Bool? = nil
     var id: UInt64 { window.value }
 
     enum CodingKeys: String, CodingKey {
-        case window, app, title, bounds, instance
+        case window, app, title, bounds, instance, parent
         case canQuit = "can_quit"
     }
+}
+
+private final class FloatingPopoverWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
 }
 
 struct DetachedProxyWindows {
@@ -183,7 +194,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     private let canvas: RemoteCanvas
     private let reconnectBadge = RemoteReconnectBadge()
-    private var surface: RemoteSurface
+    private(set) var surface: RemoteSurface
+    private let isFloatingChild: Bool
     private let requestResize: ((RemoteSurface.Bounds, UInt64) -> Void)?
     private var hostContentSize: NSSize
     private var displayScale: CGFloat = 1
@@ -209,13 +221,20 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         requestResize: ((RemoteSurface.Bounds, UInt64) -> Void)? = nil
     ) {
         self.surface = surface
-        let size = Self.contentSize(surface.bounds, synchronized: requestResize != nil)
-        self.requestResize = requestResize
+        let isChild = surface.parent != nil
+        self.isFloatingChild = isChild
+        let size = isChild
+            ? NSSize(width: CGFloat(max(42, surface.bounds?.width ?? 240)),
+                     height: CGFloat(max(22, surface.bounds?.height ?? 160)))
+            : Self.contentSize(surface.bounds, synchronized: requestResize != nil)
+        self.requestResize = isChild ? nil : requestResize
         hostContentSize = size
         canvas = RemoteCanvas(id: surface.id, localIME: localIME, waitingForFrame: true,
                               onDropFiles: onDropFiles, deliver: deliver)
-        let style: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
-        let screen = requestResize == nil ? nil : NSScreen.main ?? NSScreen.screens.first
+        let style: NSWindow.StyleMask = isChild
+            ? [.borderless]
+            : [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
+        let screen = (isChild || requestResize == nil) ? nil : NSScreen.main ?? NSScreen.screens.first
         let initialSize: NSSize
         if let screen {
             let available = NSWindow.contentRect(forFrameRect: screen.visibleFrame, styleMask: style).size
@@ -223,34 +242,44 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         } else {
             initialSize = size
         }
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
-                              styleMask: style, backing: .buffered, defer: false, screen: screen)
+        let window: NSWindow = isChild
+            ? FloatingPopoverWindow(contentRect: NSRect(origin: .zero, size: initialSize),
+                                    styleMask: style, backing: .buffered, defer: false)
+            : NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
+                       styleMask: style, backing: .buffered, defer: false, screen: screen)
         super.init(window: window)
         window.delegate = self
         window.title = surface.title
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            window.standardWindowButton(button)?.isHidden = true
-        }
         window.contentView = canvas
-        let controls = RemoteWindowControls { [weak self] in
-            guard let self, let window = self.window, self.windowShouldClose(window) else { return }
-            window.close()
+        if isChild {
+            window.level = .floating
+            window.hasShadow = true
+            window.isOpaque = false
+            window.backgroundColor = .clear
+        } else {
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                window.standardWindowButton(button)?.isHidden = true
+            }
+            let controls = RemoteWindowControls { [weak self] in
+                guard let self, let window = self.window, self.windowShouldClose(window) else { return }
+                window.close()
+            }
+            controls.translatesAutoresizingMaskIntoConstraints = false
+            canvas.addSubview(controls)
+            NSLayoutConstraint.activate([
+                controls.topAnchor.constraint(equalTo: canvas.topAnchor),
+                controls.leadingAnchor.constraint(equalTo: canvas.leadingAnchor),
+                controls.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
+                controls.heightAnchor.constraint(equalToConstant: 46)
+            ])
+            canvas.addSubview(reconnectBadge)
+            NSLayoutConstraint.activate([
+                reconnectBadge.topAnchor.constraint(equalTo: controls.bottomAnchor),
+                reconnectBadge.centerXAnchor.constraint(equalTo: canvas.centerXAnchor)
+            ])
         }
-        controls.translatesAutoresizingMaskIntoConstraints = false
-        canvas.addSubview(controls)
-        NSLayoutConstraint.activate([
-            controls.topAnchor.constraint(equalTo: canvas.topAnchor),
-            controls.leadingAnchor.constraint(equalTo: canvas.leadingAnchor),
-            controls.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
-            controls.heightAnchor.constraint(equalToConstant: 46)
-        ])
-        canvas.addSubview(reconnectBadge)
-        NSLayoutConstraint.activate([
-            reconnectBadge.topAnchor.constraint(equalTo: controls.bottomAnchor),
-            reconnectBadge.centerXAnchor.constraint(equalTo: canvas.centerXAnchor)
-        ])
         window.acceptsMouseMovedEvents = true
         window.center()
         if requestResize != nil {
@@ -402,6 +431,27 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         resizeRequestID += 1
         pendingResize = (resizeRequestID, size)
         requestResize(.init(width: max(1, Int(width.rounded())), height: max(1, Int(height.rounded()))), resizeRequestID)
+    }
+
+    func positionRelative(to parent: RemoteWindow) {
+        guard isFloatingChild,
+              let window,
+              let parentWindow = parent.window,
+              let parentBounds = parent.surface.bounds,
+              let childBounds = surface.bounds,
+              let parentX = parentBounds.x, let parentY = parentBounds.y,
+              let childX = childBounds.x, let childY = childBounds.y else { return }
+        let parentFrame = parentWindow.frame
+        let scaleX = parentBounds.width > 0 ? parentFrame.width / CGFloat(parentBounds.width) : 1
+        let scaleY = parentBounds.height > 0 ? parentFrame.height / CGFloat(parentBounds.height) : 1
+        let width = CGFloat(childBounds.width) * scaleX
+        let height = CGFloat(childBounds.height) * scaleY
+        let dx = CGFloat(childX - parentX) * scaleX
+        let dy = CGFloat(childY - parentY) * scaleY
+        // Convert Host top-left Y offset to AppKit bottom-left Y coordinate
+        let x = parentFrame.minX + dx
+        let y = parentFrame.maxY - dy - height
+        window.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
     }
 
     func updateContext(_ context: RemoteWindowContext) {
