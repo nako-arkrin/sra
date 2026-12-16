@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -48,7 +48,7 @@ fn proof(connection: &Connection, request: &[u8; 33]) -> Result<Vec<u8>> {
 
 impl Relay {
     fn bind_address(self) -> SocketAddr {
-        if self.address.is_ipv4() {
+        if self.address.ip().to_canonical().is_ipv4() {
             (Ipv4Addr::UNSPECIFIED, 0).into()
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
@@ -72,7 +72,15 @@ impl Relay {
         request: [u8; 33],
     ) -> Result<(Connection, SendStream, RecvStream)> {
         tokio::time::timeout(HANDSHAKE, async {
-            let connection = sra_transport::connect(endpoint, self.address, self.id).await?;
+            let address = match self.address {
+                SocketAddr::V6(address) => {
+                    address.ip().to_ipv4_mapped().map_or(self.address, |ip| {
+                        SocketAddr::new(ip.into(), address.port())
+                    })
+                }
+                _ => self.address,
+            };
+            let connection = sra_transport::connect(endpoint, address, self.id).await?;
             let (mut tx, mut rx) = connection.open_bi().await?;
             let signature = identity.sign(&proof(&connection, &request)?);
             tx.write_all(&[request.as_slice(), &identity.public_key(), &signature].concat())
@@ -165,8 +173,12 @@ impl Relay {
         drop((tx, rx));
         punch_hole(&socket, peer, token).await?;
         let bridge = bridge_socket(local).await?;
-        let _lifetime = bridges.track(bridge.local_addr()?);
-        pump_punched(socket, bridge, token).await
+        let lifetime = bridges.track(bridge.local_addr()?);
+        bridges.spawn_punched(async move {
+            let _lifetime = lifetime;
+            let _ = pump_punched(socket, bridge, token).await;
+        });
+        Ok(())
     }
 
     async fn exchange(
@@ -182,6 +194,10 @@ impl Relay {
         let (connection, tx, mut rx) = self.request(&endpoint, identity, request).await?;
         let (peer, token) = tokio::time::timeout(HANDSHAKE, async {
             let peer = read_address(&mut rx).await?;
+            ensure!(
+                valid_punch_peer(self.address, peer),
+                "relay returned an ineligible UDP punch address"
+            );
             let token = match token {
                 Some(token) => token,
                 None => {
@@ -264,20 +280,31 @@ impl Route {
     }
 }
 
+type BridgeWatches = Mutex<HashMap<SocketAddr, watch::Receiver<()>>>;
+
 #[derive(Clone, Default)]
-pub struct Bridges(Arc<Mutex<HashMap<SocketAddr, watch::Receiver<()>>>>);
+pub struct Bridges {
+    watches: Arc<BridgeWatches>,
+    punched: Arc<Mutex<JoinSet<()>>>,
+}
 
 impl Bridges {
     pub fn watch(&self, address: SocketAddr) -> Option<watch::Receiver<()>> {
-        self.0.lock().unwrap().get(&address).cloned()
+        self.watches.lock().unwrap().get(&address).cloned()
+    }
+
+    fn spawn_punched(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut punched = self.punched.lock().unwrap();
+        while punched.try_join_next().is_some() {}
+        punched.spawn(task);
     }
 
     fn track(&self, address: SocketAddr) -> BridgeLifetime {
         let (alive, watch) = watch::channel(());
-        self.0.lock().unwrap().insert(address, watch);
+        self.watches.lock().unwrap().insert(address, watch);
         BridgeLifetime {
             address,
-            bridges: self.clone(),
+            watches: Arc::downgrade(&self.watches),
             _alive: alive,
         }
     }
@@ -285,13 +312,15 @@ impl Bridges {
 
 struct BridgeLifetime {
     address: SocketAddr,
-    bridges: Bridges,
+    watches: Weak<BridgeWatches>,
     _alive: watch::Sender<()>,
 }
 
 impl Drop for BridgeLifetime {
     fn drop(&mut self) {
-        self.bridges.0.lock().unwrap().remove(&self.address);
+        if let Some(watches) = self.watches.upgrade() {
+            watches.lock().unwrap().remove(&self.address);
+        }
     }
 }
 
@@ -329,7 +358,7 @@ async fn pump(socket: UdpSocket, mut tx: SendStream, mut rx: RecvStream) -> Resu
     }
 }
 
-async fn read_address(rx: &mut RecvStream) -> Result<SocketAddr> {
+async fn read_address(rx: &mut (impl AsyncReadExt + Unpin)) -> Result<SocketAddr> {
     let ip = match rx.read_u8().await? {
         4 => {
             let mut ip = [0; 4];
@@ -343,16 +372,49 @@ async fn read_address(rx: &mut RecvStream) -> Result<SocketAddr> {
         }
         _ => anyhow::bail!("invalid relay address family"),
     };
-    Ok(SocketAddr::new(ip, rx.read_u16().await?))
+    Ok(SocketAddr::new(ip.to_canonical(), rx.read_u16().await?))
 }
 
 fn encode_address(address: SocketAddr) -> Vec<u8> {
-    let mut encoded = match address.ip() {
+    let mut encoded = match address.ip().to_canonical() {
         IpAddr::V4(ip) => [&[4][..], &ip.octets()].concat(),
         IpAddr::V6(ip) => [&[6][..], &ip.octets()].concat(),
     };
     encoded.extend_from_slice(&address.port().to_be_bytes());
     encoded
+}
+
+fn valid_punch_peer(relay: SocketAddr, peer: SocketAddr) -> bool {
+    let relay_ip = relay.ip().to_canonical();
+    let peer_ip = peer.ip().to_canonical();
+    if peer.port() == 0 || relay_ip.is_ipv4() != peer_ip.is_ipv4() {
+        return false;
+    }
+    if relay_ip.is_loopback() {
+        return peer_ip.is_loopback();
+    }
+    match peer_ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !matches!(
+                    (a, b, c),
+                    (0 | 224..=255, _, _)
+                        | (100, 64..=127, _)
+                        | (192, 0, 0 | 2)
+                        | (192, 88, 99)
+                        | (198, 18 | 19, _)
+                )
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            matches!(a, 0x2000..=0x3fff)
+                && !matches!((a, b), (0x2001, 0..=0x01ff | 0x0db8) | (0x2002 | 0x3fff, _))
+        }
+    }
 }
 
 fn is_punch_packet(packet: &[u8], token: PunchToken) -> bool {
@@ -651,6 +713,62 @@ async fn send_rendezvous(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_punch_targets_must_be_global_or_loopback_only_for_local_tests() -> Result<()> {
+        let v4 = "8.8.8.8:4242".parse()?;
+        let v6 = "[2600::1]:4242".parse()?;
+        assert!(valid_punch_peer(v4, "1.1.1.1:4242".parse()?));
+        assert!(valid_punch_peer(v6, "[2601::1]:4242".parse()?));
+        assert!(valid_punch_peer(v4, "[::ffff:1.1.1.1]:4242".parse()?));
+        for address in [
+            "127.0.0.1:9",
+            "10.0.0.1:9",
+            "172.16.0.1:9",
+            "192.168.1.1:9",
+            "169.254.1.1:9",
+            "100.64.0.1:9",
+            "0.0.0.0:9",
+            "224.0.0.1:9",
+            "255.255.255.255:9",
+            "203.0.113.1:9",
+            "198.18.0.1:9",
+            "8.8.4.4:0",
+            "[::ffff:127.0.0.1]:9",
+            "[::ffff:192.168.1.1]:9",
+        ] {
+            assert!(!valid_punch_peer(v4, address.parse()?), "{address}");
+        }
+        for address in [
+            "[::1]:9",
+            "[::]:9",
+            "[fc00::1]:9",
+            "[fe80::1]:9",
+            "[ff02::1]:9",
+            "[2001:db8::1]:9",
+        ] {
+            assert!(!valid_punch_peer(v6, address.parse()?), "{address}");
+        }
+        let local = "127.0.0.1:4242".parse()?;
+        assert!(valid_punch_peer(local, "[::ffff:127.0.0.1]:9".parse()?));
+        assert!(!valid_punch_peer(local, "192.168.1.1:9".parse()?));
+        assert!(!valid_punch_peer(local, "8.8.8.8:9".parse()?));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rendezvous_normalizes_ipv4_mapped_addresses() -> Result<()> {
+        let mapped = "[::ffff:203.0.113.10]:4242".parse()?;
+        let expected = "203.0.113.10:4242".parse()?;
+        let encoded = encode_address(mapped);
+        assert_eq!(encoded[0], 4);
+        assert_eq!(read_address(&mut encoded.as_slice()).await?, expected);
+        let mut legacy = vec![6];
+        legacy.extend_from_slice(&"::ffff:203.0.113.10".parse::<Ipv6Addr>()?.octets());
+        legacy.extend_from_slice(&4242u16.to_be_bytes());
+        assert_eq!(read_address(&mut legacy.as_slice()).await?, expected);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pending_handshakes_do_not_use_authenticated_slots() -> Result<()> {

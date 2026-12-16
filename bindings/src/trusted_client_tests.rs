@@ -897,6 +897,71 @@ fn host_relay_edits_keep_saved_direct_address_and_session() -> anyhow::Result<()
                 )
                 .await??;
                 client.close();
+                endpoint.wait_idle().await;
+                anyhow::Ok(())
+            })?;
+
+            set_relay(first)?;
+            let (_connection, mut forwarding) = probe_relay(first)?;
+            client_node.relay.send_replace(Some(first));
+            wait(&client_events, |event| event["event"] == "disconnected")?;
+            client_node.runtime.block_on(async {
+                tokio::time::timeout(within, async {
+                    while client_node
+                        .client
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|client| !client.is_closed())
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+            })?;
+            assert_eq!(
+                unsafe { sra_start_client_network(client, peer.as_ptr(), c"{}".as_ptr(), true) },
+                0
+            );
+            let connected = wait(&client_events, |event| event["event"] == "connected")?;
+            assert_eq!(connected["data"]["path"], "hole_punch");
+            list_apps()?;
+
+            set_relay(second)?;
+            client_node
+                .runtime
+                .block_on(async { tokio::time::timeout(within, forwarding.closed()).await })?;
+            let (_connection, mut forwarding) = probe_relay(second)?;
+            list_apps()?;
+            assert_eq!(
+                unsafe { sra_set_relay(host, std::ptr::null(), std::ptr::null()) },
+                0
+            );
+            client_node
+                .runtime
+                .block_on(async { tokio::time::timeout(within, forwarding.closed()).await })?;
+            list_apps()?;
+
+            assert_eq!(
+                unsafe { sra_client_send(client, c"{\"command\":\"disconnect\"}".as_ptr()) },
+                0
+            );
+            wait(&client_events, |event| event["event"] == "disconnected")?;
+            client_node.runtime.block_on(async {
+                let endpoint = sra_transport::client(local)?;
+                let replacement = tokio::time::timeout(
+                    within,
+                    sra_session::Client::connect_trusted(
+                        &endpoint,
+                        saved_address,
+                        host_id,
+                        &client_node.identity,
+                        &client_node.trust,
+                        None,
+                    ),
+                )
+                .await??;
+                replacement.close();
                 anyhow::Ok(())
             })
         })

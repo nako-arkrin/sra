@@ -9,6 +9,7 @@ use sra_session::Trust;
 use tokio::sync::watch;
 
 const PROBE: Duration = Duration::from_millis(750);
+const CLOSE_DRAIN: Duration = Duration::from_millis(750);
 pub(crate) const MAX_DIRECT_ADDRESSES: usize = 4;
 
 #[derive(Deserialize, Default)]
@@ -28,6 +29,12 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    pub async fn drain_close(&self) {
+        if self.relay.is_some() {
+            let _ = tokio::time::timeout(CLOSE_DRAIN, self._endpoint.wait_idle()).await;
+        }
+    }
+
     pub async fn closed(&mut self) {
         match &mut self.relay {
             Some(route) => route.closed().await,

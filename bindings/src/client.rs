@@ -238,6 +238,7 @@ impl Node {
             };
             commands.set_connected(false);
             client.close();
+            path.drain_close().await;
             let Some(reason) = reason else {
                 break;
             };
