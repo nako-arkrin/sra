@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
@@ -7,12 +8,13 @@ use sra_relay::{Bridges, Relay, Route};
 use sra_security::{DeviceId, Direction, Identity};
 use sra_session::Trust;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 const PROBE: Duration = Duration::from_millis(750);
 const CLOSE_DRAIN: Duration = Duration::from_millis(750);
 pub(crate) const MAX_DIRECT_ADDRESSES: usize = 4;
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Addresses {
     pub lan: Option<SocketAddr>,
@@ -86,57 +88,19 @@ pub(crate) async fn connect(
     can_punch: bool,
 ) -> Result<(quinn::Connection, Path)> {
     let relay = relay.filter(|_| !addresses.no_relay);
-    let mut last_error = None;
-    let tailscale = addresses.tailscale.map(SocketAddr::V4);
-    let lan = addresses
-        .lan
-        .filter(|address| Some(*address) != tailscale)
-        .map(|address| ("lan", address));
-    let direct = addresses
-        .direct
-        .iter()
-        .copied()
-        .filter(|address| Some(*address) != addresses.lan && Some(*address) != tailscale)
-        .map(|address| ("direct", address));
-    let candidates: Vec<_> = lan
-        .into_iter()
-        .chain(direct)
-        .chain(tailscale.map(|address| ("tailscale", address)))
-        .collect();
-    let mut candidates = candidates.into_iter().peekable();
-    while let Some((kind, address)) = candidates.next() {
-        let has_fallback = relay.is_some() || candidates.peek().is_some();
-        let result = async {
-            let bind = if address.is_ipv4() {
-                (Ipv4Addr::UNSPECIFIED, 0).into()
-            } else {
-                (Ipv6Addr::UNSPECIFIED, 0).into()
-            };
-            let endpoint = sra_transport::client(bind)?;
-            let connect = sra_transport::connect(&endpoint, address, host);
-            let connection = if has_fallback {
-                tokio::time::timeout(PROBE, connect)
-                    .await
-                    .context("direct connection timed out")??
-            } else {
-                connect.await?
-            };
-            Ok((
-                connection,
-                Path {
-                    kind,
-                    peer_endpoint: Some(address),
-                    relay: None,
-                    _endpoint: endpoint,
-                },
-            ))
-        }
-        .await;
-        match result {
-            Ok(path) => return Ok(path),
-            Err(error) => last_error = Some(error),
-        }
-    }
+    let direct = race_direct(addresses, host);
+    let direct_result = if relay.is_some() {
+        tokio::time::timeout(PROBE, direct)
+            .await
+            .context("direct connection timed out")
+            .and_then(std::convert::identity)
+    } else {
+        direct.await
+    };
+    let direct_error = match direct_result {
+        Ok(path) => return Ok(path),
+        Err(error) => error,
+    };
     if let Some(relay) = relay {
         let endpoint = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
         let local = endpoint.local_addr()?;
@@ -170,12 +134,134 @@ pub(crate) async fn connect(
             },
         ));
     }
+    Err(direct_error)
+}
+
+async fn race_direct(addresses: &Addresses, host: DeviceId) -> Result<(quinn::Connection, Path)> {
+    let tailscale = addresses.tailscale.map(SocketAddr::V4);
+    let lan = addresses
+        .lan
+        .filter(|address| Some(*address) != tailscale)
+        .map(|address| ("lan", address));
+    let direct = addresses
+        .direct
+        .iter()
+        .copied()
+        .filter(|address| Some(*address) != addresses.lan && Some(*address) != tailscale)
+        .map(|address| ("direct", address));
+    let mut attempts = JoinSet::new();
+    let mut seen = HashSet::new();
+    for (kind, address) in lan
+        .into_iter()
+        .chain(direct)
+        .chain(tailscale.map(|address| ("tailscale", address)))
+    {
+        if !seen.insert(address) {
+            continue;
+        }
+        attempts.spawn(async move {
+            let bind = if address.is_ipv4() {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            } else {
+                (Ipv6Addr::UNSPECIFIED, 0).into()
+            };
+            let endpoint = sra_transport::client(bind)?;
+            let connection = sra_transport::connect(&endpoint, address, host).await?;
+            anyhow::Ok((
+                connection,
+                Path {
+                    kind,
+                    peer_endpoint: Some(address),
+                    relay: None,
+                    _endpoint: endpoint,
+                },
+            ))
+        });
+    }
+    let mut last_error = None;
+    while let Some(result) = attempts.join_next().await {
+        match result? {
+            Ok(path) => return Ok(path),
+            Err(error) => last_error = Some(error),
+        }
+    }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no connection path configured")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_candidates_are_probed_in_parallel() -> Result<()> {
+        let local = (Ipv4Addr::LOCALHOST, 0);
+        let lan = tokio::net::UdpSocket::bind(local).await?;
+        let direct = tokio::net::UdpSocket::bind(local).await?;
+        let host = Identity::generate();
+        let client = Identity::generate();
+        let endpoint = sra_transport::listen(local.into(), &host)?;
+        let SocketAddr::V4(tailscale) = endpoint.local_addr()? else {
+            anyhow::bail!("expected an IPv4 loopback listener");
+        };
+        let addresses = Addresses {
+            lan: Some(lan.local_addr()?),
+            direct: vec![direct.local_addr()?],
+            tailscale: Some(tailscale),
+            no_relay: true,
+        };
+        let accept = async {
+            let (mut lan_probe, mut direct_probe) = ([0], [0]);
+            tokio::try_join!(
+                lan.recv_from(&mut lan_probe),
+                direct.recv_from(&mut direct_probe)
+            )?;
+            let incoming = endpoint
+                .accept()
+                .await
+                .context("missing incoming connection")?;
+            anyhow::Ok(incoming.await?)
+        };
+        let (_, (_, path)) = tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::try_join!(accept, connect(&addresses, None, &client, host.id(), false))
+        })
+        .await??;
+        assert_eq!(path.kind, "tailscale");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_response_does_not_win_without_the_expected_identity() -> Result<()> {
+        let local = (Ipv4Addr::LOCALHOST, 0).into();
+        let host = Identity::generate();
+        let client = Identity::generate();
+        let endpoint = sra_transport::listen(local, &host)?;
+        let impostor = sra_transport::listen(local, &Identity::generate())?;
+        let address = endpoint.local_addr()?;
+        let addresses = Addresses {
+            lan: Some(impostor.local_addr()?),
+            direct: vec![address],
+            ..Addresses::default()
+        };
+        let accept = async {
+            let wrong = impostor
+                .accept()
+                .await
+                .context("missing impostor attempt")?;
+            let right = endpoint
+                .accept()
+                .await
+                .context("missing real host attempt")?;
+            assert!(wrong.await.is_err());
+            anyhow::Ok(right.await?)
+        };
+        let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(accept, connect(&addresses, None, &client, host.id(), false))
+        })
+        .await??;
+        assert_eq!(path.kind, "direct");
+        assert_eq!(path.peer_endpoint, Some(address));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn paired_client_uses_punched_quic_and_unpaired_client_uses_relay() -> Result<()> {

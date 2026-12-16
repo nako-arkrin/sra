@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
+use std::net::SocketAddrV4;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -99,35 +100,54 @@ pub(crate) struct Commands {
     tx: mpsc::Sender<Command>,
     disconnect: watch::Sender<bool>,
     connected: Arc<Mutex<bool>>,
+    tailscale: watch::Sender<Option<SocketAddrV4>>,
+    host: DeviceId,
 }
 
 pub(crate) struct CommandReceiver {
     rx: mpsc::Receiver<Command>,
     disconnect: watch::Receiver<bool>,
     connected: Arc<Mutex<bool>>,
+    tailscale: watch::Receiver<Option<SocketAddrV4>>,
 }
 
 impl Commands {
-    pub fn new() -> (Self, CommandReceiver) {
+    pub fn new(host: DeviceId, tailscale: Option<SocketAddrV4>) -> (Self, CommandReceiver) {
         let (tx, rx) = mpsc::channel(64);
         let (disconnect, stop) = watch::channel(false);
+        let (tailscale, endpoints) = watch::channel(tailscale);
         let connected = Arc::new(Mutex::new(false));
         (
             Self {
                 tx,
                 disconnect,
                 connected: connected.clone(),
+                tailscale,
+                host,
             },
             CommandReceiver {
                 rx,
                 disconnect: stop,
                 connected,
+                tailscale: endpoints,
             },
         )
     }
 
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
+    }
+
+    pub fn update_tailscale(&self, host: DeviceId, endpoint: SocketAddrV4) {
+        if self.host == host {
+            self.tailscale.send_if_modified(|current| {
+                if *current == Some(endpoint) {
+                    return false;
+                }
+                *current = Some(endpoint);
+                true
+            });
+        }
     }
 
     pub fn submit(&self, command: Command) -> bool {
@@ -182,7 +202,11 @@ impl Node {
         caps
     }
 
-    async fn connect(&self, resume: Option<SessionId>) -> Result<(Client, network::Path)> {
+    async fn connect(
+        &self,
+        resume: Option<SessionId>,
+        addresses: &network::Addresses,
+    ) -> Result<(Client, network::Path)> {
         let callbacks = self.callbacks;
         let show_code: Option<PairingCode> =
             self.allow_pairing.then(|| {
@@ -200,7 +224,7 @@ impl Node {
             resume,
             &self.capabilities(),
             network::connect(
-                &self.addresses,
+                addresses,
                 self.relay,
                 &self.identity,
                 self.host,
@@ -215,7 +239,7 @@ impl Node {
         let mut elapsed = None;
         let mut attempts = 0;
         let (mut client, mut path) = tokio::select! {
-            result = self.connect(requested.clone()) => result?,
+            result = self.connect(requested.clone(), &self.addresses) => result?,
             _ = commands.disconnect.changed() => {
                 self.callbacks.event("disconnected", Value::Null);
                 return Ok(());
@@ -259,7 +283,13 @@ impl Node {
                         .event("reconnect_attempt", json!({ "count": attempts }));
                     let wait = Duration::from_secs(12)
                         .min(deadline.saturating_duration_since(Instant::now()));
-                    match tokio::time::timeout(wait, self.connect(Some(session.clone()))).await {
+                    let mut addresses = self.addresses.clone();
+                    addresses.tailscale = *commands.tailscale.borrow_and_update();
+                    let result = tokio::select! {
+                        result = tokio::time::timeout(wait, self.connect(Some(session.clone()), &addresses)) => result,
+                        _ = commands.tailscale.changed() => continue,
+                    };
+                    match result {
                         Ok(Ok(client)) => return Ok(client),
                         Ok(Err(error)) if error.is::<NotPaired>() => return Err(error),
                         _ => {}
@@ -732,7 +762,7 @@ mod tests {
 
     #[test]
     fn setup_rejects_application_commands_but_accepts_disconnect() {
-        let (commands, mut worker) = Commands::new();
+        let (commands, mut worker) = Commands::new([0; 32], None);
         assert!(!commands.submit(Command::ListApps));
         assert!(worker.rx.try_recv().is_err());
         worker.set_connected(true);
@@ -744,6 +774,22 @@ mod tests {
         assert!(!commands.submit(Command::ListApps));
         assert!(commands.submit(Command::Disconnect));
         assert!(*worker.disconnect.borrow());
+    }
+
+    #[test]
+    fn reconnect_tailscale_candidate_updates_only_for_the_active_host() {
+        let host = [1; 32];
+        let old = "100.64.0.1:4242".parse().unwrap();
+        let new = "100.64.0.1:4243".parse().unwrap();
+        let (commands, mut worker) = Commands::new(host, Some(old));
+        commands.update_tailscale([2; 32], new);
+        assert!(!worker.tailscale.has_changed().unwrap());
+        assert_eq!(*worker.tailscale.borrow_and_update(), Some(old));
+        commands.update_tailscale(host, new);
+        assert!(worker.tailscale.has_changed().unwrap());
+        assert_eq!(*worker.tailscale.borrow_and_update(), Some(new));
+        commands.update_tailscale(host, new);
+        assert!(!worker.tailscale.has_changed().unwrap());
     }
 
     struct RecordingDecoder(std::sync::Mutex<Vec<u64>>);

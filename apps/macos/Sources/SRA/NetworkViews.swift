@@ -46,7 +46,7 @@ struct NetworkSettings: View {
                         Text(core.connected == nil ? "Not Connected" : "Unknown")
                     }
                 }
-                Text("SRA tries the local network first. Paired Macs can reconnect over Tailscale without a relay. When you connect across networks, paired Macs can automatically try a direct connection using UDP hole punching through the configured self-hosted relay. If that fails, the relay forwards the connection.")
+                Text("SRA tries available local, direct, and Tailscale addresses in parallel and uses the first connection that verifies the host's identity. Macs actively sharing on Tailscale can be discovered without a relay. If direct connections fail, paired Macs can try UDP hole punching through a configured self-hosted relay before using relay forwarding.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

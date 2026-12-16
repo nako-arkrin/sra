@@ -6,7 +6,7 @@ mod trusted_client_tests;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -779,7 +779,7 @@ pub unsafe extern "C" fn sra_set_relay(
     0
 }
 
-/// Start using optional LAN and direct addresses, then the configured relay.
+/// Start using optional LAN, direct and Tailscale addresses, then the configured relay.
 /// Set trusted_only for saved devices or automatic reconnect.
 ///
 /// # Safety
@@ -869,10 +869,45 @@ unsafe fn start_client_address(
     )
 }
 
+fn valid_tailscale_address(address: SocketAddrV4) -> bool {
+    matches!(address.ip().octets(), [100, 64..=127, _, _]) && address.port() != 0
+}
+
+/// Update the active client's Tailscale candidate for subsequent reconnect attempts.
+///
+/// # Safety
+/// Handle must be live and strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_update_client_tailscale(
+    handle: *const SraHandle,
+    peer_hex: *const c_char,
+    address: *const c_char,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
+        return -1;
+    };
+    let Some(address) = (unsafe { string(address) })
+        .and_then(|text| text.parse::<SocketAddrV4>().ok())
+        .filter(|address| valid_tailscale_address(*address))
+    else {
+        return -1;
+    };
+    if !handle.trust.knows_for(&peer, Direction::Outbound) {
+        return SRA_ERR_NOT_PAIRED;
+    }
+    if let Some(client) = handle.client.lock().unwrap().as_ref() {
+        client.update_tailscale(peer, address);
+    }
+    0
+}
+
 fn start_client(
     handle: &SraHandle,
     host: DeviceId,
-    mut addresses: network::Addresses,
+    addresses: network::Addresses,
     trusted_only: bool,
     resume: Option<SessionId>,
 ) -> i32 {
@@ -883,10 +918,9 @@ fn start_client(
     if trusted_only && !handle.trust.knows_for(&host, Direction::Outbound) {
         return SRA_ERR_NOT_PAIRED;
     }
-    if !trusted_only {
-        addresses.tailscale = None;
-    } else if let Some(tailscale) = addresses.tailscale
-        && (!matches!(tailscale.ip().octets(), [100, 64..=127, _, _]) || tailscale.port() == 0)
+    if addresses
+        .tailscale
+        .is_some_and(|address| !valid_tailscale_address(address))
     {
         return -1;
     }
@@ -902,7 +936,7 @@ fn start_client(
     {
         return -1;
     }
-    let (tx, rx) = client::Commands::new();
+    let (tx, rx) = client::Commands::new(host, addresses.tailscale);
     *current = Some(tx);
     let node = client::Node {
         identity: handle.identity.clone(),
