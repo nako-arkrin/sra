@@ -15,7 +15,7 @@
 "Reconnecting…" = "正在重新连接…";
 "Reconnecting to %@…" = "正在重新连接 %@…";
 "Unknown" = "未知";
-"SRA tries the local network first. Paired Macs can reconnect over Tailscale without a relay. When you connect across networks, paired Macs can automatically try a direct connection using UDP hole punching through the configured self-hosted relay. If that fails, the relay forwards the connection." = "SRA 优先尝试本地网络。已配对的 Mac 可通过 Tailscale 重连，无需中继。跨网络连接时，已配对的 Mac 可借助已配置的自建中继自动尝试 UDP 打洞直连；若未能直连，则由中继转发。";
+"SRA tries available local, direct, and Tailscale addresses in parallel and uses the first connection that verifies the host's identity. Macs actively sharing on Tailscale can be discovered without a relay. If direct connections fail, paired Macs can try UDP hole punching through a configured self-hosted relay before using relay forwarding." = "SRA 会并行尝试可用的本地网络、直连和 Tailscale 地址，采用最先通过主机身份验证的连接。正在共享的 Mac 可通过 Tailscale 被发现，无需中继。若直连失败，已配对的 Mac 可借助已配置的自建中继尝试 UDP 打洞，再回退到中继转发。";
 "Tailscale" = "Tailscale";
 "Tailscale Address" = "Tailscale 地址";
 "Last Connected Address" = "上次连接地址";

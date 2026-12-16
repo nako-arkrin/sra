@@ -298,18 +298,21 @@ struct Launcher: View {
                     .padding(.bottom, 12)
                 }
 
-                if permissions.network == .blocked && core.library.isEmpty {
-                    discoveryState("Local Network Access Is Blocked", icon: "network.slash",
-                                   detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
-                } else if let device = unpairedDevices.first(where: { $0.id == selectedPeer }) {
+                if let device = unpairedDevices.first(where: { $0.id == selectedPeer }),
+                   permissions.network != .blocked || core.hasManualRoute(to: device.id, allowsLocalNetwork: false) {
                     ContentUnavailableView {
                         Text(device.name).accessibilityAddTraits(.isHeader)
                     } description: {
                         Text("Compare the six-digit code on both Macs to pair them.")
                     } actions: {
-                        Button("Pair") { core.connectManually(to: device) }
-                            .buttonStyle(.borderedProminent)
+                        Button("Pair") {
+                            core.connectManually(to: device, allowsLocalNetwork: permissions.network != .blocked)
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
+                } else if permissions.network == .blocked && core.library.isEmpty {
+                    discoveryState("Local Network Access Is Blocked", icon: "network.slash",
+                                   detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
                 } else if permissions.network == .blocked && core.connected == nil && core.connecting == nil {
                     discoveryState("Local Network Access Is Blocked", icon: "network.slash",
                                    detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")

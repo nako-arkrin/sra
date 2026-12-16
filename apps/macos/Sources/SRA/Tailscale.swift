@@ -2,6 +2,71 @@ import Darwin
 import Foundation
 
 enum Tailscale {
+    private struct Status: Decodable {
+        struct Node: Decodable {
+            let ID: String?
+            let Online: Bool?
+            let TailscaleIPs: [String]?
+        }
+
+        let SelfNode: Node?
+        let Peer: [String: Node]?
+
+        enum CodingKeys: String, CodingKey {
+            case SelfNode = "Self"
+            case Peer
+        }
+    }
+
+    static func onlinePeerIPv4s(from data: Data) -> [String] {
+        guard let status = try? JSONDecoder().decode(Status.self, from: data) else { return [] }
+        let own = Set(status.SelfNode?.TailscaleIPs ?? [])
+        let peers = (status.Peer ?? [:]).values.filter {
+            $0.Online == true && ($0.ID == nil || $0.ID != status.SelfNode?.ID)
+        }
+        return Set(peers.flatMap { $0.TailscaleIPs ?? [] }.filter { isIPv4($0) && !own.contains($0) }).sorted()
+    }
+
+    static func onlinePeerIPv4s() -> [String] {
+        for path in ["/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                     "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+            where FileManager.default.isExecutableFile(atPath: path) {
+            if let data = statusJSON(executable: path) { return onlinePeerIPv4s(from: data) }
+        }
+        return []
+    }
+
+    private static func statusJSON(executable: String) -> Data? {
+        let process = Process()
+        let pipe = Pipe()
+        let exited = DispatchSemaphore(value: 0)
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["status", "--json"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in exited.signal() }
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1, (try? process.run()) != nil else { return nil }
+        try? pipe.fileHandleForWriting.close()
+        defer {
+            if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+        }
+        let deadline = DispatchTime.now() + .milliseconds(650)
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while let timeout = remainingMilliseconds(until: deadline), poll(&descriptor, 1, timeout) > 0 {
+            let count = read(fd, &buffer, buffer.count)
+            if count == 0 {
+                guard exited.wait(timeout: deadline) == .success, process.terminationStatus == 0 else { return nil }
+                return data
+            }
+            guard count > 0, data.count + count <= 4 * 1024 * 1024 else { return nil }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        return nil
+    }
+
     static func isIPv4(_ address: String) -> Bool {
         let octets = address.split(separator: ".").compactMap { UInt8($0) }
         return octets.count == 4 && octets[0] == 100 && (64...127).contains(octets[1])
@@ -47,6 +112,174 @@ enum Tailscale {
     }
 }
 
+private func remainingMilliseconds(until deadline: DispatchTime) -> Int32? {
+    let now = DispatchTime.now().uptimeNanoseconds
+    guard now < deadline.uptimeNanoseconds else { return nil }
+    return Int32((deadline.uptimeNanoseconds - now + 999_999) / 1_000_000)
+}
+
+private enum TailscalePresenceSocket {
+    static let port: UInt16 = 42420
+    static let query = Data("SRA-TS-DISCOVER-V1".utf8)
+
+    static func address(_ ip: String, port: UInt16) -> sockaddr_in? {
+        var value = sockaddr_in()
+        value.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        value.sin_family = sa_family_t(AF_INET)
+        value.sin_port = port.bigEndian
+        return inet_pton(AF_INET, ip, &value.sin_addr) == 1 ? value : nil
+    }
+
+    static func isLoopback(_ ip: String) -> Bool {
+        ip.hasPrefix("127.") && address(ip, port: 0) != nil
+    }
+
+    static func eligible(_ ip: String, from local: String) -> Bool {
+        isLoopback(local) ? isLoopback(ip) : Tailscale.isIPv4(ip)
+    }
+
+    static func bound(to ip: String, port: UInt16) -> Int32? {
+        guard eligible(ip, from: ip), var address = address(ip, port: port) else { return nil }
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1, withUnsafePointer(to: &address, {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }) == 0 else {
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    static func send(_ data: Data, from fd: Int32, to peer: sockaddr_in) {
+        var address = peer
+        let length = socklen_t(address.sin_len)
+        withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { target in
+                data.withUnsafeBytes { bytes in
+                    _ = sendto(fd, bytes.baseAddress, bytes.count, 0, target, length)
+                }
+            }
+        }
+    }
+
+    static func receive(from fd: Int32) -> (Data, sockaddr_in)? {
+        var source = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var bytes = [UInt8](repeating: 0, count: 1025)
+        let count = withUnsafeMutablePointer(to: &source) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                recvfrom(fd, &bytes, bytes.count, 0, $0, &length)
+            }
+        }
+        guard count >= 0, source.sin_family == AF_INET else { return nil }
+        return (Data(bytes.prefix(count)), source)
+    }
+
+    static func ip(of peer: sockaddr_in) -> String {
+        var ip = peer.sin_addr
+        var bytes = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &ip, &bytes, socklen_t(bytes.count)) != nil else { return "" }
+        return String(cString: bytes)
+    }
+}
+
+struct TailscalePresence: Codable, Sendable {
+    let v: Int
+    let id: String
+    let name: String
+    let port: UInt16
+}
+
+struct TailscaleDiscoveredHost: Sendable {
+    let id: String
+    let name: String
+    let endpoint: String
+}
+
+final class TailscalePresenceResponder {
+    private let source: DispatchSourceRead
+    private let stopped = DispatchSemaphore(value: 0)
+    let port: UInt16
+
+    init?(localIP: String, presencePort: UInt16 = 42420, id: String, name: String, quicPort: UInt16) {
+        let presence = TailscalePresence(v: 1, id: id, name: name, port: quicPort)
+        guard let data = try? JSONEncoder().encode(presence),
+              let fd = TailscalePresenceSocket.bound(to: localIP, port: presencePort) else { return nil }
+        var bound = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        guard withUnsafeMutablePointer(to: &bound, {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }) == 0 else {
+            close(fd)
+            return nil
+        }
+        port = UInt16(bigEndian: bound.sin_port)
+        let queue = DispatchQueue(label: "io.github.nako-arkrin.sra.tailscale-presence", qos: .utility)
+        source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler {
+            if let (query, sender) = TailscalePresenceSocket.receive(from: fd),
+               query == TailscalePresenceSocket.query,
+               TailscalePresenceSocket.eligible(TailscalePresenceSocket.ip(of: sender), from: localIP) {
+                TailscalePresenceSocket.send(data, from: fd, to: sender)
+            }
+        }
+        source.setCancelHandler { [stopped] in
+            close(fd)
+            stopped.signal()
+        }
+        source.resume()
+    }
+
+    deinit {
+        source.cancel()
+        stopped.wait()
+    }
+}
+
+struct TailscalePresenceClient: Sendable {
+    var peerIPv4s: @Sendable () -> [String] = { Tailscale.onlinePeerIPv4s() }
+    var port = TailscalePresenceSocket.port
+
+    func discover(localIP: String, ownID: String) async -> [TailscaleDiscoveredHost] {
+        await Task.detached(priority: .utility) {
+            query(localIP: localIP, ownID: ownID)
+        }.value
+    }
+
+    private func query(localIP: String, ownID: String) -> [TailscaleDiscoveredHost] {
+        guard let fd = TailscalePresenceSocket.bound(to: localIP, port: 0) else { return [] }
+        defer { close(fd) }
+        var pending = Set(peerIPv4s().filter {
+            ($0 != localIP || TailscalePresenceSocket.isLoopback(localIP))
+                && TailscalePresenceSocket.eligible($0, from: localIP)
+        })
+        for ip in pending {
+            if let peer = TailscalePresenceSocket.address(ip, port: port) {
+                TailscalePresenceSocket.send(TailscalePresenceSocket.query, from: fd, to: peer)
+            }
+        }
+        let deadline = DispatchTime.now() + .milliseconds(500)
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var found: [TailscaleDiscoveredHost] = []
+        while !pending.isEmpty, let timeout = remainingMilliseconds(until: deadline),
+              poll(&descriptor, 1, timeout) > 0 {
+            guard let (data, source) = TailscalePresenceSocket.receive(from: fd) else { break }
+            let ip = TailscalePresenceSocket.ip(of: source)
+            guard source.sin_port == port.bigEndian, pending.contains(ip),
+                  data.count <= 1024, let host = try? JSONDecoder().decode(TailscalePresence.self, from: data),
+                  host.v == 1, let id = NetworkAddresses.deviceID(host.id), id != ownID,
+                  !host.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  host.name.utf8.count <= 120, host.port != 0 else { continue }
+            pending.remove(ip)
+            found.append(.init(id: id, name: host.name, endpoint: "\(ip):\(host.port)"))
+        }
+        return found
+    }
+}
+
 struct PairedTailscaleAddresses: Equatable {
     private(set) var endpoints: [String: String]
 
@@ -58,6 +291,16 @@ struct PairedTailscaleAddresses: Equatable {
         guard trusted, let advertised else { return }
         if advertised.isEmpty { endpoints.removeValue(forKey: peer) }
         else if let endpoint = Tailscale.endpoint(advertised) { endpoints[peer] = endpoint }
+    }
+
+    mutating func recordPresence(_ hosts: [TailscaleDiscoveredHost], trusted: Set<String>) -> Set<String> {
+        var changed: Set<String> = []
+        for host in hosts where trusted.contains(host.id) {
+            guard let endpoint = Tailscale.endpoint(host.endpoint), endpoints[host.id] != endpoint else { continue }
+            endpoints[host.id] = endpoint
+            changed.insert(host.id)
+        }
+        return changed
     }
 
     mutating func forget(_ peer: String) { endpoints.removeValue(forKey: peer) }
