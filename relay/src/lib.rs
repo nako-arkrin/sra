@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,17 +8,29 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use sra_security::{DeviceId, Identity, device_id, verify};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 const REGISTER: u8 = 1;
 const ROUTE: u8 = 2;
+const PUNCH: u8 = 3;
+const PUNCH_HOST: u8 = 4;
+const STREAM_ROUTE: u8 = 1;
+const STREAM_PUNCH: u8 = 2;
 const READY: u8 = 1;
+const FRAMED_REGISTER: DeviceId = [1; 32];
 const HANDSHAKE: Duration = Duration::from_secs(3);
+const PUNCH_TIMEOUT: Duration = Duration::from_secs(2);
+const PUNCH_INTERVAL: Duration = Duration::from_millis(50);
+const BRIDGE_IDLE: Duration = Duration::from_secs(90);
+const PUNCH_MARKER: &[u8] = b"SRA-PUNCH";
+const ACK_MARKER: &[u8] = b"SRA-PUNCH-ACK";
 const MAX_PENDING: usize = 16;
 const MAX_ACTIVE: usize = 128;
 const MAX_PACKET: usize = 65_507;
+
+type PunchToken = [u8; 16];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Relay {
@@ -35,25 +47,38 @@ fn proof(connection: &Connection, request: &[u8; 33]) -> Result<Vec<u8>> {
 }
 
 impl Relay {
+    fn bind_address(self) -> SocketAddr {
+        if self.address.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        }
+    }
+
     async fn open(
         self,
         identity: &Identity,
         request: [u8; 33],
     ) -> Result<(Endpoint, Connection, SendStream, RecvStream)> {
+        let endpoint = sra_transport::client(self.bind_address())?;
+        let (connection, tx, rx) = self.request(&endpoint, identity, request).await?;
+        Ok((endpoint, connection, tx, rx))
+    }
+
+    async fn request(
+        self,
+        endpoint: &Endpoint,
+        identity: &Identity,
+        request: [u8; 33],
+    ) -> Result<(Connection, SendStream, RecvStream)> {
         tokio::time::timeout(HANDSHAKE, async {
-            let bind = if self.address.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            };
-            let endpoint = sra_transport::client(bind.parse()?)?;
-            let connection = sra_transport::connect(&endpoint, self.address, self.id).await?;
+            let connection = sra_transport::connect(endpoint, self.address, self.id).await?;
             let (mut tx, mut rx) = connection.open_bi().await?;
             let signature = identity.sign(&proof(&connection, &request)?);
             tx.write_all(&[request.as_slice(), &identity.public_key(), &signature].concat())
                 .await?;
             ensure!(rx.read_u8().await? == READY, "relay rejected request");
-            Ok((endpoint, connection, tx, rx))
+            Ok((connection, tx, rx))
         })
         .await
         .context("relay handshake timed out")?
@@ -65,25 +90,137 @@ impl Relay {
         identity: &Identity,
         local: SocketAddr,
         bridges: &Bridges,
+        can_punch: impl Fn(DeviceId) -> bool + Send + Sync + 'static,
     ) -> Result<()> {
         let mut request = [0; 33];
         request[0] = REGISTER;
-        let (_endpoint, connection, _tx, _rx) = self.open(identity, request).await?;
+        request[1..].copy_from_slice(&FRAMED_REGISTER);
+        let (framed, (_endpoint, connection, _tx, _rx)) = match self.open(identity, request).await {
+            Ok(open) => (true, open),
+            Err(_) => {
+                request[1..].fill(0);
+                (false, self.open(identity, request).await?)
+            }
+        };
+        let can_punch = Arc::new(can_punch);
         let mut routes = JoinSet::new();
         loop {
             tokio::select! {
                 route = connection.accept_bi() => {
-                    let (tx, rx) = route?;
+                    let (tx, mut rx) = route?;
                     let bridges = bridges.clone();
+                    let can_punch = can_punch.clone();
+                    let identity = identity.clone();
                     routes.spawn(async move {
-                        let socket = bridge_socket(local).await?;
-                        let _lifetime = bridges.track(socket.local_addr()?);
-                        pump(socket, tx, rx).await
+                        let kind = if framed {
+                            tokio::time::timeout(HANDSHAKE, rx.read_u8()).await??
+                        } else {
+                            STREAM_ROUTE
+                        };
+                        match kind {
+                            STREAM_ROUTE => {
+                                let socket = bridge_socket(local).await?;
+                                let _lifetime = bridges.track(socket.local_addr()?);
+                                pump(socket, tx, rx).await
+                            }
+                            STREAM_PUNCH => self.accept_punch(
+                                &identity, local, &bridges, &*can_punch, tx, rx,
+                            ).await,
+                            _ => anyhow::bail!("invalid relay stream kind"),
+                        }
                     });
                 }
                 _ = routes.join_next(), if !routes.is_empty() => {}
             }
         }
+    }
+
+    async fn accept_punch(
+        self,
+        identity: &Identity,
+        local: SocketAddr,
+        bridges: &Bridges,
+        can_punch: &(impl Fn(DeviceId) -> bool + Sync),
+        mut tx: SendStream,
+        mut rx: RecvStream,
+    ) -> Result<()> {
+        let (client, token) = tokio::time::timeout(HANDSHAKE, async {
+            let mut client = [0; 32];
+            let mut token = [0; 16];
+            rx.read_exact(&mut client).await?;
+            rx.read_exact(&mut token).await?;
+            anyhow::Ok((client, token))
+        })
+        .await??;
+        ensure!(
+            can_punch(client),
+            "client is not paired for incoming connections"
+        );
+        tx.write_u8(READY).await?;
+        tx.finish()?;
+        let mut request = [0; 33];
+        request[0] = PUNCH_HOST;
+        request[1..17].copy_from_slice(&token);
+        let (socket, peer, _) = self.exchange(identity, request, Some(token)).await?;
+        drop((tx, rx));
+        punch_hole(&socket, peer, token).await?;
+        let bridge = bridge_socket(local).await?;
+        let _lifetime = bridges.track(bridge.local_addr()?);
+        pump_punched(socket, bridge, token).await
+    }
+
+    async fn exchange(
+        self,
+        identity: &Identity,
+        request: [u8; 33],
+        token: Option<PunchToken>,
+    ) -> Result<(UdpSocket, SocketAddr, PunchToken)> {
+        let socket = StdUdpSocket::bind(self.bind_address())?;
+        let punched = socket.try_clone()?;
+        let runtime = quinn::default_runtime().context("no async runtime found")?;
+        let endpoint = Endpoint::new(Default::default(), None, socket, runtime)?;
+        let (connection, tx, mut rx) = self.request(&endpoint, identity, request).await?;
+        let (peer, token) = tokio::time::timeout(HANDSHAKE, async {
+            let peer = read_address(&mut rx).await?;
+            let token = match token {
+                Some(token) => token,
+                None => {
+                    let mut token = [0; 16];
+                    rx.read_exact(&mut token).await?;
+                    token
+                }
+            };
+            anyhow::Ok((peer, token))
+        })
+        .await??;
+        connection.close(0u32.into(), b"rendezvous complete");
+        drop((connection, tx, rx));
+        tokio::time::timeout(HANDSHAKE, endpoint.wait_idle()).await?;
+        drop(endpoint);
+        punched.set_nonblocking(true)?;
+        Ok((UdpSocket::from_std(punched)?, peer, token))
+    }
+
+    /// Create a loopback route using a direct UDP mapping negotiated through the relay.
+    pub async fn punch(
+        self,
+        identity: &Identity,
+        host: DeviceId,
+        local: SocketAddr,
+    ) -> Result<Route> {
+        let bridge = bridge_socket(local).await?;
+        let mut request = [0; 33];
+        request[0] = PUNCH;
+        request[1..].copy_from_slice(&host);
+        let (socket, peer, token) = self.exchange(identity, request, None).await?;
+        punch_hole(&socket, peer, token).await?;
+        Ok(Route {
+            address: bridge.local_addr()?,
+            peer_endpoint: Some(peer),
+            task: tokio::spawn(async move {
+                let _ = pump_punched(socket, bridge, token).await;
+            }),
+        })
     }
 
     /// Create a loopback route for an end-to-end QUIC client endpoint.
@@ -100,6 +237,7 @@ impl Relay {
         let socket = bridge_socket(local).await?;
         Ok(Route {
             address: socket.local_addr()?,
+            peer_endpoint: None,
             task: tokio::spawn(async move {
                 let (_endpoint, _connection) = (endpoint, connection);
                 let _ = pump(socket, tx, rx).await;
@@ -110,6 +248,7 @@ impl Relay {
 
 pub struct Route {
     pub address: SocketAddr,
+    pub peer_endpoint: Option<SocketAddr>,
     task: JoinHandle<()>,
 }
 
@@ -190,7 +329,117 @@ async fn pump(socket: UdpSocket, mut tx: SendStream, mut rx: RecvStream) -> Resu
     }
 }
 
-type Hosts = Arc<Mutex<HashMap<DeviceId, Connection>>>;
+async fn read_address(rx: &mut RecvStream) -> Result<SocketAddr> {
+    let ip = match rx.read_u8().await? {
+        4 => {
+            let mut ip = [0; 4];
+            rx.read_exact(&mut ip).await?;
+            IpAddr::from(ip)
+        }
+        6 => {
+            let mut ip = [0; 16];
+            rx.read_exact(&mut ip).await?;
+            IpAddr::from(ip)
+        }
+        _ => anyhow::bail!("invalid relay address family"),
+    };
+    Ok(SocketAddr::new(ip, rx.read_u16().await?))
+}
+
+fn encode_address(address: SocketAddr) -> Vec<u8> {
+    let mut encoded = match address.ip() {
+        IpAddr::V4(ip) => [&[4][..], &ip.octets()].concat(),
+        IpAddr::V6(ip) => [&[6][..], &ip.octets()].concat(),
+    };
+    encoded.extend_from_slice(&address.port().to_be_bytes());
+    encoded
+}
+
+fn is_punch_packet(packet: &[u8], token: PunchToken) -> bool {
+    [PUNCH_MARKER, ACK_MARKER]
+        .iter()
+        .any(|marker| packet.strip_prefix(*marker) == Some(token.as_slice()))
+}
+
+async fn punch_hole(socket: &UdpSocket, peer: SocketAddr, token: PunchToken) -> Result<()> {
+    socket.connect(peer).await?;
+    let punch = [PUNCH_MARKER, &token].concat();
+    let ack = [ACK_MARKER, &token].concat();
+    tokio::time::timeout(PUNCH_TIMEOUT, async {
+        let mut interval = tokio::time::interval(PUNCH_INTERVAL);
+        let mut packet = [0; 64];
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    socket.send(&punch).await?;
+                }
+                received = socket.recv(&mut packet) => {
+                    if is_punch_packet(&packet[..received?], token) {
+                        for _ in 0..3 {
+                            socket.send(&ack).await?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .context("UDP hole punch timed out")?
+}
+
+async fn pump_punched(socket: UdpSocket, bridge: UdpSocket, token: PunchToken) -> Result<()> {
+    let ack = [ACK_MARKER, &token].concat();
+    let mut outgoing = vec![0; MAX_PACKET];
+    let mut incoming = vec![0; MAX_PACKET];
+    let idle = tokio::time::sleep(BRIDGE_IDLE);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            size = bridge.recv(&mut outgoing) => {
+                socket.send(&outgoing[..size?]).await?;
+            }
+            size = socket.recv(&mut incoming) => {
+                let packet = &incoming[..size?];
+                if is_punch_packet(packet, token) {
+                    if packet.strip_prefix(PUNCH_MARKER) == Some(token.as_slice()) {
+                        socket.send(&ack).await?;
+                    }
+                    continue;
+                }
+                bridge.send(packet).await?;
+            }
+            _ = &mut idle => return Ok(()),
+        }
+        idle.as_mut().reset(Instant::now() + BRIDGE_IDLE);
+    }
+}
+
+type Hosts = Arc<Mutex<HashMap<DeviceId, RegisteredHost>>>;
+type Punches = Arc<Mutex<HashMap<PunchToken, PendingPunch>>>;
+
+#[derive(Clone)]
+struct RegisteredHost {
+    connection: Connection,
+    framed: bool,
+}
+
+struct PendingPunch {
+    host: DeviceId,
+    client_address: SocketAddr,
+    host_address: oneshot::Sender<SocketAddr>,
+}
+
+struct PunchLifetime {
+    punches: Punches,
+    token: PunchToken,
+}
+
+impl Drop for PunchLifetime {
+    fn drop(&mut self) {
+        self.punches.lock().unwrap().remove(&self.token);
+    }
+}
 
 struct Registration {
     hosts: Hosts,
@@ -216,6 +465,7 @@ async fn serve_with_limits(
 ) {
     let allowed = Arc::new(allowed);
     let hosts = Hosts::default();
+    let punches = Punches::default();
     let pending = Arc::new(Semaphore::new(max_pending));
     let active = Arc::new(Semaphore::new(max_active));
     let mut connections = JoinSet::new();
@@ -228,6 +478,7 @@ async fn serve_with_limits(
                     continue;
                 };
                 let hosts = hosts.clone();
+                let punches = punches.clone();
                 let allowed = allowed.clone();
                 let active = active.clone();
                 let deadline = Instant::now() + HANDSHAKE;
@@ -239,7 +490,7 @@ async fn serve_with_limits(
                                 .await??;
                         let _active = active.try_acquire()?;
                         drop(permit);
-                        serve_connection(&connection, hosts, id, request, tx, rx).await
+                        serve_connection(&connection, hosts, punches, id, request, tx, rx).await
                     }.await;
                     connection.close(0u32.into(), b"relay request ended");
                     result
@@ -273,6 +524,7 @@ async fn authenticate(
 async fn serve_connection(
     connection: &Connection,
     hosts: Hosts,
+    punches: Punches,
     id: DeviceId,
     request: [u8; 33],
     mut tx: SendStream,
@@ -280,11 +532,17 @@ async fn serve_connection(
 ) -> Result<()> {
     let target: DeviceId = request[1..].try_into()?;
     match request[0] {
-        REGISTER if target == [0; 32] => {
+        REGISTER if target == [0; 32] || target == FRAMED_REGISTER => {
             let registration = {
                 let mut registered = hosts.lock().unwrap();
                 ensure!(!registered.contains_key(&id), "host is already registered");
-                registered.insert(id, connection.clone());
+                registered.insert(
+                    id,
+                    RegisteredHost {
+                        connection: connection.clone(),
+                        framed: target == FRAMED_REGISTER,
+                    },
+                );
                 Registration {
                     hosts: hosts.clone(),
                     id,
@@ -294,24 +552,100 @@ async fn serve_connection(
             connection.closed().await;
             drop(registration);
         }
-        ROUTE if target != id => {
+        ROUTE | PUNCH if target != id => {
             let host = hosts
                 .lock()
                 .unwrap()
                 .get(&target)
                 .cloned()
                 .context("host is not registered")?;
-            let (mut host_tx, mut host_rx) =
-                tokio::time::timeout(HANDSHAKE, host.open_bi()).await??;
-            tx.write_u8(READY).await?;
-            tokio::select! {
-                result = tokio::io::copy(&mut rx, &mut host_tx) => { result?; }
-                result = tokio::io::copy(&mut host_rx, &mut tx) => { result?; }
+            if request[0] == PUNCH {
+                ensure!(host.framed, "host does not support punching");
+                offer_punch(connection, &host.connection, punches, id, target, tx).await?;
+            } else {
+                let (mut host_tx, mut host_rx) =
+                    tokio::time::timeout(HANDSHAKE, host.connection.open_bi()).await??;
+                if host.framed {
+                    host_tx.write_u8(STREAM_ROUTE).await?;
+                }
+                tx.write_u8(READY).await?;
+                tokio::select! {
+                    result = tokio::io::copy(&mut rx, &mut host_tx) => { result?; }
+                    result = tokio::io::copy(&mut host_rx, &mut tx) => { result?; }
+                }
             }
+        }
+        PUNCH_HOST if target[16..] == [0; 16] => {
+            let token: PunchToken = target[..16].try_into()?;
+            let punch = {
+                let mut pending = punches.lock().unwrap();
+                let punch = pending.get(&token).context("unknown punch token")?;
+                ensure!(punch.host == id, "punch token belongs to another host");
+                pending.remove(&token).unwrap()
+            };
+            punch
+                .host_address
+                .send(connection.remote_address())
+                .map_err(|_| anyhow::anyhow!("punch offer expired"))?;
+            send_rendezvous(tx, punch.client_address, None).await?;
         }
         _ => anyhow::bail!("invalid relay request"),
     }
     Ok(())
+}
+
+async fn offer_punch(
+    connection: &Connection,
+    host: &Connection,
+    punches: Punches,
+    client: DeviceId,
+    target: DeviceId,
+    tx: SendStream,
+) -> Result<()> {
+    let (host_address, observed) = oneshot::channel();
+    let token: PunchToken = Identity::generate().seed()[..16].try_into()?;
+    {
+        let mut pending = punches.lock().unwrap();
+        ensure!(!pending.contains_key(&token), "punch token collision");
+        pending.insert(
+            token,
+            PendingPunch {
+                host: target,
+                client_address: connection.remote_address(),
+                host_address,
+            },
+        );
+    }
+    let _lifetime = PunchLifetime { punches, token };
+    let peer = tokio::select! {
+        result = tokio::time::timeout(HANDSHAKE, async {
+            let (mut offer, mut reply) = host.open_bi().await?;
+            offer.write_all(&[&[STREAM_PUNCH][..], &client, &token].concat()).await?;
+            ensure!(reply.read_u8().await? == READY, "host rejected punch offer");
+            Ok::<_, anyhow::Error>(observed.await?)
+        }) => result??,
+        error = connection.closed() => return Err(error.into()),
+        error = host.closed() => return Err(error.into()),
+    };
+    send_rendezvous(tx, peer, Some(token)).await
+}
+
+async fn send_rendezvous(
+    mut tx: SendStream,
+    peer: SocketAddr,
+    token: Option<PunchToken>,
+) -> Result<()> {
+    tokio::time::timeout(HANDSHAKE, async {
+        tx.write_u8(READY).await?;
+        tx.write_all(&encode_address(peer)).await?;
+        if let Some(token) = token {
+            tx.write_all(&token).await?;
+        }
+        tx.finish()?;
+        tx.stopped().await?;
+        anyhow::Ok(())
+    })
+    .await?
 }
 
 #[cfg(test)]

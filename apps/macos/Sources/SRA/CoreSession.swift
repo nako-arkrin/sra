@@ -1554,7 +1554,9 @@ final class CoreSession: ObservableObject {
             StageDiagnostics.record(.client, .handshake, resumed ? .resumed : .fresh)
             connectionRoute = route
             if let connected {
-                rememberEndpoint(payload, for: connected)
+                if route?.remembersEndpoint == true {
+                    rememberEndpoint(payload, for: connected)
+                }
                 automaticHosts.manualHosts.remove(connected)
                 resumableSessions.record(payload["session"] as? String, for: connected)
                 if let pending = pendingDirectAddress,

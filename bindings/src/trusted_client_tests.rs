@@ -59,7 +59,7 @@ fn cross_network_prefers_direct_then_relays_without_bypassing_trust() -> anyhow:
             });
             tokio::spawn(async move {
                 let _ = relay
-                    .register(&host_identity, direct, &Bridges::default())
+                    .register(&host_identity, direct, &Bridges::default(), |_| false)
                     .await;
             });
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -831,6 +831,7 @@ fn host_relay_edits_keep_saved_direct_address_and_session() -> anyhow::Result<()
                                 Some(relay),
                                 &client_node.identity,
                                 host_id,
+                                false,
                             )
                             .await
                             {
