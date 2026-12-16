@@ -749,8 +749,26 @@ final class MacHostBackend {
             windowCaptures.stop(window: id)
             return Data()
         }
-        let filter = SCContentFilter(desktopIndependentWindow: surface.window)
-        let size = WindowCaptureSize(filter: filter, fallbackFrame: surface.window.frame)
+        let isCustomPopover = surface.window.windowLayer > 0 && surface.window.windowLayer < 100
+        let liveFrame = Self.liveWindowBounds(windowID: surface.window.windowID) ?? surface.window.frame
+        let filter: SCContentFilter
+        let sourceRect: CGRect?
+        if surface.window.windowLayer == 0,
+           let display = audioDisplays.first(where: { $0.frame.intersects(liveFrame) }) {
+            // Display-scoped filter with single-window inclusion avoids macOS drawing the [📺👤] window-sharing pill
+            // on the window's titlebar while still isolating only this window.
+            filter = SCContentFilter(display: display, including: [surface.window])
+            sourceRect = CGRect(
+                x: max(0, liveFrame.minX - display.frame.minX),
+                y: max(0, liveFrame.minY - display.frame.minY),
+                width: min(liveFrame.width, display.frame.width),
+                height: min(liveFrame.height, display.frame.height)
+            )
+        } else {
+            filter = SCContentFilter(desktopIndependentWindow: surface.window)
+            sourceRect = nil
+        }
+        let size = WindowCaptureSize(filter: filter, fallbackFrame: liveFrame, sourceRect: sourceRect, opaque: !isCustomPopover)
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {
             ScreenCaptureFrameSource(filter: filter, window: id)
         }, screenshot: {
@@ -973,15 +991,12 @@ final class MacHostBackend {
         }
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
         let isFloatingChild = surface.window.windowLayer > 0
-        let target: AXUIElement?
-        if isFloatingChild {
-            target = accessibilityWindow(surface, in: app)
+        let target = accessibilityWindow(surface, in: app)
+        if isFloatingChild || target == nil {
             if !process.isActive {
                 Self.activateProcess(pid, windowID: surface.window.windowID)
             }
-        } else {
-            guard let resolvedTarget = accessibilityWindow(surface, in: app) else { return hover ? Data() : unresolved("no_ax_window") }
-            target = resolvedTarget
+        } else if let resolvedTarget = target {
             let sameTarget = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID &&
                 inputTarget?.launchDate == launchDate && inputWindow.map { CFEqual($0, resolvedTarget) } == true
             if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved("held_input") }
@@ -1036,7 +1051,9 @@ final class MacHostBackend {
             }
             if key.pressed { keys.insert(code) } else { keys.remove(code) }
         } else if let point = input.event.pointer {
-            let frame = target.flatMap(accessibilityBounds) ?? surface.window.frame
+            let frame = target.flatMap(accessibilityBounds)
+                ?? Self.liveWindowBounds(windowID: surface.window.windowID)
+                ?? surface.window.frame
             pointer = CGPoint(x: frame.minX + max(0, min(0.999, point.x)) * frame.width,
                               y: frame.minY + max(0, min(0.999, point.y)) * frame.height)
             let buttonChanged = buttons != point.buttons
@@ -1336,10 +1353,52 @@ final class MacHostBackend {
         return false
     }
 
+    private static func liveWindowBounds(windowID: CGWindowID) -> CGRect? {
+        guard windowID != 0,
+              let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let dict = list.first?[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: dict)
+    }
+
     private func accessibilityWindow(_ surface: Surface, in app: AXUIElement, exactIDOnly: Bool = false) -> AXUIElement? {
+        var candidates: [AXUIElement] = []
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-              let candidates = value as? [AXUIElement] else { return nil }
+        if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+           let list = value as? [AXUIElement] {
+            candidates.append(contentsOf: list)
+        }
+        // Include sheets attached to windows (e.g. Mac Catalyst / SwiftUI welcome & modal sheets)
+        for win in Array(candidates) {
+            var sheetsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, "AXSheets" as CFString, &sheetsRef) == .success,
+               let sheets = sheetsRef as? [AXUIElement] {
+                for sheet in sheets where !candidates.contains(where: { CFEqual($0, sheet) }) {
+                    candidates.append(sheet)
+                }
+            }
+        }
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(app, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children {
+                var roleRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
+                   let role = roleRef as? String,
+                   role == (kAXWindowRole as String) || role == (kAXSheetRole as String),
+                   !candidates.contains(where: { CFEqual($0, child) }) {
+                    candidates.append(child)
+                }
+            }
+        }
+        for attr in [kAXFocusedWindowAttribute as CFString, kAXMainWindowAttribute as CFString] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(app, attr, &ref) == .success,
+               let raw = ref, CFGetTypeID(raw) == AXUIElementGetTypeID() {
+                let el = unsafeDowncast(raw, to: AXUIElement.self)
+                if !candidates.contains(where: { CFEqual($0, el) }) { candidates.append(el) }
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
         let ids = candidates.map { window -> CGWindowID? in
             var id: CGWindowID = 0
             guard Self.getAXWindowID?(window, &id) == .success, id != 0 else { return nil }

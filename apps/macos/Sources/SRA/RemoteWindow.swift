@@ -256,6 +256,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             window.hasShadow = true
             window.isOpaque = false
             window.backgroundColor = .clear
+            canvas.layer?.backgroundColor = NSColor.clear.cgColor
         } else {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
@@ -281,7 +282,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             ])
         }
         window.acceptsMouseMovedEvents = true
-        window.center()
+        if !isChild {
+            window.center()
+        }
         if requestResize != nil {
             canvas.layer?.masksToBounds = true
             applyHostSize()
@@ -307,8 +310,13 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         } else {
             resizeViewport = nil
         }
-        surface.bounds = bounds
-        hostContentSize = Self.contentSize(bounds, synchronized: requestResize != nil)
+        surface.bounds = RemoteSurface.Bounds(
+            x: bounds.x ?? surface.bounds?.x,
+            y: bounds.y ?? surface.bounds?.y,
+            width: bounds.width,
+            height: bounds.height
+        )
+        hostContentSize = Self.contentSize(surface.bounds, synchronized: requestResize != nil)
         applyHostSize()
         if let pendingImage { display(pendingImage) }
     }
@@ -461,8 +469,13 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
 
     var stageLatency: StageLatency? { canvas.stageLatency }
-    func updateLatency(_ latency: StageLatency?) { canvas.stageLatency = canvas.reconnecting ? nil : latency }
-    func setLatencyOverlayVisible(_ visible: Bool) { canvas.showLatencyOverlay = visible }
+    func updateLatency(_ latency: StageLatency?) {
+        guard !isFloatingChild else { return }
+        canvas.stageLatency = canvas.reconnecting ? nil : latency
+    }
+    func setLatencyOverlayVisible(_ visible: Bool) {
+        canvas.showLatencyOverlay = isFloatingChild ? false : visible
+    }
 
     var isWaitingForFrame: Bool { canvas.isWaitingForFrame }
     var acceptsRemoteInteraction: Bool { canvas.acceptsRemoteInteraction }

@@ -27,27 +27,37 @@ struct WindowCaptureRequest: Decodable {
 struct WindowCaptureSize: Equatable {
     let width: Int
     let height: Int
+    let sourceRect: CGRect?
+    let opaque: Bool
 
-    init(width: Int, height: Int) {
+    init(width: Int, height: Int, sourceRect: CGRect? = nil, opaque: Bool = true) {
         self.width = width
         self.height = height
+        self.sourceRect = sourceRect
+        self.opaque = opaque
     }
 
     static let maxWidth = 4096
     static let maxHeight = 2160
 
-    init(contentSize: CGSize, fallbackFrame: CGRect = .zero, pointPixelScale: CGFloat) {
+    init(contentSize: CGSize, fallbackFrame: CGRect = .zero, pointPixelScale: CGFloat,
+         sourceRect: CGRect? = nil, opaque: Bool = true) {
         let size = (contentSize.width >= 1 && contentSize.height >= 1) ? contentSize : fallbackFrame.size
         let pixelScale = pointPixelScale > 0 ? pointPixelScale : 1
         let scale = min(pixelScale, CGFloat(Self.maxWidth) / max(1, size.width), CGFloat(Self.maxHeight) / max(1, size.height))
-        self.init(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)))
+        self.init(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)),
+                  sourceRect: sourceRect, opaque: opaque)
     }
 
-    init(filter: SCContentFilter, fallbackFrame: CGRect = .zero) {
+    init(filter: SCContentFilter, fallbackFrame: CGRect = .zero,
+         sourceRect: CGRect? = nil, opaque: Bool = true) {
+        let contentSize = sourceRect?.size ?? filter.contentRect.size
         self.init(
-            contentSize: filter.contentRect.size,
+            contentSize: contentSize,
             fallbackFrame: fallbackFrame,
-            pointPixelScale: CGFloat(filter.pointPixelScale)
+            pointPixelScale: CGFloat(filter.pointPixelScale),
+            sourceRect: sourceRect,
+            opaque: opaque
         )
     }
 
@@ -55,9 +65,11 @@ struct WindowCaptureSize: Equatable {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
+        if let sourceRect { config.sourceRect = sourceRect }
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
+        config.shouldBeOpaque = opaque
         config.captureResolution = .best
         if #available(macOS 14.2, *) { config.includeChildWindows = false }
         if #available(macOS 15.0, *) { config.presenterOverlayPrivacyAlertSetting = .never }
@@ -256,9 +268,11 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     func receive(status: SCFrameStatus, size: WindowCaptureSize, pixels: () -> Data?) {
-        guard status == .complete, lock.withLock({ self.size == size && !failed }), let data = pixels() else { return }
+        guard status == .complete,
+              lock.withLock({ self.size?.width == size.width && self.size?.height == size.height && !failed }),
+              let data = pixels() else { return }
         lock.withLock {
-            guard self.size == size, !failed else { return }
+            guard self.size?.width == size.width && self.size?.height == size.height, !failed else { return }
             latest = data
             fresh = true
             waitingSince = nil

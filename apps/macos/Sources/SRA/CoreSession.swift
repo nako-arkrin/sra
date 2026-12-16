@@ -949,9 +949,12 @@ final class CoreSession: ObservableObject {
         } else if let resize = payload["WindowResize"] as? [String: Any],
                   let id = (resize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
                   let bounds = resize["bounds"] as? [String: Int], let w = bounds["width"], let h = bounds["height"] {
-            pendingWindows[id]?.surface.bounds = .init(width: w, height: h)
-            windowSurfaces[id]?.bounds = .init(width: w, height: h)
-            detachedWindows.resize(id, bounds: .init(width: w, height: h))
+            let bx = bounds["x"] ?? windowSurfaces[id]?.bounds?.x
+            let by = bounds["y"] ?? windowSurfaces[id]?.bounds?.y
+            let nextBounds = RemoteSurface.Bounds(x: bx, y: by, width: w, height: h)
+            pendingWindows[id]?.surface.bounds = nextBounds
+            windowSurfaces[id]?.bounds = nextBounds
+            detachedWindows.resize(id, bounds: nextBounds)
             if let app = remoteWindows[id] {
                 let requestID = (resize["request_id"] as? NSNumber)?.uint64Value
                 proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, width: w, height: h, resizeRequestID: requestID))
