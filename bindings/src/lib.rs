@@ -873,10 +873,11 @@ fn valid_tailscale_address(address: SocketAddrV4) -> bool {
     matches!(address.ip().octets(), [100, 64..=127, _, _]) && address.port() != 0
 }
 
-/// Update the active client's Tailscale candidate for subsequent reconnect attempts.
+/// Update the active client's unverified discovery candidate for subsequent reconnect attempts.
 ///
 /// # Safety
-/// Handle must be live and strings must be NUL-terminated UTF-8.
+/// Handle must be live and nonnull strings must be NUL-terminated UTF-8. A
+/// null address clears the discovery candidate, leaving the saved route intact.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sra_update_client_tailscale(
     handle: *const SraHandle,
@@ -889,11 +890,16 @@ pub unsafe extern "C" fn sra_update_client_tailscale(
     let Some(peer) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
         return -1;
     };
-    let Some(address) = (unsafe { string(address) })
-        .and_then(|text| text.parse::<SocketAddrV4>().ok())
-        .filter(|address| valid_tailscale_address(*address))
-    else {
-        return -1;
+    let address = if address.is_null() {
+        None
+    } else {
+        let Some(address) = (unsafe { string(address) })
+            .and_then(|text| text.parse::<SocketAddrV4>().ok())
+            .filter(|address| valid_tailscale_address(*address))
+        else {
+            return -1;
+        };
+        Some(address)
     };
     if !handle.trust.knows_for(&peer, Direction::Outbound) {
         return SRA_ERR_NOT_PAIRED;
@@ -918,9 +924,10 @@ fn start_client(
     if trusted_only && !handle.trust.knows_for(&host, Direction::Outbound) {
         return SRA_ERR_NOT_PAIRED;
     }
-    if addresses
-        .tailscale
-        .is_some_and(|address| !valid_tailscale_address(address))
+    if [addresses.tailscale, addresses.discovered_tailscale]
+        .into_iter()
+        .flatten()
+        .any(|address| !valid_tailscale_address(address))
     {
         return -1;
     }
@@ -932,11 +939,12 @@ fn start_client(
     if addresses.lan.is_none()
         && addresses.direct.is_empty()
         && addresses.tailscale.is_none()
+        && addresses.discovered_tailscale.is_none()
         && relay.is_none()
     {
         return -1;
     }
-    let (tx, rx) = client::Commands::new(host, addresses.tailscale);
+    let (tx, rx) = client::Commands::new(host, addresses.discovered_tailscale);
     *current = Some(tx);
     let node = client::Node {
         identity: handle.identity.clone(),

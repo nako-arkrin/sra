@@ -25,20 +25,23 @@ struct NetworkAddresses: Encodable {
     let lan: String?
     let direct: [String]
     let tailscale: String?
+    let discoveredTailscale: String?
     let allowsFallback: Bool
     private let noRelay: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case lan, direct, tailscale
+        case discoveredTailscale = "discovered_tailscale"
         case noRelay = "no_relay"
     }
 
-    init(lan: String?, direct: [String], tailscale: String? = nil, allowsFallback: Bool = true,
+    init(lan: String?, direct: [String], tailscale: String? = nil, discoveredTailscale: String? = nil, allowsFallback: Bool = true,
          remembered: String? = nil, allowsLocalNetwork: Bool = true) {
         self.lan = allowsLocalNetwork ? lan : nil
         let candidates = (remembered.map { [$0] } ?? []) + (allowsFallback ? direct.filter { $0 != remembered } : [])
         self.direct = allowsLocalNetwork ? candidates : candidates.filter { !Self.isPrivateEndpoint($0) }
         self.tailscale = tailscale
+        self.discoveredTailscale = discoveredTailscale == tailscale ? nil : discoveredTailscale
         self.allowsFallback = allowsFallback
         noRelay = allowsFallback ? nil : true
     }
@@ -49,7 +52,7 @@ struct NetworkAddresses: Encodable {
     }
 
     func hasPath(relay: RelayConfiguration?) -> Bool {
-        lan != nil || !direct.isEmpty || tailscale != nil || (allowsFallback && relay != nil)
+        lan != nil || !direct.isEmpty || tailscale != nil || discoveredTailscale != nil || (allowsFallback && relay != nil)
     }
 
     private static func isPrivateEndpoint(_ endpoint: String) -> Bool {

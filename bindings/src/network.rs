@@ -20,6 +20,7 @@ pub(crate) struct Addresses {
     pub lan: Option<SocketAddr>,
     pub direct: Vec<SocketAddr>,
     pub tailscale: Option<SocketAddrV4>,
+    pub discovered_tailscale: Option<SocketAddrV4>,
     pub no_relay: bool,
 }
 
@@ -138,24 +139,26 @@ pub(crate) async fn connect(
 }
 
 async fn race_direct(addresses: &Addresses, host: DeviceId) -> Result<(quinn::Connection, Path)> {
-    let tailscale = addresses.tailscale.map(SocketAddr::V4);
+    let tailscale =
+        [addresses.tailscale, addresses.discovered_tailscale].map(|addr| addr.map(SocketAddr::V4));
     let lan = addresses
         .lan
-        .filter(|address| Some(*address) != tailscale)
+        .filter(|address| !tailscale.contains(&Some(*address)))
         .map(|address| ("lan", address));
     let direct = addresses
         .direct
         .iter()
         .copied()
-        .filter(|address| Some(*address) != addresses.lan && Some(*address) != tailscale)
+        .filter(|address| Some(*address) != addresses.lan && !tailscale.contains(&Some(*address)))
         .map(|address| ("direct", address));
     let mut attempts = JoinSet::new();
     let mut seen = HashSet::new();
-    for (kind, address) in lan
-        .into_iter()
-        .chain(direct)
-        .chain(tailscale.map(|address| ("tailscale", address)))
-    {
+    for (kind, address) in lan.into_iter().chain(direct).chain(
+        tailscale
+            .into_iter()
+            .flatten()
+            .map(|address| ("tailscale", address)),
+    ) {
         if !seen.insert(address) {
             continue;
         }
@@ -208,6 +211,7 @@ mod tests {
             direct: vec![direct.local_addr()?],
             tailscale: Some(tailscale),
             no_relay: true,
+            ..Addresses::default()
         };
         let accept = async {
             let (mut lan_probe, mut direct_probe) = ([0], [0]);
@@ -260,6 +264,44 @@ mod tests {
         .await??;
         assert_eq!(path.kind, "direct");
         assert_eq!(path.peer_endpoint, Some(address));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovered_tailscale_port_and_saved_port_race_with_pinned_identity() -> Result<()> {
+        let local = (Ipv4Addr::LOCALHOST, 0).into();
+        let host = Identity::generate();
+        let real = sra_transport::listen(local, &host)?;
+        let wrong = sra_transport::listen(local, &Identity::generate())?;
+        let (SocketAddr::V4(real_addr), SocketAddr::V4(wrong_addr)) =
+            (real.local_addr()?, wrong.local_addr()?)
+        else {
+            anyhow::bail!("expected IPv4 listeners");
+        };
+
+        for (saved, discovered) in [(real_addr, wrong_addr), (wrong_addr, real_addr)] {
+            let addresses = Addresses {
+                tailscale: Some(saved),
+                discovered_tailscale: Some(discovered),
+                ..Addresses::default()
+            };
+            let accept = async {
+                let fake = wrong.accept().await.context("missing wrong-port attempt")?;
+                let valid = real
+                    .accept()
+                    .await
+                    .context("missing correct-port attempt")?;
+                assert!(fake.await.is_err());
+                anyhow::Ok(valid.await?)
+            };
+            let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(accept, race_direct(&addresses, host.id()))
+            })
+            .await??;
+            assert_eq!(path.kind, "tailscale");
+            assert_eq!(path.peer_endpoint, Some(real_addr.into()));
+            assert_eq!(addresses.tailscale, Some(saved));
+        }
         Ok(())
     }
 
@@ -407,6 +449,7 @@ mod tests {
                 direct: vec![address],
                 tailscale,
                 no_relay: true,
+                ..Addresses::default()
             };
             let accept = async {
                 let incoming = endpoint
