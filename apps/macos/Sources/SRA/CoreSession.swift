@@ -272,6 +272,7 @@ final class CoreSession: ObservableObject {
     private(set) var activeApplications: [RemoteApp] = []
     private var catalogRefresh: [String: ContinuousClock.Instant] = [:]
     private var role: DeviceRole?
+    private var screenObserver: NSObjectProtocol?
     private var timer: Task<Void, Never>?
     @Published private var promptQueue: [PairingPrompt] = []
     private var approvedHostPeers: [String: ContinuousClock.Instant] = [:]
@@ -427,7 +428,19 @@ final class CoreSession: ObservableObject {
             pollTrust()
             if role?.hosts == true { startHost(handle, context: context) }
             if connects { _ = sra_discover(handle, 1_500) }
-            timer = Task { [weak self] in
+            if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, Self.experimentalRemoteWindows, self.connected != nil, !self.reconnecting else { return }
+                    self.sendClientDisplayMetrics()
+                }
+            }
+        }
+        timer = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(300))
                     guard !Task.isCancelled, let self else { return }
@@ -837,6 +850,14 @@ final class CoreSession: ObservableObject {
         default:
             return reason
         }
+    }
+
+    private func sendClientDisplayMetrics() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let width = UInt32(max(640, screen.frame.width.rounded()))
+        let height = UInt32(max(480, screen.frame.height.rounded()))
+        let scale = UInt32(max(1, min(3, screen.backingScaleFactor.rounded())))
+        sendRemoteCommand(["command": "client_display", "width": width, "height": height, "scale": scale])
     }
 
     @discardableResult
@@ -1671,6 +1692,9 @@ final class CoreSession: ObservableObject {
             if Self.experimentalRemoteWindows, playAppAudio {
                 sendRemoteCommand(["command": "audio", "enabled": true])
             }
+            if Self.experimentalRemoteWindows {
+                sendClientDisplayMetrics()
+            }
             requestCatalog()
         case "catalog":
             guard let peer = payload["peer"] as? String,
@@ -1880,6 +1904,10 @@ final class CoreSession: ObservableObject {
 
     private func stop() {
         timer?.cancel()
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         presenceSharing.stop()
         presenceRefresh?.cancel()
         presenceRefresh = nil

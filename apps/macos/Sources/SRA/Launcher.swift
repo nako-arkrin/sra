@@ -2,8 +2,15 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct FindApplicationsKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 extension FocusedValues {
-    @Entry var findApplications: (() -> Void)?
+    var findApplications: (() -> Void)? {
+        get { self[FindApplicationsKey.self] }
+        set { self[FindApplicationsKey.self] = newValue }
+    }
 }
 
 struct Launcher: View {

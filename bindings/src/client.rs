@@ -65,6 +65,11 @@ pub(crate) enum Command {
         height: u32,
         request_id: Option<u64>,
     },
+    ClientDisplay {
+        width: u32,
+        height: u32,
+        scale: u32,
+    },
     WindowContext {
         window: u64,
         request_id: Option<String>,
@@ -542,6 +547,21 @@ impl Node {
                                         window: Some(WindowId { value: window }), width, height, request_id,
                                     })).await?;
                                 }
+                            }
+                            Command::ClientDisplay {
+                                width,
+                                height,
+                                scale,
+                            } => {
+                                control
+                                    .send(Body::ClientDisplayMetrics(
+                                        sra_protocol::ClientDisplayMetrics {
+                                            width,
+                                            height,
+                                            scale,
+                                        },
+                                    ))
+                                    .await?;
                             }
                             Command::WindowContext { window, request_id } => {
                                 if window_context {

@@ -311,7 +311,7 @@ enum RemoteProxyHelper {
                 windows[surface.id] = window
                 window.showWindow(nil)
                 window.window?.makeKeyAndOrderFront(nil)
-                NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                NSRunningApplication.current.activate(options: .activateAllWindows)
                 app.activate()
             case .close:
                 let window = windows.removeValue(forKey: message.id)
@@ -329,7 +329,7 @@ enum RemoteProxyHelper {
                 guard let window = windows[message.id]?.window else { return }
                 if window.isMiniaturized { window.deminiaturize(nil) }
                 window.makeKeyAndOrderFront(nil)
-                NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                NSRunningApplication.current.activate(options: .activateAllWindows)
                 app.activate()
             case .resize:
                 guard let w = message.width, let h = message.height else { return }

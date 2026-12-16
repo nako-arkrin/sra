@@ -191,6 +191,13 @@ impl WindowManager for NativePlatform {
     fn window_stage(&self, stage: &'static str, window: u64) {
         let _ = self.request("window_stage", &(stage, window));
     }
+
+    fn set_client_display(&self, width: u32, height: u32, scale: u32) {
+        let _ = self.request(
+            "client_display",
+            &serde_json::json!({ "width": width, "height": height, "scale": scale }),
+        );
+    }
 }
 
 impl AppDiscovery for NativePlatform {

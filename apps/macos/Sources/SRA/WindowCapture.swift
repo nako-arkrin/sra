@@ -33,10 +33,13 @@ struct WindowCaptureSize: Equatable {
         self.height = height
     }
 
+    static let maxWidth = 4096
+    static let maxHeight = 2160
+
     init(contentSize: CGSize, fallbackFrame: CGRect = .zero, pointPixelScale: CGFloat) {
         let size = (contentSize.width >= 1 && contentSize.height >= 1) ? contentSize : fallbackFrame.size
         let pixelScale = pointPixelScale > 0 ? pointPixelScale : 1
-        let scale = min(pixelScale, 1920 / max(1, size.width), 1200 / max(1, size.height))
+        let scale = min(pixelScale, CGFloat(Self.maxWidth) / max(1, size.width), CGFloat(Self.maxHeight) / max(1, size.height))
         self.init(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)))
     }
 
@@ -283,7 +286,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     static func rgba(_ buffer: CVPixelBuffer, size: WindowCaptureSize) -> Data? {
         let width = size.width, height = size.height
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-              width > 0, height > 0, width <= 1920, height <= 1200,
+              width > 0, height > 0, width <= WindowCaptureSize.maxWidth, height <= WindowCaptureSize.maxHeight,
               width == CVPixelBufferGetWidth(buffer), height == CVPixelBufferGetHeight(buffer),
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }

@@ -113,6 +113,7 @@ pub trait WindowManager: Send + Sync {
         Ok(None)
     }
     fn window_stage(&self, _stage: &'static str, _window: u64) {}
+    fn set_client_display(&self, _width: u32, _height: u32, _scale: u32) {}
 }
 
 pub trait WindowRenderer: Send + Sync {

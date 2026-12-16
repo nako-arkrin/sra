@@ -4,18 +4,59 @@ import VirtualDisplayBridge
 
 @MainActor
 final class HostVirtualDisplay {
+    struct DisplayMode: Equatable {
+        let width: UInt32
+        let height: UInt32
+        let hiDPI: Bool
+
+        static let `default` = DisplayMode(width: 1920, height: 1200, hiDPI: true)
+
+        static func clamped(width: UInt32, height: UInt32, scale: UInt32) -> DisplayMode {
+            let hiDPI = scale >= 2
+            let maxW: Double = hiDPI ? 2048 : 3840
+            let maxH: Double = hiDPI ? 1200 : 2160
+            var w = max(640, Double(width))
+            var h = max(480, Double(height))
+            let ratio = min(1.0, maxW / w, maxH / h)
+            w = (w * ratio).rounded()
+            h = (h * ratio).rounded()
+            // Keep dimensions even for hardware video encoders
+            let evenW = max(640, UInt32(w) & ~1)
+            let evenH = max(480, UInt32(h) & ~1)
+            return DisplayMode(width: evenW, height: evenH, hiDPI: hiDPI)
+        }
+    }
+
     struct Screen {
         let bounds: () -> CGRect?
+        let updateMode: ((DisplayMode) -> Void)?
+
+        init(bounds: @escaping () -> CGRect?, updateMode: ((DisplayMode) -> Void)? = nil) {
+            self.bounds = bounds
+            self.updateMode = updateMode
+        }
     }
 
     private(set) var placementEpoch: UUID?
+    private(set) var preferredMode: DisplayMode = .default
     var enabled: Bool { placementEpoch != nil }
-    private let makeScreen: () -> Screen?
+    private let makeScreen: (DisplayMode) -> Screen?
     private var screen: Screen?
 
     init(enabled: Bool, makeScreen: (() -> Screen?)? = nil) {
         self.placementEpoch = enabled ? UUID() : nil
-        self.makeScreen = makeScreen ?? Self.createScreen
+        if let makeScreen {
+            self.makeScreen = { _ in makeScreen() }
+        } else {
+            self.makeScreen = { mode in Self.createScreen(mode: mode) }
+        }
+    }
+
+    func setPreferredMode(width: UInt32, height: UInt32, scale: UInt32) {
+        let next = DisplayMode.clamped(width: width, height: height, scale: scale)
+        guard next != preferredMode else { return }
+        preferredMode = next
+        screen?.updateMode?(next)
     }
 
     var bounds: CGRect? { screen?.bounds() }
@@ -30,9 +71,35 @@ final class HostVirtualDisplay {
         guard enabled else { return true }
         if bounds == nil {
             stop()
-            screen = makeScreen()
+            screen = makeScreen(preferredMode)
         }
         return bounds != nil
+    }
+
+    @discardableResult
+    func startCreationIfNeeded() -> Bool {
+        guard enabled else { return true }
+        if screen == nil {
+            screen = makeScreen(preferredMode)
+        }
+        return screen != nil
+    }
+
+    func prepareAsync(timeout: Duration = .seconds(3)) async -> Bool {
+        guard enabled else { return true }
+        if bounds != nil { return true }
+        let epoch = placementEpoch
+        guard startCreationIfNeeded() else { return false }
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while bounds == nil, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+            guard enabled, placementEpoch == epoch else { return false }
+        }
+        if bounds == nil {
+            stop()
+            return false
+        }
+        return true
     }
 
     func stop() { screen = nil }
@@ -63,7 +130,24 @@ final class HostVirtualDisplay {
                        y: display.minY + max(32, (display.height - window.height) / 2))
     }
 
-    private static func createScreen() -> Screen? {
+    private static func unmirrorAndPosition(id: CGDirectDisplayID, origin: CGPoint?) {
+        let needsUnmirror = CGDisplayIsInMirrorSet(id) != 0
+        let needsOrigin = origin.map { CGDisplayBounds(id).origin != $0 } ?? false
+        guard needsUnmirror || needsOrigin else { return }
+        var configuration: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&configuration) == .success, let configuration else { return }
+        if needsUnmirror {
+            _ = CGConfigureDisplayMirrorOfDisplay(configuration, id, kCGNullDirectDisplay)
+        }
+        if let origin, needsOrigin {
+            _ = CGConfigureDisplayOrigin(configuration, id, Int32(origin.x), Int32(origin.y))
+        }
+        if CGCompleteDisplayConfiguration(configuration, .forSession) != .success {
+            CGCancelDisplayConfiguration(configuration)
+        }
+    }
+
+    private static func createScreen(mode: DisplayMode) -> Screen? {
         let main = CGMainDisplayID()
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success else { return nil }
@@ -73,40 +157,24 @@ final class HostVirtualDisplay {
         }
         let origin = extendedOrigin(existing: existing.prefix(Int(count)).map { CGDisplayBounds($0) })
         var id: CGDirectDisplayID = 0
-        guard let display = SRACreateVirtualDisplay(&id) else { return nil }
-        let needsUnmirror = CGDisplayIsInMirrorSet(id) != 0
-        let needsOrigin = origin.map { CGDisplayBounds(id).origin != $0 } ?? false
-        if needsUnmirror || needsOrigin {
-            var configuration: CGDisplayConfigRef?
-            guard CGBeginDisplayConfiguration(&configuration) == .success, let configuration else { return nil }
-            if needsUnmirror,
-               CGConfigureDisplayMirrorOfDisplay(configuration, id, kCGNullDirectDisplay) != .success {
-                CGCancelDisplayConfiguration(configuration)
-                return nil
-            }
-            if let origin, needsOrigin,
-               CGConfigureDisplayOrigin(configuration, id, Int32(origin.x), Int32(origin.y)) != .success {
-                CGCancelDisplayConfiguration(configuration)
-                return nil
-            }
-            guard CGCompleteDisplayConfiguration(configuration, .forSession) == .success else { return nil }
-        }
-        let screen = Screen(bounds: { [display, id] in
+        guard let display = SRACreateVirtualDisplayWithSize(&id, mode.width, mode.height, mode.hiDPI ? 1 : 0) else { return nil }
+        unmirrorAndPosition(id: id, origin: origin)
+        return Screen(bounds: { [display, id, origin, existing, main] in
             withExtendedLifetime(display) {
+                if CGDisplayIsInMirrorSet(id) != 0 {
+                    unmirrorAndPosition(id: id, origin: origin)
+                }
                 let bounds = CGDisplayBounds(id)
-                guard CGDisplayIsActive(id) != 0, CGDisplayIsInMirrorSet(id) == 0,
-                      !bounds.isEmpty else { return nil }
+                guard CGDisplayIsActive(id) != 0,
+                      CGDisplayIsInMirrorSet(id) == 0,
+                      !bounds.isEmpty,
+                      CGDisplayCopyDisplayMode(id) != nil,
+                      !existing.contains(main) || CGMainDisplayID() == main else { return nil }
                 return bounds
             }
+        }, updateMode: { [display, id, origin] next in
+            _ = SRAUpdateVirtualDisplaySize(display, next.width, next.height, next.hiDPI ? 1 : 0)
+            unmirrorAndPosition(id: id, origin: origin)
         })
-        for attempt in 0..<20 {
-            if screen.bounds() != nil, !existing.contains(main) || CGMainDisplayID() == main {
-                return screen
-            }
-            if attempt < 19 {
-                Thread.sleep(forTimeInterval: 0.025)
-            }
-        }
-        return nil
     }
 }

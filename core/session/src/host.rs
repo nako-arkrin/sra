@@ -1098,6 +1098,15 @@ impl Runtime<'_> {
             Body::WindowResizeRequest(request) if self.window_resize_cap => {
                 self.resize_window(request, &policy, tx).await?;
             }
+            Body::ClientDisplayMetrics(metrics) => {
+                if metrics.width > 0 && metrics.height > 0 {
+                    self.host.platform.set_client_display(
+                        metrics.width,
+                        metrics.height,
+                        metrics.scale.clamp(1, 3),
+                    );
+                }
+            }
             Body::WindowMinimize(reference) => {
                 if let Some(window) = reference.window
                     && self.windows.contains_key(&window.value)

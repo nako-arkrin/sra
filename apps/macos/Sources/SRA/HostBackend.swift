@@ -53,6 +53,8 @@ final class MacHostBackend {
     private var inputWindow: AXUIElement?
     private var buttons: UInt32 = 0
     private var keys: Set<CGKeyCode> = []
+    private var savedHostCursor: CGPoint?
+    private var cursorRestoreTask: Task<Void, Never>?
     private var pointer = CGPoint.zero
     private let remoteEventSource = HostLocalInput.makeRemoteSource()
 
@@ -182,6 +184,12 @@ final class MacHostBackend {
             releaseInput()
             return Data()
         case "focus": return await focusWindow(body)
+        case "client_display":
+            struct Metrics: Decodable { let width: UInt32; let height: UInt32; let scale: UInt32 }
+            if let metrics = try? JSONDecoder().decode(Metrics.self, from: body) {
+                virtualDisplay.setPreferredMode(width: metrics.width, height: metrics.height, scale: metrics.scale)
+            }
+            return Data()
         case "is_running":
             guard let id = try? JSONDecoder().decode(UInt64.self, from: body) else { return nil }
             let running = processes.contains { pid, instance in
@@ -217,7 +225,7 @@ final class MacHostBackend {
     func setVirtualDisplayEnabled(_ enabled: Bool) {
         if !enabled, virtualDisplay.bounds != nil { releaseInput() }
         virtualDisplay.setEnabled(enabled)
-        if !connectedPeers.isEmpty { _ = prepareVirtualDisplayScreen() }
+        if !connectedPeers.isEmpty { startVirtualDisplayCreation() }
     }
 
     func setHostPeers(_ peers: Set<String>) {
@@ -225,21 +233,32 @@ final class MacHostBackend {
         if peers.isEmpty {
             virtualDisplay.stop()
         } else {
-            _ = prepareVirtualDisplayScreen()
+            startVirtualDisplayCreation()
         }
     }
 
-    private func prepareVirtualDisplayScreen() -> Bool {
-        guard virtualDisplay.prepare() else {
+    private func startVirtualDisplayCreation() {
+        guard virtualDisplay.enabled else { return }
+        guard virtualDisplay.startCreationIfNeeded() else {
+            StageDiagnostics.record(.host, .virtualDisplayUnavailable, .display_creation)
+            return
+        }
+        if virtualDisplay.bounds == nil {
+            Task { @MainActor [weak self] in _ = await self?.prepareVirtualDisplayScreen() }
+        }
+    }
+
+    private func prepareVirtualDisplayScreen() async -> Bool {
+        guard await virtualDisplay.prepareAsync() else {
             StageDiagnostics.record(.host, .virtualDisplayUnavailable, .display_creation)
             return false
         }
         return true
     }
 
-    private func virtualDisplayLaunchFailure() -> Data? {
+    private func virtualDisplayLaunchFailure() async -> Data? {
         guard virtualDisplay.enabled else { return nil }
-        guard prepareVirtualDisplayScreen() else { return Data(#""virtual_display_unavailable""#.utf8) }
+        guard await prepareVirtualDisplayScreen() else { return Data(#""virtual_display_unavailable""#.utf8) }
         guard accessibilityAllowed() else {
             StageDiagnostics.record(.host, .virtualDisplayUnavailable, .accessibility)
             return Data(#""virtual_display_accessibility_denied""#.utf8)
@@ -330,7 +349,7 @@ final class MacHostBackend {
         result = .unavailable
         guard let app = catalogApp(id: payload.value),
               let url = app.launchURL else { return nil }
-        if let failure = virtualDisplayLaunchFailure() {
+        if let failure = await virtualDisplayLaunchFailure() {
             result = .virtual_display
             return failure
         }
@@ -403,7 +422,7 @@ final class MacHostBackend {
             ? payload.window.flatMap { windows[$0] }.flatMap { $0.app.id == app.id ? $0 : nil }
             : nil
         let createsNewInstance = targetSurface == nil
-        if createsNewInstance, let failure = virtualDisplayLaunchFailure() { return failure }
+        if createsNewInstance, let failure = await virtualDisplayLaunchFailure() { return failure }
         let placementEpoch = virtualDisplay.placementEpoch
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
 
@@ -639,7 +658,7 @@ final class MacHostBackend {
 
     private nonisolated static func encode(_ image: CGImage) -> Data? {
         let width = image.width, height = image.height
-        guard width > 0, height > 0, width <= 1920, height <= 1200,
+        guard width > 0, height > 0, width <= WindowCaptureSize.maxWidth, height <= WindowCaptureSize.maxHeight,
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
@@ -713,7 +732,7 @@ final class MacHostBackend {
               launchDate == processes[surface.pid]?.launchDate else { return Data() }
         let app = AXUIElementCreateApplication(surface.pid)
         guard let target = accessibilityWindow(surface, in: app) else { return Data() }
-        if !isFocused(target, in: app) {
+        if !isFocused(target, in: app, pid: surface.pid) {
             _ = await focusSurface(surface, target: target, in: app, process: process)
         }
         return Data()
@@ -725,31 +744,81 @@ final class MacHostBackend {
               let (pid, entry) = processes.first(where: { $0.value.id == instance }),
               let process = NSRunningApplication(processIdentifier: pid),
               process.launchDate == entry.launchDate else { return nil }
+        Self.activateProcess(pid)
+        return Data()
+    }
+
+    private typealias GetProcessForPIDFn = @convention(c) (pid_t, UnsafeMutablePointer<UInt32>) -> Int32
+    private typealias SetFrontProcessWithOptionsFn = @convention(c) (UnsafePointer<UInt32>, UInt32, UInt32) -> Int32
+    private static let frontProcessFns: (getPSN: GetProcessForPIDFn, setFront: SetFrontProcessWithOptionsFn)? = {
+        guard let appSvc = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+              let sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let s1 = dlsym(appSvc, "GetProcessForPID"),
+              let s2 = dlsym(sl, "_SLPSSetFrontProcessWithOptions") else { return nil }
+        return (
+            unsafeBitCast(s1, to: GetProcessForPIDFn.self),
+            unsafeBitCast(s2, to: SetFrontProcessWithOptionsFn.self)
+        )
+    }()
+
+    private static func activateProcess(_ pid: pid_t, windowID: CGWindowID = 0) {
         let app = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        _ = process.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-        return Data()
+        if let fns = frontProcessFns {
+            var psn: [UInt32] = [0, 0]
+            let gotPSN = psn.withUnsafeMutableBufferPointer { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                return fns.getPSN(pid, base) == 0 && (buf[0] != 0 || buf[1] != 0)
+            }
+            if gotPSN {
+                psn.withUnsafeBufferPointer { buf in
+                    if let base = buf.baseAddress {
+                        // 0x200 == kCPSUserGenerated: forces foreground activation even from background on macOS 14+
+                        _ = fns.setFront(base, windowID, 0x200)
+                    }
+                }
+            }
+        }
+        _ = NSRunningApplication(processIdentifier: pid)?.activate(options: .activateAllWindows)
     }
 
     private func focusSurface(_ surface: Surface, target: AXUIElement, in app: AXUIElement,
                               process: NSRunningApplication) async -> Bool {
-        let onVirtualDisplay = ownedLaunches[surface.instance].map {
-            virtualDisplay.managesLaunch($0.placementEpoch, ownerConnected: connectedPeers.contains($0.peer))
-        } == true
         return await Self.raiseAndConfirmFocusAsync(shouldAbort: {
             self.stopped || HostLocalInput.isActive()
         }, raise: {
+            _ = AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             let raised = AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success
             let mainSet = AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue) == .success
+            _ = AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             let focusSet = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target) == .success
-            if !onVirtualDisplay {
-                _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                _ = process.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-            }
-            return raised || mainSet || focusSet
+            Self.activateProcess(surface.pid, windowID: surface.window.windowID)
+            return raised || mainSet || focusSet || process.isActive
         }, focused: {
-            self.isFocused(target, in: app)
+            self.isFocused(target, in: app, pid: surface.pid)
         })
+    }
+
+    private func captureHostCursorBeforeWarp() {
+        cursorRestoreTask?.cancel()
+        cursorRestoreTask = nil
+        if savedHostCursor == nil, let current = CGEvent(source: nil)?.location {
+            let onVirtual = virtualDisplay.bounds?.contains(current) == true
+            if !onVirtual { savedHostCursor = current }
+        }
+    }
+
+    private func scheduleHostCursorRestore() {
+        cursorRestoreTask?.cancel()
+        guard let target = savedHostCursor else { return }
+        cursorRestoreTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(25))
+            guard let self, !Task.isCancelled, !self.stopped, self.buttons == 0,
+                  !HostLocalInput.isActive() else { return }
+            self.savedHostCursor = nil
+            CGWarpMouseCursorPosition(target)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
     }
 
     private func inject(_ body: Data) async -> Data {
@@ -781,7 +850,7 @@ final class MacHostBackend {
         let sameTarget = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID &&
             inputTarget?.launchDate == launchDate && inputWindow.map { CFEqual($0, target) } == true
         if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved("held_input") }
-        if !isFocused(target, in: app) {
+        if !isFocused(target, in: app, pid: pid) {
             guard buttons == 0, keys.isEmpty else { return unresolved("held_input") }
             let previous = sameTarget ? buttons : 0
             guard Self.canRaiseForInput(input.event, previousButtons: previous) else {
@@ -798,7 +867,7 @@ final class MacHostBackend {
             inputTarget = (pid, surface.window.windowID, launchDate, surface.window.frame)
             inputWindow = target
         }
-        guard isFocused(target, in: app) else { return unresolved("not_focused") }
+        guard isFocused(target, in: app, pid: pid) else { return unresolved("not_focused") }
         guard !HostLocalInput.isActive() else { return localActivity }
         let flags = RemoteInput.flags(input.modifiers)
         if let text = input.event.textInsert?.text ?? input.event.text {
@@ -818,12 +887,23 @@ final class MacHostBackend {
            !(flags.contains(.maskCommand) && [UInt32(0x2b), 0x14, 0x0b].contains(key.usage)) {
             let event = CGEvent(keyboardEventSource: remoteEventSource, virtualKey: code, keyDown: key.pressed)
             event?.flags = flags
-            event?.postToPid(pid)
+            if process.isActive {
+                event?.post(tap: .cghidEventTap)
+            } else {
+                event?.postToPid(pid)
+            }
             if key.pressed { keys.insert(code) } else { keys.remove(code) }
         } else if let point = input.event.pointer {
-            let frame = surface.window.frame
+            let frame = accessibilityBounds(target) ?? surface.window.frame
             pointer = CGPoint(x: frame.minX + max(0, min(0.999, point.x)) * frame.width,
                               y: frame.minY + max(0, min(0.999, point.y)) * frame.height)
+            let buttonChanged = buttons != point.buttons
+            let dragging = buttons != 0 && buttons == point.buttons
+            if buttonChanged || dragging {
+                captureHostCursorBeforeWarp()
+                CGWarpMouseCursorPosition(pointer)
+                CGAssociateMouseAndMouseCursorPosition(1)
+            }
             for (bit, button, down, up) in [
                 (UInt32(1), CGMouseButton.left, CGEventType.leftMouseDown, CGEventType.leftMouseUp),
                 (UInt32(2), .right, .rightMouseDown, .rightMouseUp)
@@ -832,23 +912,38 @@ final class MacHostBackend {
                                     mouseCursorPosition: pointer, mouseButton: button)
                 event?.flags = flags
                 event?.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, point.clickCount ?? 1)))
-                event?.postToPid(pid)
+                event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(surface.window.windowID))
+                event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(surface.window.windowID))
+                event?.post(tap: .cghidEventTap)
             }
             if buttons == point.buttons {
                 let type: CGEventType = buttons & 1 != 0 ? .leftMouseDragged : buttons & 2 != 0 ? .rightMouseDragged : .mouseMoved
                 let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: type, mouseCursorPosition: pointer,
                                     mouseButton: buttons & 2 != 0 ? .right : .left)
                 event?.flags = flags
-                event?.postToPid(pid)
+                if dragging {
+                    event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(surface.window.windowID))
+                    event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(surface.window.windowID))
+                    event?.post(tap: .cghidEventTap)
+                } else {
+                    event?.postToPid(pid)
+                }
             }
             buttons = point.buttons
+            if buttonChanged && buttons == 0 {
+                scheduleHostCursorRestore()
+            }
         } else if let scroll = input.event.scroll {
+            captureHostCursorBeforeWarp()
+            CGWarpMouseCursorPosition(pointer)
+            CGAssociateMouseAndMouseCursorPosition(1)
             let event = CGEvent(scrollWheelEvent2Source: remoteEventSource, units: .pixel, wheelCount: 2,
                                 wheel1: Int32(max(-120, min(120, scroll.dy))),
                                 wheel2: Int32(max(-120, min(120, scroll.dx))), wheel3: 0)
             event?.location = pointer
             event?.flags = flags
-            event?.postToPid(pid)
+            event?.post(tap: .cghidEventTap)
+            scheduleHostCursorRestore()
         }
         return Data()
     }
@@ -1047,11 +1142,20 @@ final class MacHostBackend {
         }
     }
 
-    private func isFocused(_ target: AXUIElement, in app: AXUIElement) -> Bool {
+    private func isFocused(_ target: AXUIElement, in app: AXUIElement, pid: pid_t? = nil) -> Bool {
         var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
-        return CFEqual(focused, target)
+        if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+           let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+            return CFEqual(focused, target)
+        }
+        if let pid, NSRunningApplication(processIdentifier: pid)?.isActive == true {
+            var main: CFTypeRef?
+            if AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &main) == .success,
+               let main, CFGetTypeID(main) == AXUIElementGetTypeID() {
+                return CFEqual(main, target)
+            }
+        }
+        return false
     }
 
     private func accessibilityWindow(_ surface: Surface, in app: AXUIElement, exactIDOnly: Bool = false) -> AXUIElement? {

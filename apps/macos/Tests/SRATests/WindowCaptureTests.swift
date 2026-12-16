@@ -26,7 +26,7 @@ final class WindowCaptureTests: XCTestCase {
         )
         XCTAssertEqual(
             WindowCaptureSize(contentSize: CGSize(width: 2400, height: 1600), fallbackFrame: fallback, pointPixelScale: 2),
-            WindowCaptureSize(width: 1800, height: 1200)
+            WindowCaptureSize(width: 3240, height: 2160)
         )
     }
 

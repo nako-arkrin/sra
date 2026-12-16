@@ -147,6 +147,7 @@ message FileTransferResult {
   AppInstanceId instance = 4;
 }
 message RequestRejected { string reason = 1; }
+message ClientDisplayMetrics { uint32 width = 1; uint32 height = 2; uint32 scale = 3; }
 
 message Envelope {
   uint64 sequence = 1;
@@ -191,6 +192,7 @@ message Envelope {
     WindowContext window_context = 61;
     WindowContextRefresh window_context_refresh = 62;
     WindowResizeRequest window_resize_request = 63;
+    ClientDisplayMetrics client_display_metrics = 64;
     FilePermission file_permission = 55;
     FileTransferResult file_transfer_result = 56;
   }

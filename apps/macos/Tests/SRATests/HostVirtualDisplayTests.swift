@@ -125,4 +125,20 @@ final class HostVirtualDisplayTests: XCTestCase {
         let oversized = CGRect(x: 0, y: 0, width: 2500, height: 1500)
         XCTAssertEqual(HostVirtualDisplay.destination(for: oversized, on: display), CGPoint(x: 1944, y: -168))
     }
+
+    @MainActor
+    func testClientDisplayModeClampsAndPreservesAspectRatio() {
+        XCTAssertEqual(
+            HostVirtualDisplay.DisplayMode.clamped(width: 1728, height: 1117, scale: 2),
+            HostVirtualDisplay.DisplayMode(width: 1728, height: 1116, hiDPI: true)
+        )
+        XCTAssertEqual(
+            HostVirtualDisplay.DisplayMode.clamped(width: 2560, height: 1440, scale: 2),
+            HostVirtualDisplay.DisplayMode(width: 2048, height: 1152, hiDPI: true)
+        )
+        XCTAssertEqual(
+            HostVirtualDisplay.DisplayMode.clamped(width: 2560, height: 1440, scale: 1),
+            HostVirtualDisplay.DisplayMode(width: 2560, height: 1440, hiDPI: false)
+        )
+    }
 }
