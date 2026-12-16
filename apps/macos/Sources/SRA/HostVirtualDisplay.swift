@@ -73,12 +73,19 @@ final class HostVirtualDisplay {
         }
         let origin = extendedOrigin(existing: existing.prefix(Int(count)).map { CGDisplayBounds($0) })
         var id: CGDirectDisplayID = 0
-        guard let display = SRACreateVirtualDisplay(&id), CGDisplayIsInMirrorSet(id) == 0,
-              !existing.contains(main) || CGMainDisplayID() == main else { return nil }
-        if let origin, CGDisplayBounds(id).origin != origin {
+        guard let display = SRACreateVirtualDisplay(&id) else { return nil }
+        let needsUnmirror = CGDisplayIsInMirrorSet(id) != 0
+        let needsOrigin = origin.map { CGDisplayBounds(id).origin != $0 } ?? false
+        if needsUnmirror || needsOrigin {
             var configuration: CGDisplayConfigRef?
             guard CGBeginDisplayConfiguration(&configuration) == .success, let configuration else { return nil }
-            guard CGConfigureDisplayOrigin(configuration, id, Int32(origin.x), Int32(origin.y)) == .success else {
+            if needsUnmirror,
+               CGConfigureDisplayMirrorOfDisplay(configuration, id, kCGNullDirectDisplay) != .success {
+                CGCancelDisplayConfiguration(configuration)
+                return nil
+            }
+            if let origin, needsOrigin,
+               CGConfigureDisplayOrigin(configuration, id, Int32(origin.x), Int32(origin.y)) != .success {
                 CGCancelDisplayConfiguration(configuration)
                 return nil
             }
@@ -92,6 +99,14 @@ final class HostVirtualDisplay {
                 return bounds
             }
         })
-        return screen.bounds() != nil ? screen : nil
+        for attempt in 0..<20 {
+            if screen.bounds() != nil, !existing.contains(main) || CGMainDisplayID() == main {
+                return screen
+            }
+            if attempt < 19 {
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+        }
+        return nil
     }
 }

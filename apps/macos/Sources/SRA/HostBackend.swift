@@ -171,24 +171,25 @@ final class MacHostBackend {
         case "stop_capture":
             if let id = try? JSONDecoder().decode(UInt64.self, from: body) { windowCaptures.stop(window: id) }
             return Data()
-        case "input": return inject(body)
+        case "input": return await inject(body)
         case "resize_window": return resizeWindow(body)
         case "window_context": return windowContext(body)
         case "window_context_input":
             struct Request: Decodable { let input: RemoteInput; let peer: String }
             guard let request = try? JSONDecoder().decode(Request.self, from: body) else { return nil }
-            return inject(request.input, peer: request.peer)
+            return await inject(request.input, peer: request.peer)
         case "reset_input":
             releaseInput()
             return Data()
-        case "focus": return Data()
+        case "focus": return await focusWindow(body)
         case "is_running":
             guard let id = try? JSONDecoder().decode(UInt64.self, from: body) else { return nil }
             let running = processes.contains { pid, instance in
                 instance.id == id && NSRunningApplication(processIdentifier: pid)?.launchDate == instance.launchDate
             }
             return Data((running ? "true" : "false").utf8)
-        case "activate", "terminate": return nil
+        case "activate": return activateInstance(body)
+        case "terminate": return nil
         case "apps":
             let scan = self.scan
             let existingIcons = cachedIcons
@@ -702,12 +703,61 @@ final class MacHostBackend {
                       height: min(height, max(60, requested.height)))
     }
 
-    private func inject(_ body: Data) -> Data {
-        guard let input = try? JSONDecoder().decode(RemoteInput.self, from: body) else { return Data() }
-        return inject(input, peer: nil)
+    private func focusWindow(_ body: Data) async -> Data? {
+        guard !stopped, AXIsProcessTrusted(), screenRecordingAllowed(), !HostLocalInput.isActive(),
+              let id = try? JSONDecoder().decode(UInt64.self, from: body),
+              let surface = windows[id], model.policy.shares(surface.app.id),
+              surface.app.launchURL != nil,
+              let process = NSRunningApplication(processIdentifier: surface.pid),
+              let launchDate = process.launchDate,
+              launchDate == processes[surface.pid]?.launchDate else { return Data() }
+        let app = AXUIElementCreateApplication(surface.pid)
+        guard let target = accessibilityWindow(surface, in: app) else { return Data() }
+        if !isFocused(target, in: app) {
+            _ = await focusSurface(surface, target: target, in: app, process: process)
+        }
+        return Data()
     }
 
-    private func inject(_ input: RemoteInput, peer: String?) -> Data {
+    private func activateInstance(_ body: Data) -> Data? {
+        guard !stopped, AXIsProcessTrusted(), !HostLocalInput.isActive(),
+              let instance = try? JSONDecoder().decode(UInt64.self, from: body),
+              let (pid, entry) = processes.first(where: { $0.value.id == instance }),
+              let process = NSRunningApplication(processIdentifier: pid),
+              process.launchDate == entry.launchDate else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        _ = process.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        return Data()
+    }
+
+    private func focusSurface(_ surface: Surface, target: AXUIElement, in app: AXUIElement,
+                              process: NSRunningApplication) async -> Bool {
+        let onVirtualDisplay = ownedLaunches[surface.instance].map {
+            virtualDisplay.managesLaunch($0.placementEpoch, ownerConnected: connectedPeers.contains($0.peer))
+        } == true
+        return await Self.raiseAndConfirmFocusAsync(shouldAbort: {
+            self.stopped || HostLocalInput.isActive()
+        }, raise: {
+            let raised = AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success
+            let mainSet = AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue) == .success
+            let focusSet = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target) == .success
+            if !onVirtualDisplay {
+                _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                _ = process.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            }
+            return raised || mainSet || focusSet
+        }, focused: {
+            self.isFocused(target, in: app)
+        })
+    }
+
+    private func inject(_ body: Data) async -> Data {
+        guard let input = try? JSONDecoder().decode(RemoteInput.self, from: body) else { return Data() }
+        return await inject(input, peer: nil)
+    }
+
+    private func inject(_ input: RemoteInput, peer: String?) async -> Data {
         guard !stopped, let remoteEventSource, AXIsProcessTrusted(), screenRecordingAllowed(),
               let surface = windows[input.window.value], model.policy.shares(surface.app.id),
               surface.app.launchURL != nil,
@@ -738,17 +788,10 @@ final class MacHostBackend {
                 return hover ? Data() : unresolved("not_focused")
             }
             guard !HostLocalInput.isActive() else { return localActivity }
-            guard Self.raiseAndConfirmFocus(raise: {
-                guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else { return false }
-                _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
-                let onVirtualDisplay = ownedLaunches[surface.instance].map {
-                    virtualDisplay.managesLaunch($0.placementEpoch, ownerConnected: connectedPeers.contains($0.peer))
-                } == true
-                if !onVirtualDisplay {
-                    _ = process.activate(options: [])
-                }
-                return true
-            }, focused: { isFocused(target, in: app) }) else { return unresolved("focus_not_confirmed") }
+            guard await focusSurface(surface, target: target, in: app, process: process) else {
+                return HostLocalInput.isActive() ? localActivity : unresolved("focus_not_confirmed")
+            }
+            guard !stopped, windows[input.window.value]?.instance == surface.instance else { return Data() }
         }
         if !sameTarget {
             releaseInput()
@@ -816,6 +859,28 @@ final class MacHostBackend {
 
     static func raiseAndConfirmFocus(raise: () -> Bool, focused: () -> Bool) -> Bool {
         raise() && focused()
+    }
+
+    static func raiseAndConfirmFocusAsync(
+        attempts: Int = 12,
+        delay: Duration = .milliseconds(15),
+        shouldAbort: () -> Bool = { false },
+        raise: () -> Bool,
+        focused: () -> Bool
+    ) async -> Bool {
+        guard !shouldAbort(), raise() else { return false }
+        if focused() { return true }
+        let total = max(1, attempts)
+        for attempt in 1..<total {
+            try? await Task.sleep(for: delay)
+            if shouldAbort() { return false }
+            if focused() { return true }
+            if attempt == total / 2 {
+                _ = raise()
+                if focused() { return true }
+            }
+        }
+        return false
     }
 
     private func windowContext(_ body: Data) -> Data? {

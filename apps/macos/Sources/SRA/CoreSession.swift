@@ -1264,6 +1264,10 @@ final class CoreSession: ObservableObject {
             if !reconnecting, launchWatch.isWaiting(for: message.id) {
                 watchFirstFrame(window: message.id, instance: windowSurfaces[message.id]?.instance?.value)
             }
+        case .focus:
+            guard !reconnecting, !launchWatch.isWaiting(for: message.id) else { return }
+            activeProxyWindows.insert(message.id)
+            sendRemoteCommand(["command": "focus", "window": message.id])
         default: break
         }
     }

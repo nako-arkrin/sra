@@ -4,6 +4,7 @@
 - (void)setName:(NSString *)name;
 - (void)setVendorID:(unsigned int)vendorID;
 - (void)setProductID:(unsigned int)productID;
+- (void)setSerialNum:(unsigned int)serialNum;
 - (void)setSerialNumber:(unsigned int)serialNumber;
 - (void)setQueue:(dispatch_queue_t)queue;
 - (void)setMaxPixelsWide:(unsigned int)width;
@@ -21,6 +22,7 @@
 
 @protocol SRADisplaySettings
 - (void)setModes:(NSArray *)modes;
+- (void)setHiDPI:(unsigned int)hiDPI;
 @end
 
 @protocol SRADisplay
@@ -39,7 +41,10 @@ NSObject *SRACreateVirtualDisplay(CGDirectDisplayID *displayID) {
         ![displayClass instancesRespondToSelector:@selector(displayID)] ||
         ![modeClass instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:)] ||
         ![settingsClass instancesRespondToSelector:@selector(setModes:)]) return nil;
-    for (NSString *selector in @[@"setName:", @"setVendorID:", @"setProductID:", @"setSerialNumber:",
+    BOOL hasSerialNum = [descriptorClass instancesRespondToSelector:@selector(setSerialNum:)];
+    BOOL hasSerialNumber = [descriptorClass instancesRespondToSelector:@selector(setSerialNumber:)];
+    if (!hasSerialNum && !hasSerialNumber) return nil;
+    for (NSString *selector in @[@"setName:", @"setVendorID:", @"setProductID:",
                                  @"setQueue:", @"setMaxPixelsWide:", @"setMaxPixelsHigh:", @"setSizeInMillimeters:",
                                  @"setWhitePoint:", @"setRedPrimary:", @"setGreenPrimary:", @"setBluePrimary:"]) {
         if (![descriptorClass instancesRespondToSelector:NSSelectorFromString(selector)]) return nil;
@@ -50,8 +55,13 @@ NSObject *SRACreateVirtualDisplay(CGDirectDisplayID *displayID) {
     [descriptor setName:@"SRA Virtual Display"];
     [descriptor setVendorID:0x5352];
     [descriptor setProductID:0x41];
-    [descriptor setSerialNumber:1];
-    [descriptor setQueue:dispatch_get_main_queue()];
+    if (hasSerialNum) {
+        [descriptor setSerialNum:1];
+    } else {
+        [descriptor setSerialNumber:1];
+    }
+    dispatch_queue_t queue = dispatch_queue_create("io.github.nako-arkrin.sra.virtual-display", DISPATCH_QUEUE_SERIAL);
+    [descriptor setQueue:queue];
     [descriptor setMaxPixelsWide:width];
     [descriptor setMaxPixelsHigh:height];
     [descriptor setSizeInMillimeters:CGSizeMake(508, 286)];
@@ -63,10 +73,14 @@ NSObject *SRACreateVirtualDisplay(CGDirectDisplayID *displayID) {
     NSObject<SRADisplay> *display = [[displayClass alloc] initWithDescriptor:descriptor];
     id<SRADisplayMode> mode = [[modeClass alloc] initWithWidth:width height:height refreshRate:60];
     id<SRADisplaySettings> settings = [[settingsClass alloc] init];
+    if ([settingsClass instancesRespondToSelector:@selector(setHiDPI:)]) {
+        [settings setHiDPI:0];
+    }
     if (mode) [settings setModes:@[mode]];
-    BOOL ready = mode && settings && [display applySettings:settings];
+    BOOL ready = display && mode && settings && [display applySettings:settings];
     *displayID = ready ? display.displayID : kCGNullDirectDisplay;
 #if !__has_feature(objc_arc)
+    dispatch_release(queue);
     [(id)descriptor release];
     [(id)mode release];
     [(id)settings release];

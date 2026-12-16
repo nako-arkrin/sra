@@ -19,6 +19,36 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testAsyncRaiseConfirmsDelayedFocusAndAbortsOnInterruption() async {
+        var checks = 0
+        let confirmed = await MacHostBackend.raiseAndConfirmFocusAsync(
+            attempts: 4,
+            delay: .milliseconds(1),
+            raise: { true },
+            focused: {
+                checks += 1
+                return checks >= 3
+            }
+        )
+        XCTAssertTrue(confirmed)
+        XCTAssertEqual(checks, 3)
+
+        var abortedChecks = 0
+        let aborted = await MacHostBackend.raiseAndConfirmFocusAsync(
+            attempts: 6,
+            delay: .milliseconds(1),
+            shouldAbort: { abortedChecks >= 1 },
+            raise: { true },
+            focused: {
+                abortedChecks += 1
+                return false
+            }
+        )
+        XCTAssertFalse(aborted)
+        XCTAssertEqual(abortedChecks, 1)
+    }
+
+    @MainActor
     func testNativeMenuPreservesAppMenuAndRoutesOnlyCurrentEnabledItems() throws {
         let edit = RemoteWindowContext.Item(id: "edit", title: "Edit", enabled: true, checked: false,
                                             shortcut: "", modifiers: 0, children: [
