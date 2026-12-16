@@ -449,13 +449,14 @@ pub unsafe extern "C" fn sra_start_host(
     let serving_host = host.clone();
     let relay = handle.relay.subscribe();
     let relay_identity = handle.identity.clone();
+    let relay_trust = handle.trust.clone();
     let task = handle.runtime.spawn(async move {
         let _discovery = discovery;
         let handshakes = Arc::new(tokio::sync::Semaphore::new(16));
         let mut sessions = tokio::task::JoinSet::new();
         let bridges = Bridges::default();
         let local = SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()));
-        let register = network::register_host(relay, &relay_identity, local, &bridges);
+        let register = network::register_host(relay, &relay_identity, local, &bridges, &relay_trust);
         tokio::pin!(register);
         callbacks.event("host_started", json!({ "port": address.port(), "host_generation": generation }));
         loop {

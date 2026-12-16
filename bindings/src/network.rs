@@ -4,7 +4,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use sra_relay::{Bridges, Relay, Route};
-use sra_security::{DeviceId, Identity};
+use sra_security::{DeviceId, Direction, Identity};
+use sra_session::Trust;
 use tokio::sync::watch;
 
 const PROBE: Duration = Duration::from_millis(750);
@@ -40,13 +41,19 @@ pub(crate) async fn register_host(
     identity: &Identity,
     local: SocketAddr,
     bridges: &Bridges,
+    trust: &Trust,
 ) {
     loop {
         let relay = *config.borrow_and_update();
         let register = async {
             if let Some(relay) = relay {
                 loop {
-                    let _ = relay.register(identity, local, bridges).await;
+                    let trust = trust.clone();
+                    let _ = relay
+                        .register(identity, local, bridges, move |peer| {
+                            trust.knows_for(&peer, Direction::Inbound)
+                        })
+                        .await;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
@@ -69,7 +76,9 @@ pub(crate) async fn connect(
     relay: Option<Relay>,
     identity: &Identity,
     host: DeviceId,
+    can_punch: bool,
 ) -> Result<(quinn::Connection, Path)> {
+    let relay = relay.filter(|_| !addresses.no_relay);
     let mut last_error = None;
     let tailscale = addresses.tailscale.map(SocketAddr::V4);
     let lan = addresses
@@ -123,7 +132,26 @@ pub(crate) async fn connect(
     }
     if let Some(relay) = relay {
         let endpoint = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
-        let route = relay.route(identity, host, endpoint.local_addr()?).await?;
+        let local = endpoint.local_addr()?;
+        if can_punch
+            && let Ok(route) = relay.punch(identity, host, local).await
+            && let Ok(Ok(connection)) = tokio::time::timeout(
+                PROBE,
+                sra_transport::connect(&endpoint, route.address, host),
+            )
+            .await
+        {
+            return Ok((
+                connection,
+                Path {
+                    kind: "hole_punch",
+                    peer_endpoint: route.peer_endpoint,
+                    relay: Some(route),
+                    _endpoint: endpoint,
+                },
+            ));
+        }
+        let route = relay.route(identity, host, local).await?;
         let connection = sra_transport::connect(&endpoint, route.address, host).await?;
         return Ok((
             connection,
@@ -143,6 +171,105 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn paired_client_uses_punched_quic_and_unpaired_client_uses_relay() -> Result<()> {
+        let local = (Ipv4Addr::LOCALHOST, 0).into();
+        let host = Identity::generate();
+        let paired = Identity::generate();
+        let unpaired = Identity::generate();
+        let relay_identity = Identity::generate();
+        let listener = sra_transport::listen(local, &relay_identity)?;
+        let relay = Relay {
+            address: listener.local_addr()?,
+            id: relay_identity.id(),
+        };
+        let server = tokio::spawn(sra_relay::serve(
+            listener,
+            [host.id(), paired.id(), unpaired.id()].into(),
+        ));
+        let endpoint = sra_transport::listen(local, &host)?;
+        let host_address = endpoint.local_addr()?;
+        let host_id = host.id();
+        let paired_id = paired.id();
+        let registration = tokio::spawn(async move {
+            relay
+                .register(&host, host_address, &Bridges::default(), move |peer| {
+                    peer == paired_id
+                })
+                .await
+        });
+        let local_probe = sra_transport::client(local)?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while relay
+                .route(&paired, host_id, local_probe.local_addr()?)
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+
+        let addresses = Addresses::default();
+        assert!(
+            connect(&addresses, None, &paired, host_id, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            connect(
+                &Addresses {
+                    no_relay: true,
+                    ..Addresses::default()
+                },
+                Some(relay),
+                &paired,
+                host_id,
+                true,
+            )
+            .await
+            .is_err()
+        );
+        for (client, kind) in [(&paired, "hole_punch"), (&unpaired, "relay")] {
+            let accept = async {
+                let incoming = endpoint
+                    .accept()
+                    .await
+                    .context("missing incoming connection")?;
+                let connection = incoming.await?;
+                let (mut tx, mut rx) = connection.accept_bi().await?;
+                let mut payload = [0];
+                rx.read_exact(&mut payload).await?;
+                tx.write_all(&payload).await?;
+                tx.finish()?;
+                tx.stopped().await?;
+                anyhow::Ok(())
+            };
+            let send = async {
+                let (connection, path) =
+                    connect(&addresses, Some(relay), client, host_id, true).await?;
+                assert_eq!(path.kind, kind);
+                assert_eq!(path.peer_endpoint.is_some(), kind == "hole_punch");
+                let (mut tx, mut rx) = connection.open_bi().await?;
+                tx.write_all(b"x").await?;
+                tx.finish()?;
+                let mut payload = [0];
+                rx.read_exact(&mut payload).await?;
+                assert_eq!(&payload, b"x");
+                anyhow::Ok((connection, path))
+            };
+            tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::try_join!(accept, send)
+            })
+            .await
+            .with_context(|| format!("timed out exchanging data over {kind}"))??;
+        }
+        registration.abort();
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn only_direct_candidate_can_handshake_after_probe_timeout() -> Result<()> {
         let host = Identity::generate();
         let client = Identity::generate();
@@ -160,7 +287,7 @@ mod tests {
             anyhow::Ok(incoming.await?)
         };
         let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::try_join!(accept, connect(&addresses, None, &client, host.id()))
+            tokio::try_join!(accept, connect(&addresses, None, &client, host.id(), false))
         })
         .await??;
         assert_eq!(path.kind, "direct");
@@ -197,7 +324,7 @@ mod tests {
                 anyhow::Ok(incoming.await?)
             };
             let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::try_join!(accept, connect(&addresses, None, &client, host.id()))
+                tokio::try_join!(accept, connect(&addresses, None, &client, host.id(), false))
             })
             .await??;
             assert_eq!(path.kind, kind);
@@ -230,7 +357,7 @@ mod tests {
             )
         };
         let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::try_join!(accept, connect(&addresses, None, &client, host.id()))
+            tokio::try_join!(accept, connect(&addresses, None, &client, host.id(), false))
         })
         .await??;
         assert_eq!(path.kind, "tailscale");
@@ -255,7 +382,10 @@ mod tests {
                 .await
         };
         let (incoming, result) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(accept, connect(&addresses, None, &client, paired_host.id()))
+            tokio::join!(
+                accept,
+                connect(&addresses, None, &client, paired_host.id(), false)
+            )
         })
         .await?;
         assert!(incoming.is_err());
@@ -287,7 +417,7 @@ mod tests {
             )
         };
         let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::try_join!(accept, connect(&addresses, None, &client, host.id()))
+            tokio::try_join!(accept, connect(&addresses, None, &client, host.id(), false))
         })
         .await??;
         assert_eq!(path.kind, "tailscale");
