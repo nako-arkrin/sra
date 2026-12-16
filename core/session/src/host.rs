@@ -1004,7 +1004,14 @@ impl Runtime<'_> {
                     Err(error) if error.is::<sra_platform_api::ScreenRecordingDenied>() => {
                         return reject(tx, "screen_recording_denied").await;
                     }
-                    Err(_) => return reject(tx, "platform could not launch application").await,
+                    Err(error) => {
+                        let reason = error
+                            .downcast_ref::<sra_platform_api::VirtualDisplayUnavailable>()
+                            .map_or("platform could not launch application", |error| {
+                                error.reason()
+                            });
+                        return reject(tx, reason).await;
+                    }
                 };
                 let id = launch.instance;
                 let managed = self.launched.entry(id).or_insert_with(|| Launched {
@@ -1710,10 +1717,12 @@ impl Runtime<'_> {
                 self.file_staging.remove_completed(&incoming.path);
                 return file_result(tx, transfer_id, false, "screen_recording_denied", None).await;
             }
-            Err(_) => {
+            Err(error) => {
                 self.file_staging.remove_completed(&incoming.path);
-                return file_result(tx, transfer_id, false, "platform could not open file", None)
-                    .await;
+                let reason = error
+                    .downcast_ref::<sra_platform_api::VirtualDisplayUnavailable>()
+                    .map_or("platform could not open file", |error| error.reason());
+                return file_result(tx, transfer_id, false, reason, None).await;
             }
         };
         let id = launch.instance;

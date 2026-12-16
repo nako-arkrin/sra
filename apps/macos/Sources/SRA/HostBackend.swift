@@ -33,6 +33,7 @@ final class MacHostBackend {
     private let peerIsTrusted: (String) -> Bool
     private let audioEnabled: () -> Bool
     private let virtualDisplay: HostVirtualDisplay
+    private let accessibilityAllowed: () -> Bool
     private var connectedPeers: Set<String> = []
     private var audioDisplays: [SCDisplay] = []
     private var audioStreams: [UInt64: AppAudioCapture] = [:]
@@ -109,6 +110,8 @@ final class MacHostBackend {
          audioEnabled: @escaping () -> Bool = { false },
          virtualDisplayEnabled: Bool = false,
          peerIsTrusted: @escaping (String) -> Bool = { _ in false },
+         accessibilityAllowed: @escaping () -> Bool = AXIsProcessTrusted,
+         makeVirtualScreen: (() -> HostVirtualDisplay.Screen?)? = nil,
          fileOpener: FileOpener? = nil) {
         self.model = model
         self.scan = scan
@@ -116,7 +119,8 @@ final class MacHostBackend {
         self.screenRecordingAllowed = screenRecordingAllowed
         self.peerIsTrusted = peerIsTrusted
         self.audioEnabled = audioEnabled
-        self.virtualDisplay = HostVirtualDisplay(enabled: virtualDisplayEnabled)
+        self.virtualDisplay = HostVirtualDisplay(enabled: virtualDisplayEnabled, makeScreen: makeVirtualScreen)
+        self.accessibilityAllowed = accessibilityAllowed
         self.fileOpener = fileOpener
     }
 
@@ -212,7 +216,7 @@ final class MacHostBackend {
     func setVirtualDisplayEnabled(_ enabled: Bool) {
         if !enabled, virtualDisplay.bounds != nil { releaseInput() }
         virtualDisplay.setEnabled(enabled)
-        if !connectedPeers.isEmpty { _ = prepareVirtualDisplay() }
+        if !connectedPeers.isEmpty { _ = prepareVirtualDisplayScreen() }
     }
 
     func setHostPeers(_ peers: Set<String>) {
@@ -220,21 +224,26 @@ final class MacHostBackend {
         if peers.isEmpty {
             virtualDisplay.stop()
         } else {
-            _ = prepareVirtualDisplay()
+            _ = prepareVirtualDisplayScreen()
         }
     }
 
-    private func prepareVirtualDisplay() -> Bool {
-        guard virtualDisplay.enabled else { return true }
-        guard AXIsProcessTrusted() else {
-            StageDiagnostics.record(.host, .virtualDisplayUnavailable, .accessibility)
-            return false
-        }
+    private func prepareVirtualDisplayScreen() -> Bool {
         guard virtualDisplay.prepare() else {
             StageDiagnostics.record(.host, .virtualDisplayUnavailable, .display_creation)
             return false
         }
         return true
+    }
+
+    private func virtualDisplayLaunchFailure() -> Data? {
+        guard virtualDisplay.enabled else { return nil }
+        guard prepareVirtualDisplayScreen() else { return Data(#""virtual_display_unavailable""#.utf8) }
+        guard accessibilityAllowed() else {
+            StageDiagnostics.record(.host, .virtualDisplayUnavailable, .accessibility)
+            return Data(#""virtual_display_accessibility_denied""#.utf8)
+        }
+        return nil
     }
 
     func stopAudio() {
@@ -319,7 +328,11 @@ final class MacHostBackend {
         guard screenRecordingAllowed() else { return Data(#""screen_recording_denied""#.utf8) }
         result = .unavailable
         guard let app = catalogApp(id: payload.value),
-              let url = app.launchURL, prepareVirtualDisplay() else { return nil }
+              let url = app.launchURL else { return nil }
+        if let failure = virtualDisplayLaunchFailure() {
+            result = .virtual_display
+            return failure
+        }
         let placementEpoch = virtualDisplay.placementEpoch
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
         let configuration = NSWorkspace.OpenConfiguration()
@@ -389,7 +402,7 @@ final class MacHostBackend {
             ? payload.window.flatMap { windows[$0] }.flatMap { $0.app.id == app.id ? $0 : nil }
             : nil
         let createsNewInstance = targetSurface == nil
-        guard !createsNewInstance || prepareVirtualDisplay() else { return nil }
+        if createsNewInstance, let failure = virtualDisplayLaunchFailure() { return failure }
         let placementEpoch = virtualDisplay.placementEpoch
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
 

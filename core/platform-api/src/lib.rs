@@ -35,6 +35,29 @@ impl std::fmt::Display for ScreenRecordingDenied {
 
 impl std::error::Error for ScreenRecordingDenied {}
 
+#[derive(Clone, Copy, Debug)]
+pub enum VirtualDisplayUnavailable {
+    Creation,
+    Accessibility,
+}
+
+impl VirtualDisplayUnavailable {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Creation => "virtual_display_unavailable",
+            Self::Accessibility => "virtual_display_accessibility_denied",
+        }
+    }
+}
+
+impl std::fmt::Display for VirtualDisplayUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for VirtualDisplayUnavailable {}
+
 #[derive(Debug)]
 pub struct InputTargetUnavailable(pub Option<&'static str>);
 
