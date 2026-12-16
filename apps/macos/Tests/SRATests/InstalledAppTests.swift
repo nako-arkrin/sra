@@ -97,6 +97,46 @@ final class InstalledAppTests: XCTestCase {
         XCTAssertNil(host.catalogApp(id: expected.id))
     }
 
+    @MainActor
+    func testVirtualDisplayLaunchReportsCreationAndAccessibilityFailures() async throws {
+        let root = try makeCatalog()
+        defer { try? files.removeItem(at: root) }
+        _ = try makeApp("Editor", at: root)
+        let scanned = InstalledApp.scan(directories: [root])
+        let app = try XCTUnwrap(scanned.first)
+        let suite = "SRA-InstalledAppTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(defaults: defaults)
+        model.sharing = .all
+        var attempts = 0
+        var canCreateScreen = false
+        let host = MacHostBackend(
+            model: model, scan: { scanned }, screenRecordingAllowed: { true },
+            virtualDisplayEnabled: true, peerIsTrusted: { $0 == "peer" },
+            accessibilityAllowed: { false }, makeVirtualScreen: {
+                attempts += 1
+                guard canCreateScreen else { return nil }
+                return .init(bounds: { CGRect(x: 1600, y: 0, width: 1920, height: 1080) })
+            }
+        )
+        _ = await host.request("apps", body: Data())
+        host.setHostPeers(["peer"])
+        XCTAssertEqual(attempts, 1)
+
+        let request = try JSONSerialization.data(withJSONObject: ["value": app.id, "peer": "peer"])
+        let creationFailure = await host.launch(request)
+        XCTAssertEqual(creationFailure, Data(#""virtual_display_unavailable""#.utf8))
+        XCTAssertEqual(attempts, 2)
+
+        canCreateScreen = true
+        host.setHostPeers(["peer"])
+        XCTAssertEqual(attempts, 3)
+        let permissionFailure = await host.launch(request)
+        XCTAssertEqual(permissionFailure, Data(#""virtual_display_accessibility_denied""#.utf8))
+        XCTAssertEqual(attempts, 3)
+    }
+
     private func withCatalog(_ test: (URL) throws -> Void) throws {
         let root = try makeCatalog()
         defer { try? files.removeItem(at: root) }

@@ -77,6 +77,8 @@
 "Change these permissions any time in System Settings." = "你可以随时在系统设置中更改这些权限。";
 "Screen Recording" = "屏幕录制";
 "Host has not authorized Screen Recording." = "Host 未授权屏幕录制";
+"The Host could not create an independent virtual display. The app was not opened on a physical display." = "主机无法创建独立虚拟显示器，应用未在实体显示器上打开。";
+"The Host has not authorized Accessibility to place windows on the virtual display. The app was not opened on a physical display." = "主机未授权辅助功能，无法将窗口放到虚拟显示器上；应用未在实体显示器上打开。";
 "Input was not sent because the Host could not verify the target window." = "主机无法确认目标窗口，未发送输入。";
 "The app opened on the Host, but no shareable window was found." = "应用已在主机打开，但没有找到可共享的窗口";
 "A window was found, but no picture has arrived yet." = "已找到窗口，但还没收到画面";
