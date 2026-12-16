@@ -49,7 +49,7 @@ async fn relay_cannot_substitute_host_identity() -> Result<()> {
     let host_id = host.id();
     let registration = tokio::spawn(async move {
         relay
-            .register(&host, impostor_address, &Bridges::default())
+            .register(&host, impostor_address, &Bridges::default(), |_| false)
             .await
     });
     let endpoint = sra_transport::client(local())?;
@@ -112,8 +112,11 @@ async fn application_bytes_are_not_visible_in_forwarded_packets() -> Result<()> 
         }
         anyhow::Ok(())
     });
-    let registration =
-        tokio::spawn(async move { relay.register(&host, wire_addr, &Bridges::default()).await });
+    let registration = tokio::spawn(async move {
+        relay
+            .register(&host, wire_addr, &Bridges::default(), |_| false)
+            .await
+    });
     let endpoint = sra_transport::client(local())?;
     let route = route(relay, &client, host_id, endpoint.local_addr()?).await?;
     tokio::time::timeout(Duration::from_secs(5), async {

@@ -8,13 +8,14 @@
 "Direct First" = "优先直连";
 "Current Route" = "当前连接方式";
 "Direct Connection" = "直连";
+"Auto Hole Punch" = "自动打洞";
 "Self-Hosted Relay" = "自建中继";
 "Not Connected" = "未连接";
 "Connecting…" = "正在连接…";
 "Reconnecting…" = "正在重新连接…";
 "Reconnecting to %@…" = "正在重新连接 %@…";
 "Unknown" = "未知";
-"SRA tries the local network first. Paired Macs can reconnect over Tailscale without a relay. Manual connections can also use a direct address or a configured relay." = "SRA 优先尝试本地网络。已配对的 Mac 可通过 Tailscale 重连，无需中继。手动连接也可使用直连地址或已配置的中继。";
+"SRA tries the local network first. Paired Macs can reconnect over Tailscale without a relay. When you connect across networks, paired Macs can automatically try a direct connection using UDP hole punching through the configured self-hosted relay. If that fails, the relay forwards the connection." = "SRA 优先尝试本地网络。已配对的 Mac 可通过 Tailscale 重连，无需中继。跨网络连接时，已配对的 Mac 可借助已配置的自建中继自动尝试 UDP 打洞直连；若未能直连，则由中继转发。";
 "Tailscale" = "Tailscale";
 "Tailscale Address" = "Tailscale 地址";
 "Last Connected Address" = "上次连接地址";

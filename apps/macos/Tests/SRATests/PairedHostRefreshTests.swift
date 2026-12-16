@@ -8,6 +8,7 @@ final class PairedHostRefreshTests: XCTestCase {
         let blocked = Permissions.NetworkStatus.blocked
         XCTAssertTrue(blocked.allowsAppCards(on: .tailscale))
         XCTAssertTrue(blocked.allowsAppCards(on: .relay))
+        XCTAssertTrue(blocked.allowsAppCards(on: .holePunch))
         XCTAssertTrue(blocked.allowsAppCards(on: .direct))
         XCTAssertFalse(blocked.allowsAppCards(on: .lan))
         XCTAssertFalse(blocked.allowsAppCards(on: nil))
