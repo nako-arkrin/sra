@@ -2,6 +2,9 @@ import Darwin
 import Foundation
 
 enum Tailscale {
+    static let cliPaths = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                           "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+
     private struct Status: Decodable {
         struct Node: Decodable {
             let ID: String?
@@ -19,7 +22,11 @@ enum Tailscale {
     }
 
     static func onlinePeerIPv4s(from data: Data) -> [String] {
-        guard let status = try? JSONDecoder().decode(Status.self, from: data) else { return [] }
+        parsePeerIPv4s(from: data) ?? []
+    }
+
+    private static func parsePeerIPv4s(from data: Data) -> [String]? {
+        guard let status = try? JSONDecoder().decode(Status.self, from: data) else { return nil }
         let own = Set(status.SelfNode?.TailscaleIPs ?? [])
         let peers = (status.Peer ?? [:]).values.filter {
             $0.Online == true && ($0.ID == nil || $0.ID != status.SelfNode?.ID)
@@ -27,11 +34,9 @@ enum Tailscale {
         return Set(peers.flatMap { $0.TailscaleIPs ?? [] }.filter { isIPv4($0) && !own.contains($0) }).sorted()
     }
 
-    static func onlinePeerIPv4s() -> [String] {
-        for path in ["/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-                     "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
-            where FileManager.default.isExecutableFile(atPath: path) {
-            if let data = statusJSON(executable: path) { return onlinePeerIPv4s(from: data) }
+    static func onlinePeerIPv4s(executables: [String] = cliPaths) -> [String] {
+        for path in executables where FileManager.default.isExecutableFile(atPath: path) {
+            if let data = statusJSON(executable: path), let peers = parsePeerIPv4s(from: data) { return peers }
         }
         return []
     }
@@ -42,6 +47,9 @@ enum Tailscale {
         let exited = DispatchSemaphore(value: 0)
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["status", "--json"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["TAILSCALE_BE_CLI"] = "1"
+        process.environment = environment
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         process.terminationHandler = { _ in exited.signal() }
@@ -239,6 +247,34 @@ final class TailscalePresenceResponder {
     }
 }
 
+struct TailscalePresenceSharing {
+    private struct Binding: Equatable {
+        let ip: String
+        let quicPort: UInt16
+    }
+
+    private var binding: Binding?
+    private var responder: TailscalePresenceResponder?
+
+    mutating func sync(localIP: String?, hostPort: UInt16?,
+                       start: (String, UInt16) -> TailscalePresenceResponder?) {
+        guard let localIP, Tailscale.isIPv4(localIP), let hostPort else {
+            stop()
+            return
+        }
+        let requested = Binding(ip: localIP, quicPort: hostPort)
+        guard requested != binding else { return }
+        stop()
+        responder = start(localIP, hostPort)
+        if responder != nil { binding = requested }
+    }
+
+    mutating func stop() {
+        responder = nil
+        binding = nil
+    }
+}
+
 struct TailscalePresenceClient: Sendable {
     var peerIPv4s: @Sendable () -> [String] = { Tailscale.onlinePeerIPv4s() }
     var port = TailscalePresenceSocket.port
@@ -293,14 +329,10 @@ struct PairedTailscaleAddresses: Equatable {
         else if let endpoint = Tailscale.endpoint(advertised) { endpoints[peer] = endpoint }
     }
 
-    mutating func recordPresence(_ hosts: [TailscaleDiscoveredHost], trusted: Set<String>) -> Set<String> {
-        var changed: Set<String> = []
-        for host in hosts where trusted.contains(host.id) {
-            guard let endpoint = Tailscale.endpoint(host.endpoint), endpoints[host.id] != endpoint else { continue }
-            endpoints[host.id] = endpoint
-            changed.insert(host.id)
-        }
-        return changed
+    func candidates(for peer: String, discovery: TailscaleDiscoveredHost?, trusted: Bool)
+        -> (saved: String?, discovered: String?) {
+        (trusted ? endpoints[peer] : nil,
+         discovery.flatMap { $0.id == peer ? Tailscale.endpoint($0.endpoint) : nil })
     }
 
     mutating func forget(_ peer: String) { endpoints.removeValue(forKey: peer) }

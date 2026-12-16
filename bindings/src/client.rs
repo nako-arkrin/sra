@@ -138,14 +138,12 @@ impl Commands {
         self.tx.is_closed()
     }
 
-    pub fn update_tailscale(&self, host: DeviceId, endpoint: SocketAddrV4) {
+    pub fn update_tailscale(&self, host: DeviceId, endpoint: Option<SocketAddrV4>) {
         if self.host == host {
             self.tailscale.send_if_modified(|current| {
-                if *current == Some(endpoint) {
-                    return false;
-                }
-                *current = Some(endpoint);
-                true
+                let changed = *current != endpoint;
+                *current = endpoint;
+                changed
             });
         }
     }
@@ -234,6 +232,7 @@ impl Node {
         .await
     }
     pub async fn run(&self, mut commands: CommandReceiver) -> Result<()> {
+        let mut addresses = self.addresses.clone();
         let mut requested = self.resume.clone().filter(|_| !self.allow_pairing);
         let start = Instant::now();
         let mut elapsed = None;
@@ -246,6 +245,11 @@ impl Node {
             }
         };
         loop {
+            if path.kind == "tailscale"
+                && let Some(std::net::SocketAddr::V4(endpoint)) = path.peer_endpoint
+            {
+                addresses.tailscale = Some(endpoint);
+            }
             commands.set_connected(true);
             self.callbacks.event(
                 "connected",
@@ -283,12 +287,10 @@ impl Node {
                         .event("reconnect_attempt", json!({ "count": attempts }));
                     let wait = Duration::from_secs(12)
                         .min(deadline.saturating_duration_since(Instant::now()));
-                    let mut addresses = self.addresses.clone();
-                    addresses.tailscale = *commands.tailscale.borrow_and_update();
-                    let result = tokio::select! {
-                        result = tokio::time::timeout(wait, self.connect(Some(session.clone()), &addresses)) => result,
-                        _ = commands.tailscale.changed() => continue,
-                    };
+                    addresses.discovered_tailscale = *commands.tailscale.borrow_and_update();
+                    let result =
+                        tokio::time::timeout(wait, self.connect(Some(session.clone()), &addresses))
+                            .await;
                     match result {
                         Ok(Ok(client)) => return Ok(client),
                         Ok(Err(error)) if error.is::<NotPaired>() => return Err(error),
@@ -782,14 +784,16 @@ mod tests {
         let old = "100.64.0.1:4242".parse().unwrap();
         let new = "100.64.0.1:4243".parse().unwrap();
         let (commands, mut worker) = Commands::new(host, Some(old));
-        commands.update_tailscale([2; 32], new);
+        commands.update_tailscale([2; 32], Some(new));
         assert!(!worker.tailscale.has_changed().unwrap());
         assert_eq!(*worker.tailscale.borrow_and_update(), Some(old));
-        commands.update_tailscale(host, new);
+        commands.update_tailscale(host, Some(new));
         assert!(worker.tailscale.has_changed().unwrap());
         assert_eq!(*worker.tailscale.borrow_and_update(), Some(new));
-        commands.update_tailscale(host, new);
+        commands.update_tailscale(host, Some(new));
         assert!(!worker.tailscale.has_changed().unwrap());
+        commands.update_tailscale(host, None);
+        assert_eq!(*worker.tailscale.borrow_and_update(), None);
     }
 
     struct RecordingDecoder(std::sync::Mutex<Vec<u64>>);
