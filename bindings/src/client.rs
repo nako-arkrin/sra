@@ -181,6 +181,57 @@ pub(crate) struct Node {
     pub resume: Option<SessionId>,
 }
 
+async fn reconnect_route(
+    addresses: &network::Addresses,
+    relay: Option<Relay>,
+    identity: &Identity,
+    host: DeviceId,
+    can_punch: bool,
+    updates: &mut watch::Receiver<Option<SocketAddrV4>>,
+) -> Result<(quinn::Connection, network::Path)> {
+    let original = network::connect(addresses, relay, identity, host, can_punch);
+    tokio::pin!(original);
+    let mut original_error = None;
+    let mut additional = None;
+    let mut watch_updates = true;
+    loop {
+        tokio::select! {
+            result = &mut original, if original_error.is_none() => match result {
+                Ok(path) => return Ok(path),
+                Err(error) if additional.is_none() => return Err(error),
+                Err(error) => original_error = Some(error),
+            },
+            changed = updates.changed(), if watch_updates => {
+                if changed.is_err() {
+                    watch_updates = false;
+                    continue;
+                }
+                if let Some(endpoint) = *updates.borrow_and_update()
+                    && Some(endpoint) != addresses.tailscale
+                    && Some(endpoint) != addresses.discovered_tailscale
+                {
+                    additional = Some(Box::pin(async move {
+                        let candidate = network::Addresses {
+                            discovered_tailscale: Some(endpoint),
+                            ..Default::default()
+                        };
+                        network::connect(&candidate, None, identity, host, false).await
+                    }));
+                }
+            },
+            result = async { additional.as_mut().unwrap().await }, if additional.is_some() => {
+                if let Ok(path) = result {
+                    return Ok(path);
+                }
+                if let Some(error) = original_error {
+                    return Err(error);
+                }
+                additional = None;
+            },
+        }
+    }
+}
+
 impl Node {
     fn capabilities(&self) -> Vec<Capability> {
         let mut caps = vec![
@@ -204,6 +255,7 @@ impl Node {
         &self,
         resume: Option<SessionId>,
         addresses: &network::Addresses,
+        updates: Option<&mut watch::Receiver<Option<SocketAddrV4>>>,
     ) -> Result<(Client, network::Path)> {
         let callbacks = self.callbacks;
         let show_code: Option<PairingCode> =
@@ -221,13 +273,23 @@ impl Node {
             show_code,
             resume,
             &self.capabilities(),
-            network::connect(
-                addresses,
-                self.relay,
-                &self.identity,
-                self.host,
-                self.trust.knows_for(&self.host, Direction::Outbound),
-            ),
+            async {
+                let can_punch = self.trust.knows_for(&self.host, Direction::Outbound);
+                if let Some(updates) = updates {
+                    reconnect_route(
+                        addresses,
+                        self.relay,
+                        &self.identity,
+                        self.host,
+                        can_punch,
+                        updates,
+                    )
+                    .await
+                } else {
+                    network::connect(addresses, self.relay, &self.identity, self.host, can_punch)
+                        .await
+                }
+            },
         )
         .await
     }
@@ -238,7 +300,7 @@ impl Node {
         let mut elapsed = None;
         let mut attempts = 0;
         let (mut client, mut path) = tokio::select! {
-            result = self.connect(requested.clone(), &self.addresses) => result?,
+            result = self.connect(requested.clone(), &self.addresses, None) => result?,
             _ = commands.disconnect.changed() => {
                 self.callbacks.event("disconnected", Value::Null);
                 return Ok(());
@@ -288,9 +350,15 @@ impl Node {
                     let wait = Duration::from_secs(12)
                         .min(deadline.saturating_duration_since(Instant::now()));
                     addresses.discovered_tailscale = *commands.tailscale.borrow_and_update();
-                    let result =
-                        tokio::time::timeout(wait, self.connect(Some(session.clone()), &addresses))
-                            .await;
+                    let result = tokio::time::timeout(
+                        wait,
+                        self.connect(
+                            Some(session.clone()),
+                            &addresses,
+                            Some(&mut commands.tailscale),
+                        ),
+                    )
+                    .await;
                     match result {
                         Ok(Ok(client)) => return Ok(client),
                         Ok(Err(error)) if error.is::<NotPaired>() => return Err(error),
@@ -794,6 +862,102 @@ mod tests {
         assert!(!worker.tailscale.has_changed().unwrap());
         commands.update_tailscale(host, None);
         assert_eq!(*worker.tailscale.borrow_and_update(), None);
+    }
+
+    #[tokio::test]
+    async fn reconnect_tries_a_new_tailscale_candidate_while_the_old_port_is_stalled() -> Result<()>
+    {
+        use anyhow::Context;
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let local = (Ipv4Addr::LOCALHOST, 0);
+        let old = tokio::net::UdpSocket::bind(local).await?;
+        let host = Identity::generate();
+        let identity = Identity::generate();
+        let listener = sra_transport::listen(local.into(), &host)?;
+        let (SocketAddr::V4(saved), SocketAddr::V4(discovered)) =
+            (old.local_addr()?, listener.local_addr()?)
+        else {
+            anyhow::bail!("expected IPv4 loopback sockets");
+        };
+        let addresses = network::Addresses {
+            tailscale: Some(saved),
+            ..Default::default()
+        };
+        let (commands, mut worker) = Commands::new(host.id(), None);
+        let update = async {
+            old.recv_from(&mut [0]).await?;
+            commands.update_tailscale(host.id(), Some(discovered));
+            anyhow::Ok(
+                listener
+                    .accept()
+                    .await
+                    .context("no attempt at new port")?
+                    .await?,
+            )
+        };
+        let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(
+                update,
+                reconnect_route(
+                    &addresses,
+                    None,
+                    &identity,
+                    host.id(),
+                    false,
+                    &mut worker.tailscale
+                )
+            )
+        })
+        .await??;
+        assert_eq!(path.kind, "tailscale");
+        assert_eq!(path.peer_endpoint, Some(discovered.into()));
+        assert_eq!(addresses.tailscale, Some(saved));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_the_saved_route_in_flight_when_discovery_updates() -> Result<()> {
+        use anyhow::Context;
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let local = (Ipv4Addr::LOCALHOST, 0);
+        let wrong = tokio::net::UdpSocket::bind(local).await?;
+        let host = Identity::generate();
+        let identity = Identity::generate();
+        let listener = sra_transport::listen(local.into(), &host)?;
+        let (SocketAddr::V4(saved), SocketAddr::V4(discovered)) =
+            (listener.local_addr()?, wrong.local_addr()?)
+        else {
+            anyhow::bail!("expected IPv4 loopback sockets");
+        };
+        let addresses = network::Addresses {
+            tailscale: Some(saved),
+            ..Default::default()
+        };
+        let (commands, mut worker) = Commands::new(host.id(), None);
+        let update = async {
+            let saved_attempt = listener.accept().await.context("no saved port attempt")?;
+            commands.update_tailscale(host.id(), Some(discovered));
+            wrong.recv_from(&mut [0]).await?;
+            anyhow::Ok(saved_attempt.await?)
+        };
+        let (_, (_, path)) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(
+                update,
+                reconnect_route(
+                    &addresses,
+                    None,
+                    &identity,
+                    host.id(),
+                    false,
+                    &mut worker.tailscale
+                )
+            )
+        })
+        .await??;
+        assert_eq!(path.peer_endpoint, Some(saved.into()));
+        Ok(())
     }
 
     struct RecordingDecoder(std::sync::Mutex<Vec<u64>>);
