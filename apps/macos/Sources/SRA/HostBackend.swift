@@ -21,6 +21,8 @@ enum HostLocalInput {
         .otherMouseDown, .otherMouseUp, .otherMouseDragged,
     ]
 
+    static var isMonitoring: Bool { lock.withLock { monitorActive } }
+
     @MainActor
     static func startMonitoring() {
         guard !monitorActive, AXIsProcessTrusted() else { return }
@@ -144,6 +146,9 @@ final class MacHostBackend {
     private let windowCaptures = WindowCapturePool()
     private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date, bounds: CGRect)?
     private var inputWindow: AXUIElement?
+    private var inputFocusConfirmedAt: CFAbsoluteTime = 0
+    private var inputBoundsCachedAt: CFAbsoluteTime = 0
+    private var lastScrollWarp: CGPoint?
     private var buttons: UInt32 = 0
     private var keys: Set<CGKeyCode> = []
     private var savedHostCursor: CGPoint?
@@ -1037,18 +1042,30 @@ final class MacHostBackend {
         if menuAction != nil {
             guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved("menu_recheck") }
         }
+        let now = CFAbsoluteTimeGetCurrent()
+        let buttonChanged = input.event.pointer.map { $0.buttons != buttons } ?? false
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
+        let isContinuous = (input.event.pointer != nil && !buttonChanged) || input.event.scroll != nil || input.event.key != nil
         let isFloatingChild = surface.window.windowLayer > 0
-        let target = accessibilityWindow(surface, in: app)
+        let cachedMatches = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID
+            && inputTarget?.launchDate == launchDate
+        let target: AXUIElement?
+        if cachedMatches, let cachedWindow = inputWindow, (isContinuous || (now - inputFocusConfirmedAt) < 0.25) {
+            target = cachedWindow
+        } else {
+            target = accessibilityWindow(surface, in: app)
+        }
         if isFloatingChild || target == nil {
             if !process.isActive {
                 Self.activateProcess(pid, windowID: surface.window.windowID)
             }
         } else if let resolvedTarget = target {
-            let sameTarget = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID &&
-                inputTarget?.launchDate == launchDate && inputWindow.map { CFEqual($0, resolvedTarget) } == true
+            let sameTarget = cachedMatches && inputWindow.map { CFEqual($0, resolvedTarget) } == true
             if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved("held_input") }
-            if !isFocused(resolvedTarget, in: app, pid: pid) {
+            let recentlyFocused = sameTarget && process.isActive && (isContinuous || !buttonChanged)
+                && (now - inputFocusConfirmedAt) < 0.15
+            var focusedNow = recentlyFocused || isFocused(resolvedTarget, in: app, pid: pid)
+            if !focusedNow {
                 guard buttons == 0, keys.isEmpty else { return unresolved("held_input") }
                 let previous = sameTarget ? buttons : 0
                 guard Self.canRaiseForInput(input.event, previousButtons: previous) else {
@@ -1059,13 +1076,18 @@ final class MacHostBackend {
                     return HostLocalInput.isActive() ? localActivity : unresolved("focus_not_confirmed")
                 }
                 guard !stopped, windows[input.window.value]?.instance == surface.instance else { return Data() }
+                focusedNow = true
+            }
+            if focusedNow && !recentlyFocused {
+                inputFocusConfirmedAt = now
             }
             if !sameTarget {
                 releaseInput()
                 inputTarget = (pid, surface.window.windowID, launchDate, surface.window.frame)
                 inputWindow = resolvedTarget
+                inputFocusConfirmedAt = now
+                inputBoundsCachedAt = 0
             }
-            guard isFocused(resolvedTarget, in: app, pid: pid) else { return unresolved("not_focused") }
         }
         guard !HostLocalInput.isActive() else { return localActivity }
         let flags = RemoteInput.flags(input.modifiers)
@@ -1099,14 +1121,24 @@ final class MacHostBackend {
             }
             if key.pressed { keys.insert(code) } else { keys.remove(code) }
         } else if let point = input.event.pointer {
-            let frame = target.flatMap(accessibilityBounds)
-                ?? Self.liveWindowBounds(windowID: surface.window.windowID)
-                ?? surface.window.frame
+            let frame: CGRect
+            if isContinuous, let cached = inputTarget, cached.windowID == surface.window.windowID,
+               (now - inputBoundsCachedAt) < 0.08 {
+                frame = cached.bounds
+            } else {
+                let resolved = target.flatMap(accessibilityBounds)
+                    ?? Self.liveWindowBounds(windowID: surface.window.windowID)
+                    ?? surface.window.frame
+                frame = resolved
+                if inputTarget?.windowID == surface.window.windowID {
+                    inputTarget?.bounds = resolved
+                    inputBoundsCachedAt = now
+                }
+            }
             pointer = CGPoint(x: frame.minX + max(0, min(0.999, point.x)) * frame.width,
                               y: frame.minY + max(0, min(0.999, point.y)) * frame.height)
-            let buttonChanged = buttons != point.buttons
             let dragging = buttons != 0 && buttons == point.buttons
-            if buttonChanged || dragging {
+            if buttonChanged {
                 captureHostCursorBeforeWarp()
                 HostLocalInput.recordSynthetic(.mouseMoved)
                 CGWarpMouseCursorPosition(pointer)
@@ -1148,10 +1180,15 @@ final class MacHostBackend {
                 scheduleHostCursorRestore()
             }
         } else if let scroll = input.event.scroll {
-            captureHostCursorBeforeWarp()
-            HostLocalInput.recordSynthetic(.mouseMoved)
-            CGWarpMouseCursorPosition(pointer)
-            CGAssociateMouseAndMouseCursorPosition(1)
+            let needsWarp = savedHostCursor == nil
+                || lastScrollWarp.map({ abs($0.x - pointer.x) > 2 || abs($0.y - pointer.y) > 2 }) ?? true
+            if needsWarp {
+                captureHostCursorBeforeWarp()
+                HostLocalInput.recordSynthetic(.mouseMoved)
+                CGWarpMouseCursorPosition(pointer)
+                CGAssociateMouseAndMouseCursorPosition(1)
+                lastScrollWarp = pointer
+            }
             let event = CGEvent(scrollWheelEvent2Source: remoteEventSource, units: .pixel, wheelCount: 2,
                                 wheel1: Int32(max(-120, min(120, scroll.dy))),
                                 wheel2: Int32(max(-120, min(120, scroll.dx))), wheel3: 0)
@@ -1331,7 +1368,15 @@ final class MacHostBackend {
     }
 
     private func releaseInput() {
-        defer { keys.removeAll(); buttons = 0; inputTarget = nil; inputWindow = nil }
+        defer {
+            keys.removeAll()
+            buttons = 0
+            inputTarget = nil
+            inputWindow = nil
+            inputFocusConfirmedAt = 0
+            inputBoundsCachedAt = 0
+            lastScrollWarp = nil
+        }
         guard let target = inputTarget, let remoteEventSource, AXIsProcessTrusted(),
               NSRunningApplication(processIdentifier: target.pid)?.launchDate == target.launchDate else { return }
         for key in keys {
@@ -1413,6 +1458,12 @@ final class MacHostBackend {
         var value: CFTypeRef?
         if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
            let list = value as? [AXUIElement] {
+            for window in list {
+                var id: CGWindowID = 0
+                if Self.getAXWindowID?(window, &id) == .success, id == surface.window.windowID {
+                    return window
+                }
+            }
             candidates.append(contentsOf: list)
         }
         // Include sheets attached to windows (e.g. Mac Catalyst / SwiftUI welcome & modal sheets)

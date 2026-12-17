@@ -473,6 +473,17 @@ final class CoreSession: ObservableObject {
                   !Thread.isMainThread else { return -1 }
             let eventContext = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
             let operation = String(decoding: UnsafeBufferPointer(start: op, count: Int(opSize)), as: UTF8.self)
+            if operation == "local_input_active" {
+                if !HostLocalInput.isMonitoring {
+                    DispatchQueue.main.async { HostLocalInput.startMonitoring() }
+                }
+                let active = CoreSession.experimentalRemoteWindows && HostLocalInput.isActive()
+                let data = Data((active ? "true" : "false").utf8)
+                guard let reply else { return -1 }
+                return data.withUnsafeBytes {
+                    reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(data.count))
+                }
+            }
             if operation == "video_encode" || operation == "video_reset" {
                 let maxSize = operation == "video_encode" ? VideoToolboxCodec.maxEncodeRequestBytes : 64 * 1024
                 guard bodySize <= maxSize else { return -1 }
