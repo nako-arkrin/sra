@@ -783,7 +783,24 @@ final class RemoteProxyTests: XCTestCase {
         canvas.scrollWheel(with: try scroll(at: inside))
         XCTAssertEqual(input.count, 2)
         XCTAssertNotNil(input.first?.event.pointer)
-        XCTAssertNotNil(input.last?.event.scroll)
+        XCTAssertEqual(input.last?.event.scroll?.dy, 10)
+        input.removeAll()
+
+        let lineEvent = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line,
+                                              wheelCount: 1, wheel1: -2, wheel2: 0, wheel3: 0))
+        let insideWindow = canvas.convert(inside, to: nil)
+        lineEvent.location = CGPoint(x: insideWindow.x, y: CGDisplayBounds(CGMainDisplayID()).height - insideWindow.y)
+        canvas.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: lineEvent)))
+        XCTAssertEqual(input.last?.event.scroll?.dy, -56)
+    }
+
+    func testClipboardPayloadEncodesByteArrayForRust() throws {
+        let payload = MacHostBackend.ClipboardPayload(mime: "text/plain", data: Array("Hi".utf8))
+        let encoded = try JSONEncoder().encode(payload)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(json["mime"] as? String, "text/plain")
+        XCTAssertEqual(json["data"] as? [Int], [72, 105])
+        XCTAssertEqual(HostPolicy().wireValue(for: "peer")["clipboard"] as? Bool, true)
     }
 
     @MainActor

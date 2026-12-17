@@ -4,7 +4,7 @@ import CryptoKit
 
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
-        case open, close, frame, videoFrame, resync, launching, stopLaunching, quitApp, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
+        case open, close, frame, videoFrame, resync, launching, stopLaunching, quitApp, syncClipboard, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
         case latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
     }
     let kind: Kind
@@ -364,6 +364,9 @@ enum RemoteProxyHelper {
                 }
                 window.requestResync = {
                     channel.send(.init(kind: .resync, id: surface.id))
+                }
+                window.onBeforePaste = {
+                    channel.send(.init(kind: .syncClipboard, id: surface.id))
                 }
                 window.didBecomeKey = {
                     keyID = surface.id

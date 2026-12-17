@@ -183,6 +183,9 @@ final class MacHostBackend {
     private var captureExcludedIDs: [UInt64: Set<CGWindowID>] = [:]
     private var compositedChildIDs: [UInt64: Set<CGWindowID>] = [:]
     private var audioStreams: [UInt64: AppAudioCapture] = [:]
+    private var audioTargetPIDs: [UInt64: Set<pid_t>] = [:]
+    private var lastClipboardChangeCount: Int?
+    private var lastClipboardEncoded: Data = Data("null".utf8)
     private let fileOpener: FileOpener?
     private var stopped = false
     private var cachedIcons: [String: Data] = [:]
@@ -295,10 +298,14 @@ final class MacHostBackend {
         }
         switch operation {
         case "capabilities":
-            var capabilities = ["Qoi", "Lz4", "Input", "WindowContext", "WindowResizeSync", "Files"]
+            var capabilities = ["Qoi", "Lz4", "Input", "Clipboard", "WindowContext", "WindowResizeSync", "Files"]
             if screenRecordingAllowed() { capabilities.append("Audio") }
             if VideoToolboxCodec.isAvailable { capabilities.append("HardwareVideo") }
             return (try? JSONEncoder().encode(capabilities)) ?? Data()
+        case "read_clipboard": return readClipboard()
+        case "write_clipboard":
+            writeClipboard(body)
+            return Data()
         case "audio": return audioBlocks(body)
         case "remote_input_allowed":
             return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
@@ -474,6 +481,44 @@ final class MacHostBackend {
     func stopAudio() {
         for stream in audioStreams.values { stream.stop() }
         audioStreams.removeAll()
+        audioTargetPIDs.removeAll()
+    }
+
+    struct ClipboardPayload: Codable, Equatable {
+        let mime: String
+        let data: [UInt8]
+    }
+
+    private func readClipboard() -> Data {
+        let pasteboard = NSPasteboard.general
+        let changeCount = pasteboard.changeCount
+        if lastClipboardChangeCount == changeCount {
+            return lastClipboardEncoded
+        }
+        lastClipboardChangeCount = changeCount
+        guard let text = pasteboard.string(forType: .string), !text.isEmpty else {
+            lastClipboardEncoded = Data("null".utf8)
+            return lastClipboardEncoded
+        }
+        let utf8 = Array(text.utf8)
+        guard utf8.count <= 1_048_576,
+              let encoded = try? JSONEncoder().encode(ClipboardPayload(mime: "text/plain", data: utf8)) else {
+            lastClipboardEncoded = Data("null".utf8)
+            return lastClipboardEncoded
+        }
+        lastClipboardEncoded = encoded
+        return encoded
+    }
+
+    private func writeClipboard(_ body: Data) {
+        guard let payload = try? JSONDecoder().decode(ClipboardPayload.self, from: body),
+              payload.mime == "text/plain", payload.data.count <= 1_048_576,
+              let text = String(bytes: payload.data, encoding: .utf8) else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        lastClipboardChangeCount = pasteboard.changeCount
+        lastClipboardEncoded = body
     }
 
     private func audioBlocks(_ body: Data) -> Data {
@@ -484,28 +529,35 @@ final class MacHostBackend {
             stopAudio()
             return Data()
         }
-        var targets: [UInt64: (SCRunningApplication, SCDisplay)] = [:]
+        var targets: [UInt64: (pids: Set<pid_t>, display: SCDisplay)] = [:]
         for id in request.windows {
             guard let surface = windows[id], model.policy.shares(surface.app.id),
                   let owner = surface.window.owningApplication, owner.processID == surface.pid,
-                  let recorded = processes[surface.pid], recorded.id == surface.instance,
+                  let recorded = processes[surface.pid],
+                  (recorded.id == surface.instance || adoptedWindows[surface.window.windowID] != nil),
                   let process = NSRunningApplication(processIdentifier: surface.pid),
                   process.launchDate == recorded.launchDate,
                   let display = audioDisplays.first(where: { $0.frame.intersects(surface.window.frame) })
             else { continue }
-            targets[surface.instance] = (owner, display)
+            var entry = targets[surface.instance] ?? (pids: [], display: display)
+            entry.pids.insert(owner.processID)
+            targets[surface.instance] = entry
         }
         for id in Array(audioStreams.keys) {
-            if targets[id] == nil || audioStreams[id]?.retryAfter.map({ $0 <= .now }) == true {
+            if targets[id] == nil
+                || audioTargetPIDs[id] != targets[id]?.pids
+                || audioStreams[id]?.retryAfter.map({ $0 <= .now }) == true {
                 audioStreams.removeValue(forKey: id)?.stop()
+                audioTargetPIDs.removeValue(forKey: id)
             }
         }
         var bytes = Data()
         for (id, target) in targets {
             guard let capture = audioStreams[id] else {
-                let excludedApps = shareableApplications.filter { $0.processID != target.0.processID }
-                let capture = AppAudioCapture(display: target.1, excludingApplications: excludedApps)
+                let excludedApps = shareableApplications.filter { !target.pids.contains($0.processID) }
+                let capture = AppAudioCapture(display: target.display, excludingApplications: excludedApps)
                 audioStreams[id] = capture
+                audioTargetPIDs[id] = target.pids
                 Task { await capture.start() }
                 continue
             }
@@ -1433,7 +1485,7 @@ final class MacHostBackend {
         if let text = input.event.textInsert?.text ?? input.event.text {
             guard let peer, canLaunch(surface.app.id, for: peer) else { return unresolved("text_recheck") }
             if let target {
-                guard editableSelection(in: app, target: target) != nil,
+                guard acceptsTextInput(in: app, target: target),
                       isFocused(target, in: app, pid: pid), canLaunch(surface.app.id, for: peer) else { return unresolved("text_recheck") }
             }
             guard !HostLocalInput.isActive() else { return localActivity }
@@ -1574,13 +1626,18 @@ final class MacHostBackend {
         }
         let app = AXUIElementCreateApplication(surface.pid)
         let menus = menuTree(in: app).items
-        let selection = accessibilityWindow(surface, in: app).flatMap { target in
-            isFocused(target, in: app) ? editableSelection(in: app, target: target) : nil
-        }
-        let caret = selection.flatMap { self.caret(element: $0.element, selection: $0.range, frame: surface.window.frame) }
+        let target = accessibilityWindow(surface, in: app)
+        let focused = target.map { isFocused($0, in: app, pid: surface.pid) } ?? false
+        let liveFrame = target.flatMap(accessibilityBounds)
+            ?? Self.liveWindowBounds(windowID: surface.window.windowID)
+            ?? surface.window.frame
+        let selection = focused ? target.flatMap { editableSelection(in: app, target: $0) } : nil
+        let editable = focused && (selection != nil || target.map { acceptsTextInput(in: app, target: $0) } == true)
+        let caret = selection.flatMap { self.caret(element: $0.element, selection: $0.range, frame: liveFrame) }
+            ?? (editable ? self.focusedElementCaret(in: app, target: target, frame: liveFrame) : nil)
         guard canLaunch(surface.app.id, for: request.peer) else { return Data("null".utf8) }
         return try? JSONEncoder().encode(RemoteWindowContext(window: WireID(value: request.window), menus: menus,
-                                                            caret: caret, editableText: selection != nil))
+                                                            caret: caret, editableText: editable))
     }
 
     private func axAttribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -1640,6 +1697,43 @@ final class MacHostBackend {
         }
         let items = read(bar, path: "", depth: 0)
         return (items, actions)
+    }
+
+    private func acceptsTextInput(in app: AXUIElement, target: AXUIElement) -> Bool {
+        if editableSelection(in: app, target: target) != nil { return true }
+        guard let element = axElement(axAttribute(app, kAXFocusedUIElementAttribute)) else {
+            // Electron / Chromium / Terminal windows often do not expose an AX child element when focused;
+            // allow local IME while the target window itself is focused.
+            return true
+        }
+        if let window = axElement(axAttribute(element, kAXWindowAttribute)), !CFEqual(window, target) {
+            return false
+        }
+        let role = axAttribute(element, kAXRoleAttribute) as? String ?? ""
+        let nonTextRoles: Set<String> = [
+            kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole,
+            kAXMenuItemRole, kAXMenuRole, kAXSliderRole, kAXToolbarRole, kAXTabGroupRole
+        ]
+        return !nonTextRoles.contains(role)
+    }
+
+    private func focusedElementCaret(in app: AXUIElement, target: AXUIElement?, frame: CGRect) -> RemoteWindowContext.Caret? {
+        guard frame.width > 0, frame.height > 0,
+              let element = axElement(axAttribute(app, kAXFocusedUIElementAttribute)) else { return nil }
+        if let target, let window = axElement(axAttribute(element, kAXWindowAttribute)), !CFEqual(window, target) {
+            return nil
+        }
+        guard let bounds = accessibilityBounds(element),
+              bounds.width > 0, bounds.height > 0, bounds.height <= frame.height * 0.6,
+              frame.insetBy(dx: -4, dy: -4).contains(bounds.origin) else { return nil }
+        let anchorHeight = min(bounds.height, 24)
+        let anchorY = bounds.minY + (bounds.height - anchorHeight) / 2
+        return .init(
+            x: max(0, min(1, (bounds.minX + 8 - frame.minX) / frame.width)),
+            y: max(0, min(1, (anchorY - frame.minY) / frame.height)),
+            width: 1 / frame.width,
+            height: anchorHeight / frame.height
+        )
     }
 
     private func editableSelection(in app: AXUIElement, target: AXUIElement) -> (element: AXUIElement, range: CFRange)? {

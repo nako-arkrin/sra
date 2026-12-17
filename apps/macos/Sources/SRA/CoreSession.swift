@@ -255,6 +255,11 @@ final class CoreSession: ObservableObject {
     @Published private(set) var connecting: String?
     private var connectStarted: ContinuousClock.Instant?
     @Published private(set) var filesAllowed = false
+    private var clipboardAllowed = false
+    private var clipboardTimer: DispatchSourceTimer?
+    private var lastClipboardChangeCount = NSPasteboard.general.changeCount
+    private var hasSyncedCurrentClipboard = false
+    private var clipboardSyncDelayUntil: ContinuousClock.Instant?
     @Published var pendingOpenFileURL: URL?
     @Published var fileTransferStatus: String?
     private var nextTransferID: UInt64 = 1
@@ -919,7 +924,10 @@ final class CoreSession: ObservableObject {
     }
 
     private func applyFileEvent(_ payload: [String: Any]) {
-        if let permission = payload["FilePermission"] as? [String: Any],
+        if let permission = payload["ClipboardPermission"] as? [String: Any],
+           let allowed = permission["allowed"] as? Bool {
+            setClipboardAllowed(allowed)
+        } else if let permission = payload["FilePermission"] as? [String: Any],
            let allowed = permission["allowed"] as? Bool {
             filesAllowed = allowed
         } else if let result = payload["FileTransferResult"] as? [String: Any],
@@ -930,6 +938,64 @@ final class CoreSession: ObservableObject {
                 error = Self.fileTransferError(reason)
             }
         }
+    }
+
+    private func setClipboardAllowed(_ allowed: Bool) {
+        clipboardAllowed = allowed
+        if allowed {
+            lastClipboardChangeCount = NSPasteboard.general.changeCount
+            hasSyncedCurrentClipboard = false
+            startClipboardSyncTimer()
+        } else {
+            stopClipboardSyncTimer()
+        }
+    }
+
+    private func startClipboardSyncTimer() {
+        guard clipboardTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { _ = self?.syncLocalClipboardIfNeeded(forceInitial: false) }
+        }
+        timer.resume()
+        clipboardTimer = timer
+    }
+
+    private func stopClipboardSyncTimer() {
+        clipboardTimer?.cancel()
+        clipboardTimer = nil
+        clipboardSyncDelayUntil = nil
+    }
+
+    @discardableResult
+    private func syncLocalClipboardIfNeeded(forceInitial: Bool) -> Bool {
+        guard connected != nil, !disconnecting, !reconnecting, clipboardAllowed else { return false }
+        let pasteboard = NSPasteboard.general
+        let currentCount = pasteboard.changeCount
+        guard currentCount != lastClipboardChangeCount || (forceInitial && !hasSyncedCurrentClipboard) else {
+            return false
+        }
+        lastClipboardChangeCount = currentCount
+        hasSyncedCurrentClipboard = true
+        guard let text = pasteboard.string(forType: .string), !text.isEmpty, text.utf8.count <= 1_048_576 else {
+            return false
+        }
+        return sendRemoteCommand(["command": "clipboard", "text": text])
+    }
+
+    private func applyRemoteClipboard(_ text: String) {
+        guard connected != nil, !disconnecting, clipboardAllowed, text.utf8.count <= 1_048_576 else { return }
+        let pasteboard = NSPasteboard.general
+        if pasteboard.string(forType: .string) == text {
+            lastClipboardChangeCount = pasteboard.changeCount
+            hasSyncedCurrentClipboard = true
+            return
+        }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        lastClipboardChangeCount = pasteboard.changeCount
+        hasSyncedCurrentClipboard = true
     }
 
     static func fileTransferError(_ reason: String) -> String {
@@ -1454,13 +1520,28 @@ final class CoreSession: ObservableObject {
                 proxies[appID]?.proxy.channel.send(.init(kind: .resize, id: message.id, width: bounds.width, height: bounds.height,
                                                           resizeRequestID: message.resizeRequestID))
             }
+        case .syncClipboard:
+            if syncLocalClipboardIfNeeded(forceInitial: true) {
+                clipboardSyncDelayUntil = ContinuousClock.now.advanced(by: .milliseconds(40))
+            }
         case .input:
             guard !reconnecting, !launchWatch.isWaiting(for: message.id),
                   let input = message.input, input.window.value == message.id,
                   !input.event.requiresWindowContext || (remoteWindowContext && !remoteInputPaused),
                   let data = try? JSONEncoder().encode(input),
                   let event = try? JSONSerialization.jsonObject(with: data) else { return }
-            sendRemoteCommand(["command": "input", "event": event])
+            if let key = input.event.key, key.usage == 0x19, (input.modifiers & 8) != 0,
+               let delayUntil = clipboardSyncDelayUntil, ContinuousClock.now < delayUntil {
+                let remaining = ContinuousClock.now.duration(to: delayUntil)
+                let currentGeneration = generation
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: remaining)
+                    guard let self, self.generation == currentGeneration, !self.reconnecting else { return }
+                    _ = self.sendRemoteCommand(["command": "input", "event": event])
+                }
+            } else {
+                sendRemoteCommand(["command": "input", "event": event])
+            }
         case .requestContext:
             guard !reconnecting, !launchWatch.isWaiting(for: message.id),
                   remoteWindowContext, activeProxyWindows.contains(message.id) else { return }
@@ -2016,6 +2097,10 @@ final class CoreSession: ObservableObject {
                 pendingWindows[id]?.latency = latency
             }
             #endif
+        case "clipboard":
+            if let text = envelope["data"] as? String {
+                applyRemoteClipboard(text)
+            }
         case "protocol":
             if connected != nil { applyFileEvent(payload) }
             if Self.experimentalRemoteWindows, connected != nil { applyWindowEvent(payload) }
@@ -2057,6 +2142,7 @@ final class CoreSession: ObservableObject {
             if let connected { library.markUnavailable(connected) }
             activeApplications = []
             filesAllowed = false
+            setClipboardAllowed(false)
             fileTransferStatus = nil
             connecting = connected
             connected = nil
@@ -2073,6 +2159,7 @@ final class CoreSession: ObservableObject {
             finishFailedTailscaleAttempt()
             closeRemoteWindows()
             filesAllowed = false
+            setClipboardAllowed(false)
             fileTransferStatus = nil
             lastDisconnectedHost = connecting ?? connected
             if let lastDisconnectedHost { library.markUnavailable(lastDisconnectedHost) }
@@ -2196,6 +2283,7 @@ final class CoreSession: ObservableObject {
         }
         presenceSharing.stop()
         clearTailscaleProbe()
+        setClipboardAllowed(false)
         presenceRefresh?.cancel()
         presenceRefresh = nil
         refreshingPeer = nil

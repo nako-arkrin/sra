@@ -188,6 +188,7 @@ struct HostPolicy {
     func wireValue(for peer: String) -> [String: Any] {
         ["apps": mode == .all ? "open" as Any : ["selected": selected.sorted()],
          "allow_existing_windows": openWindowPeers.contains(peer),
+         "clipboard": true,
          "files": fileSharingPeers.contains(peer)]
     }
 }

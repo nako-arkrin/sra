@@ -217,6 +217,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     var requestResync: (() -> Void)? {
         didSet { canvas.requestResync = requestResync }
     }
+    var onBeforePaste: (() -> Void)? {
+        didSet { canvas.onBeforePaste = onBeforePaste }
+    }
 
     init(
         surface: RemoteSurface,
@@ -790,6 +793,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
     let onDropFiles: ((RemoteFileDrop) -> Void)?
     var requestResync: (() -> Void)?
+    var onBeforePaste: (() -> Void)?
     var acceptsFileDrops: Bool { acceptsRemoteInteraction && onDropFiles != nil }
     var clippingCornerRadius: CGFloat = 0 {
         didSet { applyClippingCornerRadius() }
@@ -964,6 +968,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         guard event.modifierFlags.contains(.command),
               let usage = RemoteInput.usage(for: event.keyCode),
               ![UInt32(0x2b), 0x14, 0x0b].contains(usage) else { return false }
+        if usage == 0x19 { onBeforePaste?() }
         route(event, as: .equivalent)
         return true
     }
@@ -1160,7 +1165,9 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func scrollWheel(with event: NSEvent) {
         guard pointerIsInImage(event) else { return }
         move(event)
-        send(.init(scroll: .init(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY)), source: event)
+        // Standard external mouse wheels report line-based deltas (~1-3 per detent), while Host injects `.pixel`.
+        let scale: Double = event.hasPreciseScrollingDeltas ? 1 : 28
+        send(.init(scroll: .init(dx: event.scrollingDeltaX * scale, dy: event.scrollingDeltaY * scale)), source: event)
     }
 
     private func droppedFilePaths(from sender: NSDraggingInfo) -> [String] {
