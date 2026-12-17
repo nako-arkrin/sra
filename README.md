@@ -53,3 +53,10 @@ and labels each app with its source. Select a Mac in the sidebar to filter the
 library. Apps from an offline Mac remain visible until the Client restarts,
 but cannot be opened while it is offline. Interactive remote windows are not
 available in this build.
+
+## Acknowledgements / 致谢
+
+- [OpenUU](https://github.com/onekb/OpenUU) (MIT) — inspiration for single-app window streaming, zero-copy `ScreenCaptureKit` / `VideoToolbox` / `AVSampleBufferDisplayLayer` rendering, and macOS remote control workflows.
+- [Sunshine](https://github.com/LizardByte/Sunshine) — low-latency hardware video streaming architecture reference.
+- [DeskPad](https://github.com/Stengo/DeskPad) — virtual display and desktop backdrop isolation reference.
+- [Quinn](https://github.com/quinn-rs/quinn) & [rustls](https://github.com/rustls/rustls) — QUIC (BBR) and TLS 1.3 transport.

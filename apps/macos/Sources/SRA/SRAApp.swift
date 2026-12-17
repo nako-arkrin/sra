@@ -85,6 +85,11 @@ struct SRAApp: App {
         .defaultSize(width: 860, height: 610)
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About \(Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "SRA")") {
+                    NSApp.orderFrontStandardAboutPanel(options: [.credits: Self.aboutCredits()])
+                }
+            }
             CommandGroup(after: .textEditing) {
                 Button("Find Applications") { findApplications?() }
                     .keyboardShortcut("f", modifiers: .command)
@@ -110,6 +115,37 @@ struct SRAApp: App {
         } label: {
             HostMenuLabel(core: model.core)
         }
+    }
+
+    private static func aboutCredits() -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineSpacing = 3
+        let base: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph,
+        ]
+        let heading: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph,
+        ]
+        let text = NSMutableAttributedString(string: String(localized: "Acknowledgements") + "\n", attributes: heading)
+        let entries: [(String, String)] = [
+            ("OpenUU", "https://github.com/onekb/OpenUU"),
+            ("Sunshine", "https://github.com/LizardByte/Sunshine"),
+            ("DeskPad", "https://github.com/Stengo/DeskPad"),
+            ("Quinn", "https://github.com/quinn-rs/quinn"),
+            ("rustls", "https://github.com/rustls/rustls"),
+        ]
+        for (index, entry) in entries.enumerated() {
+            if index > 0 { text.append(NSAttributedString(string: " · ", attributes: base)) }
+            var attrs = base
+            if let url = URL(string: entry.1) { attrs[.link] = url }
+            text.append(NSAttributedString(string: entry.0, attributes: attrs))
+        }
+        return text
     }
 
     private var hostRunsInBackground: Bool { setupComplete && role.hosts }
