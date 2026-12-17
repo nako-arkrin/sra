@@ -193,6 +193,8 @@ final class MacHostBackend {
     private var screenshotFailureAt: [UInt64: ContinuousClock.Instant] = [:]
     private var sessionPolicyLogged: Set<UInt64> = []
     private var windows: [UInt64: Surface] = [:]
+    private var preexistingWindowIDs: Set<CGWindowID> = []
+    private var adoptedWindows: [CGWindowID: (app: InstalledApp, instance: UInt64)] = [:]
     private let windowCaptures = WindowCapturePool()
     private let videoCodec = VideoToolboxCodec()
     private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date, bounds: CGRect)?
@@ -374,6 +376,8 @@ final class MacHostBackend {
         desktopBackdrop.hideAll()
         virtualDisplay.stop()
         windows.removeAll()
+        preexistingWindowIDs.removeAll()
+        adoptedWindows.removeAll()
     }
 
     func setVirtualDisplayEnabled(_ enabled: Bool) {
@@ -383,11 +387,18 @@ final class MacHostBackend {
     }
 
     func setHostPeers(_ peers: Set<String>) {
+        let wasEmpty = connectedPeers.isEmpty
         connectedPeers = peers
         if peers.isEmpty {
+            preexistingWindowIDs.removeAll()
+            adoptedWindows.removeAll()
             desktopBackdrop.hideAll()
             virtualDisplay.stop()
         } else {
+            if wasEmpty {
+                let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+                preexistingWindowIDs = Set(list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
+            }
             startVirtualDisplayCreation()
             syncDesktopBackdrop()
         }
@@ -771,16 +782,64 @@ final class MacHostBackend {
                   let id = Self.windowID(window.windowID, instance: instance) else { reportCandidate("process_identity"); continue }
             let surface = Surface(id: id, instance: instance, app: app, pid: owner.processID, window: window)
             guard placeOnVirtualDisplay(surface, process: process) else { reportCandidate("virtual_display"); continue }
+            let sheetParent = next.values.first {
+                $0.pid == owner.processID && $0.window.windowLayer == 0
+                    && (window.title ?? "").isEmpty
+                    && $0.window.frame.contains(window.frame.insetBy(dx: 8, dy: 8))
+            }
             next[id] = surface
             if report.contains(owner.processID) { StageDiagnostics.record(.host, .windowCandidate, .eligible, window: id) }
             let rect = window.frame
+            let parentValue: Any = sheetParent.map { ["value": $0.id] as Any } ?? NSNull()
             catalogEntries.append(["app": ["value": app.id], "window": [
-                "window": ["value": id], "instance": ["value": instance], "parent": NSNull(),
+                "window": ["value": id], "instance": ["value": instance],
+                "parent": parentValue,
                 "title": window.title ?? app.name, "bounds": [
                     "x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)
                 ]
             ]])
         }
+        // Adopt newly opened OAuth/default-browser windows or shared-app windows that appear on the virtual display
+        // (e.g. Qoder launching the user's browser for login) so the client can see and interact with them.
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let backdropIDs = desktopBackdrop.windowIDs
+        let includedNativeIDs = Set(next.values.map(\.window.windowID))
+        if !connectedPeers.isEmpty,
+           let ownerParent = next.values.filter({ ownedLaunches[$0.instance] != nil && $0.window.windowLayer == 0 })
+               .max(by: { $0.instance < $1.instance }) {
+            let defaultBrowserURL = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!)?.resolvingSymlinksInPath().standardizedFileURL
+            for window in content.windows {
+                guard window.windowLayer == 0, window.isOnScreen,
+                      window.frame.width >= 100, window.frame.height >= 60,
+                      !includedNativeIDs.contains(window.windowID),
+                      !preexistingWindowIDs.contains(window.windowID),
+                      !backdropIDs.contains(window.windowID),
+                      let owner = window.owningApplication, owner.processID != ownPID,
+                      let process = NSRunningApplication(processIdentifier: owner.processID),
+                      let url = process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL else { continue }
+                let isDefaultBrowser = defaultBrowserURL != nil && url == defaultBrowserURL
+                let onVirtual = virtualDisplay.bounds?.intersects(window.frame) == true
+                let isSharedApp = (catalog[owner.bundleIdentifier] ?? []).contains { $0.url == url && model.policy.shares($0.id) }
+                guard isDefaultBrowser || (onVirtual && isSharedApp) else { continue }
+                let adopted = adoptedWindows[window.windowID] ?? (ownerParent.app, ownerParent.instance)
+                guard ownedLaunches[adopted.instance] != nil,
+                      let id = Self.windowID(window.windowID, instance: adopted.instance),
+                      next[id] == nil else { continue }
+                _ = instanceID(for: process) // Record launchDate so focus/input checks accept this PID.
+                adoptedWindows[window.windowID] = adopted
+                let surface = Surface(id: id, instance: adopted.instance, app: adopted.app, pid: owner.processID, window: window)
+                next[id] = surface
+                let rect = window.frame
+                catalogEntries.append(["app": ["value": adopted.app.id], "window": [
+                    "window": ["value": id], "instance": ["value": adopted.instance], "parent": NSNull(),
+                    "title": window.title ?? adopted.app.name, "bounds": [
+                        "x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)
+                    ]
+                ]])
+            }
+        }
+        let activeNativeIDs = Set(next.values.map(\.window.windowID))
+        adoptedWindows = adoptedWindows.filter { activeNativeIDs.contains($0.key) }
         // Stream floating popovers / menus / sheets of already-shared layer-0 windows as independent child streams
         // so `includeChildWindows = false` removes macOS's system sharing pill while keeping popovers interactive.
         let parentsByPID = Dictionary(grouping: next.values, by: \.pid)
@@ -871,7 +930,7 @@ final class MacHostBackend {
             captureExcludedIDs.removeValue(forKey: id)
             return Data()
         }
-        let isCustomPopover = surface.window.windowLayer > 0 && surface.window.windowLayer < 100
+        let isFloating = surface.window.windowLayer > 0
         let useZeroCopyVideo = request.allowVideo && surface.window.windowLayer == 0 && VideoToolboxCodec.isAvailable
         let liveFrame = Self.liveWindowBounds(windowID: surface.window.windowID) ?? surface.window.frame
         let filter: SCContentFilter
@@ -910,14 +969,14 @@ final class MacHostBackend {
             captureDisplayIDs.updateValue(nil, forKey: id)
         }
         let size = WindowCaptureSize(filter: filter, fallbackFrame: liveFrame, sourceRect: sourceRect,
-                                     opaque: !isCustomPopover, useVideo: useZeroCopyVideo)
+                                     opaque: !isFloating, useVideo: useZeroCopyVideo)
         let codec = self.videoCodec
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {
             ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useZeroCopyVideo ? codec : nil)
         }, screenshot: {
             do {
                 let screenshotSize = WindowCaptureSize(width: size.width, height: size.height,
-                                                       sourceRect: sourceRect, opaque: !isCustomPopover, useVideo: false)
+                                                       sourceRect: sourceRect, opaque: !isFloating, useVideo: false)
                 let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: screenshotSize.configuration())
                 let data = await Task.detached { Self.encode(image) }.value
                 if data == nil { self.reportScreenshotFailure(window: id, reason: .rgba_conversion) }
@@ -1018,8 +1077,12 @@ final class MacHostBackend {
               let launchDate = process.launchDate,
               launchDate == processes[surface.pid]?.launchDate else { return Data() }
         let app = AXUIElementCreateApplication(surface.pid)
-        guard let target = accessibilityWindow(surface, in: app) else { return Data() }
+        guard let target = accessibilityWindow(surface, in: app) else {
+            Self.activateProcess(surface.pid, windowID: surface.window.windowID)
+            return Data()
+        }
         if !isFocused(target, in: app, pid: surface.pid) {
+            inputFocusConfirmedAt = 0
             _ = await focusSurface(surface, target: target, in: app, process: process)
         }
         return Data()
@@ -1513,6 +1576,9 @@ final class MacHostBackend {
     }
 
     private func isFocused(_ target: AXUIElement, in app: AXUIElement, pid: pid_t? = nil) -> Bool {
+        if let pid, NSRunningApplication(processIdentifier: pid)?.isActive != true {
+            return false
+        }
         var focused: CFTypeRef?
         if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
            let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {

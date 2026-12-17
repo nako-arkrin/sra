@@ -84,6 +84,7 @@ struct WindowCaptureSize: Equatable {
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
         config.shouldBeOpaque = opaque
+        if !opaque { config.backgroundColor = CGColor.clear }
         config.captureResolution = .best
         if #available(macOS 14.2, *) { config.includeChildWindows = false }
         if #available(macOS 15.0, *) { config.presenterOverlayPrivacyAlertSetting = .never }

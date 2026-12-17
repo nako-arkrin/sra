@@ -512,7 +512,13 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         }
         pendingImage = nil
         canvas.clearVideo()
+        let previousSize = (canvas.layer?.contents as AnyObject?).flatMap {
+            CFGetTypeID($0 as CFTypeRef) == CGImage.typeID ? unsafeDowncast($0, to: CGImage.self) : nil
+        }.map { ($0.width, $0.height) }
         canvas.layer?.contents = image
+        if isFloatingChild, previousSize == nil || previousSize! != (image.width, image.height) {
+            window?.invalidateShadow()
+        }
         let wasWaiting = canvas.isWaitingForFrame
         canvas.setWaitingForFrame(false)
         if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }

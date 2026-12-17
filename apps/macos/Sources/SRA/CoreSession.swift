@@ -1008,7 +1008,9 @@ final class CoreSession: ObservableObject {
             detachedWindows.resize(id, bounds: nextBounds)
             if let app = remoteWindows[id] {
                 let requestID = (resize["request_id"] as? NSNumber)?.uint64Value
-                proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, width: w, height: h, resizeRequestID: requestID))
+                proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, surface: windowSurfaces[id],
+                                                       width: w, height: h, localIME: remoteWindowContext,
+                                                       resizeRequestID: requestID))
             }
         } else if let raw = payload["WindowContext"], let data = try? JSONSerialization.data(withJSONObject: raw),
                   data.count < 60_000, let context = try? JSONDecoder().decode(RemoteWindowContext.self, from: data),
@@ -1361,7 +1363,7 @@ final class CoreSession: ObservableObject {
                 watchFirstFrame(window: message.id, instance: windowSurfaces[message.id]?.instance?.value)
             }
         case .focus:
-            guard !reconnecting, !launchWatch.isWaiting(for: message.id) else { return }
+            guard !reconnecting else { return }
             activeProxyWindows.insert(message.id)
             sendRemoteCommand(["command": "focus", "window": message.id])
         default: break

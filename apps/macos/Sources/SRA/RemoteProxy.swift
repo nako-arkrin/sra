@@ -348,7 +348,11 @@ enum RemoteProxyHelper {
                     menu.update(window: nil, items: [])
                 }
                 if let child = window?.window {
-                    child.parent?.removeChildWindow(child)
+                    let parent = child.parent
+                    parent?.removeChildWindow(child)
+                    if keyID == message.id || keyID == nil {
+                        parent?.makeKeyAndOrderFront(nil)
+                    }
                 }
                 window?.didClose = nil
                 window?.close()
@@ -366,8 +370,18 @@ enum RemoteProxyHelper {
                 NSRunningApplication.current.activate(options: .activateAllWindows)
                 app.activate()
             case .resize:
-                guard let w = message.width, let h = message.height else { return }
-                windows[message.id]?.resize(.init(width: w, height: h), requestID: message.resizeRequestID)
+                guard let w = message.width, let h = message.height, let window = windows[message.id] else { return }
+                if let updated = message.surface {
+                    window.updateSurface(updated, localIME: message.localIME ?? (window.surface.parent == nil))
+                }
+                window.resize(.init(width: w, height: h), requestID: message.resizeRequestID)
+                if let parentID = window.surface.parent?.value, let parentWindow = windows[parentID] {
+                    window.positionRelative(to: parentWindow)
+                } else {
+                    for child in windows.values where child.surface.parent?.value == message.id {
+                        child.positionRelative(to: window)
+                    }
+                }
             case .context:
                 guard let window = windows[message.id], let context = message.context,
                       context.window.value == message.id else { return }
@@ -377,8 +391,15 @@ enum RemoteProxyHelper {
             case .inputPaused:
                 windows[message.id]?.setInputPaused(message.paused == true)
             case .updateSurface:
-                guard let surface = message.surface, surface.id == message.id else { return }
-                windows[message.id]?.updateSurface(surface, localIME: message.localIME == true)
+                guard let window = windows[message.id], let surface = message.surface, surface.id == message.id else { return }
+                window.updateSurface(surface, localIME: message.localIME == true)
+                if let parentID = surface.parent?.value, let parentWindow = windows[parentID] {
+                    window.positionRelative(to: parentWindow)
+                } else {
+                    for child in windows.values where child.surface.parent?.value == message.id {
+                        child.positionRelative(to: window)
+                    }
+                }
             case .reconnecting:
                 let reconnecting = message.paused == true
                 if reconnecting {
