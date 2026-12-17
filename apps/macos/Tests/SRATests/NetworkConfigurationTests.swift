@@ -36,6 +36,32 @@ final class NetworkConfigurationTests: XCTestCase {
         }
     }
 
+    func testDirectEndpointsAcceptIPv4IPv6AndDDNSHostnames() {
+        XCTAssertEqual(NetworkAddresses.directEndpoint(" 192.0.2.20:4242 "), "192.0.2.20:4242")
+        XCTAssertEqual(NetworkAddresses.directEndpoint("[2001:db8::1]:4242"), "[2001:db8::1]:4242")
+        XCTAssertEqual(NetworkAddresses.directEndpoint("Home.Example.COM.:4242"), "home.example.com:4242")
+        XCTAssertEqual(NetworkAddresses.directEndpoint("my-mac.local:51820"), "my-mac.local:51820")
+        for bad in ["home.example.com", "home.example.com:0", "home.example.com:70000",
+                    "-bad.example.com:4242", "bad-.example.com:4242", "bad..example.com:4242",
+                    "999.999.999.999:4242", "http://example.com:4242", "example.com/a:4242"] {
+            XCTAssertNil(NetworkAddresses.directEndpoint(bad), bad)
+        }
+    }
+
+    func testSTUNResponseParserDecodesXorMappedIPv4() {
+        // 203.0.113.42 XOR 0x2112A442 = 0xEA, 0x12, 0xD5, 0x68
+        let response: [UInt8] = [
+            0x01, 0x01, 0x00, 0x0c,
+            0x21, 0x12, 0xa4, 0x42,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+            0x00, 0x20, 0x00, 0x08,
+            0x00, 0x01, 0x31, 0x80,
+            203 ^ 0x21, 0 ^ 0x12, 113 ^ 0xa4, 42 ^ 0x42,
+        ]
+        XCTAssertEqual(PublicAddressProbe.parseSTUNIPv4(response[...]), "203.0.113.42")
+        XCTAssertNil(PublicAddressProbe.parseSTUNIPv4([0x01, 0x01][...]))
+    }
+
     func testAddressPayloadDistinguishesLANFromDirectAndSupportsRelayOnly() throws {
         let addresses = NetworkAddresses(lan: "192.168.1.20:4242", direct: ["192.0.2.20:4242"])
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(addresses.json).utf8)) as? [String: Any])

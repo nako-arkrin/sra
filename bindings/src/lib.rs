@@ -413,10 +413,17 @@ pub unsafe extern "C" fn sra_start_host(
     }
     let (endpoint, released) = {
         let _entered = handle.runtime.enter();
-        let Ok(listener) = sra_transport::listen_with_release(
-            (Ipv4Addr::UNSPECIFIED, port).into(),
+        let listener = sra_transport::listen_with_release(
+            (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
             &handle.identity,
-        ) else {
+        )
+        .or_else(|_| {
+            sra_transport::listen_with_release(
+                (Ipv4Addr::UNSPECIFIED, port).into(),
+                &handle.identity,
+            )
+        });
+        let Ok(listener) = listener else {
             return -1;
         };
         listener
@@ -472,7 +479,8 @@ pub unsafe extern "C" fn sra_start_host(
             };
             let host = serving_host.clone();
             let approval = approval.clone();
-            let bridge = bridges.watch(incoming.remote_address());
+            let remote = incoming.remote_address();
+            let bridge = bridges.watch(SocketAddr::new(remote.ip().to_canonical(), remote.port()));
             sessions.spawn(async move {
                 let connection = tokio::time::timeout(Duration::from_secs(5), incoming).await;
                 drop(pending);

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 extension ConnectionRoute {
@@ -27,9 +28,24 @@ struct NetworkSettings: View {
     let role: DeviceRole
     @State private var address = ""
     @State private var relayID = ""
+    @State private var portText = ""
+    @State private var publicIPv6: [String] = []
+    @State private var publicIPv4: String?
+    @State private var probingPublicIP = false
+    @State private var showRelay = false
     @State private var showError = false
 
     private var configuration: RelayConfiguration? { RelayConfiguration(address: address, id: relayID) }
+    private var parsedPort: UInt16?? {
+        let trimmed = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0" { return .some(nil) }
+        guard let value = UInt16(trimmed), value != 0 else { return nil }
+        return .some(value)
+    }
+    private var portDirty: Bool {
+        guard let parsedPort else { return false }
+        return parsedPort != core.preferredHostPort
+    }
 
     var body: some View {
         Form {
@@ -46,7 +62,7 @@ struct NetworkSettings: View {
                         Text(core.connected == nil ? "Not Connected" : "Unknown")
                     }
                 }
-                Text("SRA tries available local, direct, and Tailscale addresses in parallel and uses the first connection that verifies the host's identity. Macs actively sharing on Tailscale can be discovered without a relay. If direct connections fail, paired Macs can try UDP hole punching through a configured self-hosted relay before using relay forwarding.")
+                Text("SRA tries available local, direct (IPv4/IPv6/DDNS), and Tailscale addresses in parallel and uses the first connection that verifies the host's identity. No relay server is required.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -54,42 +70,132 @@ struct NetworkSettings: View {
             if let id = core.deviceID {
                 Section("This Mac") {
                     LabeledContent("Device ID") {
-                        Text(id)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
+                        HStack(spacing: 6) {
+                            Text(id)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            copyButton(id)
+                        }
                     }
-                    if role.hosts, let port = core.hostPort {
-                        LabeledContent("Current UDP Port") { Text(String(port)) }
+                    if role.hosts {
+                        LabeledContent("Fixed UDP Port") {
+                            HStack(spacing: 8) {
+                                TextField("", text: $portText, prompt: Text("Auto"))
+                                    .frame(width: 90)
+                                    .multilineTextAlignment(.trailing)
+                                Button("Apply") {
+                                    if let parsedPort { core.applyPreferredHostPort(parsedPort) }
+                                }
+                                .disabled(!portDirty)
+                            }
+                        }
+                        if let port = core.hostPort {
+                            LabeledContent("Current UDP Port") {
+                                Text(String(port)).monospacedDigit()
+                            }
+                            ForEach(publicIPv6, id: \.self) { ip in
+                                let endpoint = "[\(ip)]:\(port)"
+                                LabeledContent(ip == publicIPv6.first ? "Public IPv6" : "") {
+                                    HStack(spacing: 6) {
+                                        Text(endpoint)
+                                            .font(.caption.monospaced())
+                                            .textSelection(.enabled)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        copyButton(endpoint)
+                                    }
+                                }
+                            }
+                            if publicIPv6.isEmpty {
+                                LabeledContent("Public IPv6") {
+                                    Text("Not Detected").foregroundStyle(.secondary)
+                                }
+                            }
+                            LabeledContent("Public IPv4") {
+                                HStack(spacing: 6) {
+                                    if probingPublicIP {
+                                        ProgressView().controlSize(.small)
+                                    } else if let publicIPv4 {
+                                        let endpoint = "\(publicIPv4):\(port)"
+                                        Text(endpoint)
+                                            .font(.caption.monospaced())
+                                            .textSelection(.enabled)
+                                        copyButton(endpoint)
+                                    } else {
+                                        Text("Unavailable").foregroundStyle(.secondary)
+                                    }
+                                    Button {
+                                        refreshPublicAddresses()
+                                    } label: {
+                                        Image(systemName: "arrow.clockwise")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(probingPublicIP)
+                                    .help(Text("Refresh"))
+                                }
+                            }
+                            Text("For public direct access, allow this UDP port in your router firewall (IPv6) or configure UDP port forwarding (IPv4). You can also connect via a DDNS domain name.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
 
-            Section("Self-Hosted Relay") {
-                LabeledContent("Relay Configuration") { Text(core.relay == nil ? "Not Configured" : "Saved") }
-                TextField("Relay Address", text: $address, prompt: Text(verbatim: "192.0.2.10:4242"))
-                TextField("Relay Device ID", text: $relayID, prompt: Text("64 hexadecimal characters"))
-                Text("Use the same relay address and device ID on both Macs. The relay is optional and does not replace pairing.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    if core.relay != nil {
-                        Button("Remove Relay", role: .destructive) { save(nil) }
+            Section {
+                DisclosureGroup("Self-Hosted Relay (Optional)", isExpanded: $showRelay) {
+                    LabeledContent("Relay Configuration") { Text(core.relay == nil ? "Not Configured" : "Saved") }
+                    TextField("Relay Address", text: $address, prompt: Text(verbatim: "192.0.2.10:4242"))
+                    TextField("Relay Device ID", text: $relayID, prompt: Text("64 hexadecimal characters"))
+                    Text("Use the same relay address and device ID on both Macs. Leave empty for direct-only connections.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        if core.relay != nil {
+                            Button("Remove Relay", role: .destructive) { save(nil) }
+                        }
+                        Spacer()
+                        Button("Save Relay") {
+                            if let configuration { save(configuration) }
+                        }
+                        .disabled(configuration == nil || configuration == core.relay)
                     }
-                    Spacer()
-                    Button("Save Relay") {
-                        if let configuration { save(configuration) }
-                    }
-                    .disabled(configuration == nil || configuration == core.relay)
                 }
-                Text("Saving does not confirm that the relay is reachable. Relay changes keep direct connections open and apply to new outgoing connections.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .onAppear { loadConfiguration() }
+        .onAppear {
+            loadConfiguration()
+            showRelay = core.relay != nil
+            if role.hosts { refreshPublicAddresses() }
+        }
         .alert("Could Not Update Relay", isPresented: $showError) {
             Button("OK", role: .cancel) {}
+        }
+    }
+
+    private func copyButton(_ value: String) -> some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc")
+        }
+        .buttonStyle(.borderless)
+        .help(Text("Copy"))
+    }
+
+    private func refreshPublicAddresses() {
+        publicIPv6 = PublicAddressProbe.localGlobalIPv6Addresses()
+        probingPublicIP = true
+        Task {
+            let ipv4 = await PublicAddressProbe.probeIPv4()
+            await MainActor.run {
+                publicIPv4 = ipv4
+                probingPublicIP = false
+            }
         }
     }
 
@@ -100,6 +206,7 @@ struct NetworkSettings: View {
     private func loadConfiguration() {
         address = core.relay?.address ?? ""
         relayID = core.relay?.id ?? ""
+        portText = core.preferredHostPort.map(String.init) ?? ""
     }
 }
 
@@ -111,7 +218,7 @@ struct ManualMacConnection: View {
     let reauthorize: RemoteDevice?
 
     private var peer: String? { NetworkAddresses.deviceID(deviceID) }
-    private var endpoint: String? { NetworkAddresses.numericEndpoint(address) }
+    private var endpoint: String? { NetworkAddresses.directEndpoint(address) }
     private var title: LocalizedStringKey { reauthorize == nil ? "Connect to a Mac" : "Pair Again" }
     private var action: LocalizedStringKey { reauthorize == nil ? "Connect" : "Pair Again" }
     private var addressIsBlank: Bool { address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -129,12 +236,12 @@ struct ManualMacConnection: View {
                 Section {
                     TextField("Host Device ID", text: $deviceID, prompt: Text("64 hexadecimal characters"))
                         .disabled(reauthorize != nil)
-                    TextField("Direct Address", text: $address, prompt: Text(verbatim: "192.0.2.20:4242"))
+                    TextField("Direct Address", text: $address, prompt: Text(verbatim: "home.example.com:4242"))
                     Group {
                         if reauthorize != nil {
-                            Text("Enter the Host’s current numeric IP address and port, or leave the address blank to try a known route.")
+                            Text("Enter the Host’s IPv4, [IPv6], or DDNS domain and UDP port, or leave blank to try a known route.")
                         } else {
-                            Text("Find the device ID and current UDP port on the Host in SRA › Settings › Network. Enter a reachable numeric IP address and port, or leave the address blank to use a configured relay.")
+                            Text("Find the device ID and UDP port on the Host in SRA › Settings › Network. Enter an IPv4, [IPv6], or DDNS domain with port.")
                         }
                     }.font(.callout).foregroundStyle(.secondary)
                 } header: {

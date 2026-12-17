@@ -237,6 +237,7 @@ final class CoreSession: ObservableObject {
     private var trust: CoreTrust?
     private var publishedTrustSnapshot: Data?
     private var addresses: [String: String] = [:]
+    @Published private(set) var preferredHostPort: UInt16?
     @Published private(set) var directAddresses: [String: String]
     @Published private(set) var lastEndpoints: [String: String] = [:]
     @Published private(set) var tailscaleAddresses: PairedTailscaleAddresses {
@@ -261,7 +262,8 @@ final class CoreSession: ObservableObject {
     }
     private var manualConnection = false
     private var allowsPairing = false
-    private var pendingDirectAddress: (address: String, lan: String?, requiresEndpointMatch: Bool)?
+    private var pendingDirectAddress: (address: String, lan: String?, requiresEndpointMatch: Bool, resolved: Set<String>)?
+    private var resolveTask: Task<Void, Never>?
     private var automaticTailscaleAttempt: String?
     private var resumableSessions: ResumableSessions {
         didSet {
@@ -290,6 +292,8 @@ final class CoreSession: ObservableObject {
         self.localTailscaleIPv4 = localTailscaleIPv4
         let relaySettings = defaults.dictionary(forKey: "crossNetworkRelay") as? [String: String]
         relay = RelayConfiguration(address: relaySettings?["address"] ?? "", id: relaySettings?["id"] ?? "")
+        let savedPort = defaults.integer(forKey: "preferredHostUDPPort")
+        preferredHostPort = savedPort > 0 ? UInt16(exactly: savedPort) : nil
         directAddresses = defaults.dictionary(forKey: "crossNetworkDirectAddresses") as? [String: String] ?? [:]
         tailscaleAddresses = PairedTailscaleAddresses(defaults.dictionary(forKey: "pairedTailscaleAddresses") as? [String: String] ?? [:])
         shareAppAudio = defaults.bool(forKey: "shareAppAudio")
@@ -495,7 +499,7 @@ final class CoreSession: ObservableObject {
             guard let reply else { return -1 }
             return bytes.withUnsafeBytes { reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count)) }
         }
-        let preferredPort = UInt16(exactly: defaults.integer(forKey: "lastHostUDPPort")) ?? 0
+        let preferredPort = preferredHostPort ?? (UInt16(exactly: defaults.integer(forKey: "lastHostUDPPort")) ?? 0)
         var result = sra_start_host(handle, preferredPort, name, platform, context)
         if result != 0 && preferredPort != 0 {
             result = sra_start_host(handle, 0, name, platform, context)
@@ -542,6 +546,20 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    func applyPreferredHostPort(_ port: UInt16?) {
+        let normalized = (port ?? 0) == 0 ? nil : port
+        guard normalized != preferredHostPort else { return }
+        preferredHostPort = normalized
+        if let normalized {
+            defaults.set(Int(normalized), forKey: "preferredHostUDPPort")
+        } else {
+            defaults.removeObject(forKey: "preferredHostUDPPort")
+        }
+        if hosting, let handle {
+            stopHost(handle)
+        }
+    }
+
     func applyRelay(_ configuration: RelayConfiguration?) -> Bool {
         guard configuration != relay else { return true }
         if let handle, !configureRelay(configuration, on: handle) { return false }
@@ -573,6 +591,17 @@ final class CoreSession: ObservableObject {
     }
 
     private func disconnect(pauseAutomaticConnections: Bool) {
+        if resolveTask != nil {
+            resolveTask?.cancel()
+            resolveTask = nil
+            if connected == nil {
+                connecting = nil
+                connectStarted = nil
+                pendingDirectAddress = nil
+                if pauseAutomaticConnections { automaticHosts.enabled = false }
+                return
+            }
+        }
         guard let handle, connected != nil || connecting != nil, !disconnecting else { return }
         guard sra_client_send(handle, #"{"command":"disconnect"}"#) == 0 else {
             error = CoreError.failed.localizedDescription
@@ -1347,6 +1376,10 @@ final class CoreSession: ObservableObject {
     }
 
     func hasManualRoute(to peer: String, allowsLocalNetwork: Bool = true) -> Bool {
+        if let saved = directAddresses[peer], NetworkAddresses.directEndpoint(saved) != nil,
+           NetworkAddresses.numericEndpoint(saved) == nil {
+            return true
+        }
         let pairedPeer = paired.contains { $0.id == peer }
         return networkAddresses(for: peer, manual: true, trustedOnly: pairedPeer,
                                 allowsLocalNetwork: allowsLocalNetwork).hasPath(relay: relay)
@@ -1423,7 +1456,9 @@ final class CoreSession: ObservableObject {
         guard let handle, role?.connects == true, peer != deviceID, connected == nil, connecting == nil,
               !disconnecting, !reconnecting, catalogRequests[peer] == nil,
               sra_peer_is_trusted_for(handle, peer, false) else { return false }
-        let routes = networkAddresses(for: peer, manual: true, trustedOnly: true, directAddress: directAddress,
+        let normalizedDirect = directAddress.flatMap(NetworkAddresses.directEndpoint)
+        if normalizedDirect != nil { return true }
+        let routes = networkAddresses(for: peer, manual: true, trustedOnly: true, directAddress: nil,
                                       reauthorize: true)
         return routes.hasPath(relay: relay)
     }
@@ -1434,9 +1469,18 @@ final class CoreSession: ObservableObject {
     }
 
     private func networkAddresses(for peer: String, manual: Bool, trustedOnly: Bool,
-                                  directAddress: String? = nil, tailscaleAvailable: Bool? = nil,
+                                  directAddress: String? = nil, resolvedDirect: [String]? = nil,
+                                  tailscaleAvailable: Bool? = nil,
                                   reauthorize: Bool = false, allowsLocalNetwork: Bool = true) -> NetworkAddresses {
-        let direct = directAddress ?? directAddresses[peer]
+        let rawDirect = directAddress ?? directAddresses[peer]
+        let directList: [String]
+        if let resolvedDirect {
+            directList = resolvedDirect
+        } else if let rawDirect, let numeric = NetworkAddresses.numericEndpoint(rawDirect) {
+            directList = [numeric]
+        } else {
+            directList = []
+        }
         let hasTailscale = { tailscaleAvailable ?? (self.localTailscaleIPv4() != nil) }
         let tailscale = hasTailscale()
             ? tailscaleAddresses.candidates(for: peer, discovery: presenceHosts[peer], trusted: trustedOnly)
@@ -1444,13 +1488,13 @@ final class CoreSession: ObservableObject {
         let remembered = trustedOnly && (directAddress == nil || reauthorize)
             ? lastEndpoints[peer].flatMap { Tailscale.endpoint($0) == nil || hasTailscale() ? $0 : nil }
             : nil
-        if reauthorize, let directAddress {
-            let fallback = remembered == directAddress ? [] : remembered.map { [$0] } ?? []
-            return NetworkAddresses(lan: addresses[peer], direct: [directAddress] + fallback,
+        if reauthorize, directAddress != nil {
+            let fallback = remembered.map { directList.contains($0) ? [] : [$0] } ?? []
+            return NetworkAddresses(lan: addresses[peer], direct: directList + fallback,
                                     tailscale: tailscale.saved, discoveredTailscale: tailscale.discovered,
                                     allowsFallback: manual, allowsLocalNetwork: allowsLocalNetwork)
         }
-        return NetworkAddresses(lan: addresses[peer], direct: direct.map { [$0] } ?? [],
+        return NetworkAddresses(lan: addresses[peer], direct: directList,
                                 tailscale: tailscale.saved, discoveredTailscale: tailscale.discovered,
                                 allowsFallback: manual, remembered: remembered,
                                 allowsLocalNetwork: allowsLocalNetwork)
@@ -1459,10 +1503,48 @@ final class CoreSession: ObservableObject {
     private func connect(_ device: RemoteDevice, manual: Bool, directAddress: String? = nil,
                          tailscaleAvailable: Bool? = nil, requirePaired: Bool = false, reauthorize: Bool = false,
                          allowsLocalNetwork: Bool = true) {
+        let candidateDirect = directAddress ?? directAddresses[device.id]
+        if let candidateDirect, NetworkAddresses.numericEndpoint(candidateDirect) == nil,
+           let normalizedHostname = NetworkAddresses.directEndpoint(candidateDirect),
+           handle != nil, role?.connects == true, device.id != deviceID,
+           connecting == nil, connected == nil, !disconnecting, catalogRequests[device.id] == nil {
+            let gen = generation
+            connecting = device.id
+            connectStarted = .now
+            resolveTask?.cancel()
+            resolveTask = Task { [weak self] in
+                let resolved = await NetworkAddresses.resolveDirectEndpoints(normalizedHostname)
+                await MainActor.run {
+                    guard let self, self.generation == gen, self.resolveTask != nil,
+                          !Task.isCancelled else { return }
+                    self.resolveTask = nil
+                    self.connecting = nil
+                    self.connectStarted = nil
+                    if resolved.isEmpty, directAddress != nil, manual {
+                        self.error = String(localized: "Could not resolve the direct host address.")
+                        return
+                    }
+                    self.startClientConnection(device, manual: manual, directAddress: directAddress.map { _ in normalizedHostname },
+                                               resolvedDirect: resolved, tailscaleAvailable: tailscaleAvailable,
+                                               requirePaired: requirePaired, reauthorize: reauthorize,
+                                               allowsLocalNetwork: allowsLocalNetwork)
+                }
+            }
+            return
+        }
+        startClientConnection(device, manual: manual, directAddress: directAddress, resolvedDirect: nil,
+                              tailscaleAvailable: tailscaleAvailable, requirePaired: requirePaired,
+                              reauthorize: reauthorize, allowsLocalNetwork: allowsLocalNetwork)
+    }
+
+    private func startClientConnection(_ device: RemoteDevice, manual: Bool, directAddress: String?,
+                                       resolvedDirect: [String]?, tailscaleAvailable: Bool?,
+                                       requirePaired: Bool, reauthorize: Bool, allowsLocalNetwork: Bool) {
         let pairedHost = paired.contains { $0.id == device.id }
         let trustedOnly = requirePaired || !manual || (pairedHost && !reauthorize)
         let routes = networkAddresses(for: device.id, manual: manual, trustedOnly: trustedOnly || pairedHost,
-                                      directAddress: directAddress, tailscaleAvailable: tailscaleAvailable,
+                                      directAddress: directAddress, resolvedDirect: resolvedDirect,
+                                      tailscaleAvailable: tailscaleAvailable,
                                       reauthorize: reauthorize, allowsLocalNetwork: allowsLocalNetwork)
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
@@ -1484,7 +1566,8 @@ final class CoreSession: ObservableObject {
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
             allowsPairing = !trustedOnly
-            pendingDirectAddress = directAddress.map { ($0, routes.lan, reauthorize && routes.direct.count > 1) }
+            let resolvedSet = Set(resolvedDirect ?? [])
+            pendingDirectAddress = directAddress.map { ($0, routes.lan, reauthorize && routes.direct.count > 1, resolvedSet) }
             names[device.id] = device.name
             defaults.set(names, forKey: "pairedDeviceNames")
         } else {
@@ -1678,12 +1761,16 @@ final class CoreSession: ObservableObject {
                 }
                 automaticHosts.manualHosts.remove(connected)
                 resumableSessions.record(payload["session"] as? String, for: connected)
-                if let pending = pendingDirectAddress,
-                   !pending.requiresEndpointMatch || endpoint == pending.address,
-                   let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pending.address, lan: pending.lan,
-                                                                                via: route, tailscale: endpoint) {
-                    directAddresses[connected] = confirmedAddress
-                    defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
+                if let pending = pendingDirectAddress {
+                    let endpointMatches = !pending.requiresEndpointMatch
+                        || endpoint == pending.address
+                        || (endpoint.map { pending.resolved.contains($0) } ?? false)
+                    if endpointMatches,
+                       let confirmedAddress = ConnectionRoute.confirmedDirectAddress(pending.address, lan: pending.lan,
+                                                                                    via: route, tailscale: endpoint) {
+                        directAddresses[connected] = confirmedAddress
+                        defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
+                    }
                 }
             }
             if manualConnection && !disconnecting {
