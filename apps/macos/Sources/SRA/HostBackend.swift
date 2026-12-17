@@ -195,6 +195,7 @@ final class MacHostBackend {
     private var sessionPolicyLogged: Set<UInt64> = []
     private var windows: [UInt64: Surface] = [:]
     private var preexistingWindowIDs: Set<CGWindowID> = []
+    private var virtualDisplayMoveAttempts: [CGWindowID: Int] = [:]
     private var adoptedWindows: [CGWindowID: (app: InstalledApp, instance: UInt64)] = [:]
     private let windowCaptures = WindowCapturePool()
     private let videoCodec = VideoToolboxCodec()
@@ -379,6 +380,7 @@ final class MacHostBackend {
         virtualDisplay.stop()
         windows.removeAll()
         preexistingWindowIDs.removeAll()
+        virtualDisplayMoveAttempts.removeAll()
         adoptedWindows.removeAll()
     }
 
@@ -393,12 +395,13 @@ final class MacHostBackend {
         connectedPeers = peers
         if peers.isEmpty {
             preexistingWindowIDs.removeAll()
+            virtualDisplayMoveAttempts.removeAll()
             adoptedWindows.removeAll()
             desktopBackdrop.hideAll()
             virtualDisplay.stop()
         } else {
             if wasEmpty {
-                let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+                let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
                 preexistingWindowIDs = Set(list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
             }
             startVirtualDisplayCreation()
@@ -761,6 +764,13 @@ final class MacHostBackend {
         audioDisplays = content.displays
         shareableWindows = content.windows
         shareableApplications = content.applications
+        if !connectedPeers.isEmpty {
+            let onScreenIDs = Set(content.windows.filter(\.isOnScreen).map(\.windowID))
+            // Drop windows that were closed/hidden after the peer connected so reopening them moves them
+            // onto the virtual display even if macOS reuses the same CGWindowID.
+            preexistingWindowIDs.formIntersection(onScreenIDs)
+            virtualDisplayMoveAttempts = virtualDisplayMoveAttempts.filter { onScreenIDs.contains($0.key) }
+        }
         let catalog = Dictionary(grouping: catalogApps ?? model.installed, by: \.bundleID)
         var next: [UInt64: Surface] = [:]
         var nextComposited: [UInt64: Set<CGWindowID>] = [:]
@@ -859,9 +869,12 @@ final class MacHostBackend {
                     nextComposited[sheetParent.id, default: []].insert(window.windowID)
                     continue
                 }
-                adoptedWindows[window.windowID] = adopted
                 let surface = Surface(id: id, instance: adopted.instance, app: adopted.app, pid: owner.processID,
                                       window: window, parentID: sheetParent?.id)
+                if sheetParent == nil {
+                    guard moveSurfaceToVirtualDisplay(surface) else { continue }
+                }
+                adoptedWindows[window.windowID] = adopted
                 next[id] = surface
                 let rect = window.frame
                 let parentValue: Any = sheetParent.map { ["value": $0.id] as Any } ?? NSNull()
@@ -937,17 +950,42 @@ final class MacHostBackend {
     }
 
     private func placeOnVirtualDisplay(_ surface: Surface, process: NSRunningApplication) -> Bool {
-        guard virtualDisplay.enabled, let owned = ownedLaunches[surface.instance],
-              owned.identity == LaunchIdentity(process) else { return true }
-        return virtualDisplay.placeWindow(surface.window.frame, launchEpoch: owned.placementEpoch,
-                                          ownerConnected: connectedPeers.contains(owned.peer),
-                                          allowed: canLaunch(owned.app, for: owned.peer)) { destination in
-            var origin = destination
-            let app = AXUIElementCreateApplication(surface.pid)
-            if let window = accessibilityWindow(surface, in: app), let value = AXValueCreate(.cgPoint, &origin) {
-                _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+        guard virtualDisplay.enabled else { return true }
+        if let owned = ownedLaunches[surface.instance], owned.identity == LaunchIdentity(process) {
+            return virtualDisplay.placeWindow(surface.window.frame, launchEpoch: owned.placementEpoch,
+                                              ownerConnected: connectedPeers.contains(owned.peer),
+                                              allowed: canLaunch(owned.app, for: owned.peer)) { destination in
+                var origin = destination
+                let app = AXUIElementCreateApplication(surface.pid)
+                if let window = accessibilityWindow(surface, in: app), let value = AXValueCreate(.cgPoint, &origin) {
+                    _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+                }
             }
         }
+        // Also move newly opened / reopened windows of already-running shared apps (e.g. a single-instance app
+        // whose previous window was closed on the main display, or a window launched by another app) during an
+        // active remote session.
+        guard !connectedPeers.isEmpty, !preexistingWindowIDs.contains(surface.window.windowID) else { return true }
+        return moveSurfaceToVirtualDisplay(surface)
+    }
+
+    private func moveSurfaceToVirtualDisplay(_ surface: Surface, maxAttempts: Int = 3) -> Bool {
+        guard virtualDisplay.enabled, let bounds = virtualDisplay.bounds else { return true }
+        let liveFrame = Self.liveWindowBounds(windowID: surface.window.windowID) ?? surface.window.frame
+        guard let destination = HostVirtualDisplay.destination(for: liveFrame, on: bounds) else {
+            virtualDisplayMoveAttempts.removeValue(forKey: surface.window.windowID)
+            return true
+        }
+        let wid = surface.window.windowID
+        let attempts = virtualDisplayMoveAttempts[wid, default: 0]
+        guard attempts < maxAttempts else { return true }
+        virtualDisplayMoveAttempts[wid] = attempts + 1
+        var origin = destination
+        let app = AXUIElementCreateApplication(surface.pid)
+        if let window = accessibilityWindow(surface, in: app), let value = AXValueCreate(.cgPoint, &origin) {
+            _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+        }
+        return false
     }
 
     nonisolated static func clampedSourceRect(windowFrame: CGRect, displayFrame: CGRect) -> CGRect? {
