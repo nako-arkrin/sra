@@ -406,7 +406,7 @@ final class MacHostBackend {
 
     private nonisolated static func catalog(from snapshot: [InstalledApp], existingIcons: [String: Data]) -> (Data?, [String: Data]) {
         var icons: [String: Data] = [:]
-        var iconBudget = 512 * 1024
+        var iconBudget = 1024 * 1024
         let catalog: [[String: Any]] = snapshot.compactMap { app in
             guard app.launchURL != nil else { return nil }
             var value: [String: Any] = ["app": ["value": app.id], "name": app.name]
@@ -416,7 +416,7 @@ final class MacHostBackend {
             if !app.contentTypes.isEmpty {
                 value["content_types"] = app.contentTypes
             }
-            if let icon = existingIcons[app.id] ?? iconData(app.icon), icon.count <= 8192 {
+            if let icon = existingIcons[app.id] ?? iconData(app.icon), icon.count <= 16384 {
                 icons[app.id] = icon
                 if icon.count <= iconBudget {
                     value["icon_png"] = [UInt8](icon)
@@ -1451,13 +1451,20 @@ final class MacHostBackend {
     }
 
     private nonisolated static func iconData(_ icon: NSImage) -> Data? {
-        var rect = NSRect(x: 0, y: 0, width: 40, height: 40)
-        guard let image = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil),
-              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 40,
-                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
-        context.cgContext.draw(image, in: rect)
-        return bitmap.representation(using: .png, properties: [:])
+        for dimension in [96, 64, 40] {
+            var rect = NSRect(x: 0, y: 0, width: dimension, height: dimension)
+            guard let image = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+                  let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: dimension, pixelsHigh: dimension,
+                                                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                  let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+            context.cgContext.interpolationQuality = .high
+            context.cgContext.draw(image, in: rect)
+            if let data = bitmap.representation(using: .png, properties: [:]),
+               data.count <= 16384 || dimension == 40 {
+                return data
+            }
+        }
+        return nil
     }
 }

@@ -272,7 +272,7 @@ struct RemoteApp: Identifiable, Equatable {
             guard let id = (app["app"] as? [String: String])?["value"], !id.isEmpty,
                   let name = app["name"] as? String, !name.isEmpty, seen.insert(id).inserted else { return nil }
             var icon: Data?
-            if let bytes = app["icon_png"] as? [NSNumber], !bytes.isEmpty, bytes.count <= 8192,
+            if let bytes = app["icon_png"] as? [NSNumber], !bytes.isEmpty, bytes.count <= 16384,
                bytes.allSatisfy({ (0...255).contains($0.intValue) && $0.doubleValue == Double($0.intValue) }) {
                 icon = Data(bytes.map(\.uint8Value))
             }

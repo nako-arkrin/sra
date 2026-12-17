@@ -5,15 +5,16 @@ import XCTest
 final class DockAppStackTests: XCTestCase {
     func testPanelHeightFitsRowsAndCapsTheScrollingGrid() {
         let available = CGSize(width: 1000, height: 700)
-        XCTAssertEqual(DockStackLayout.columns(width: 390), 4)
-        XCTAssertEqual(DockStackLayout(appCount: 0).size(available: available).height, 106)
-        XCTAssertEqual(DockStackLayout(appCount: 4).size(available: available).height, 140)
-        XCTAssertEqual(DockStackLayout(appCount: 5).size(available: available).height, 224)
-        XCTAssertEqual(DockStackLayout(appCount: 12).size(available: available).height, 308)
-        XCTAssertEqual(DockStackLayout(appCount: 13).size(available: available).height, 308)
-        XCTAssertEqual(DockStackLayout(appCount: 4, browseOnly: true).size(available: available).height, 166)
+        XCTAssertEqual(DockStackLayout.columns(width: 556), 6)
+        XCTAssertEqual(DockStackLayout(appCount: 0).size(available: available).height, 118)
+        XCTAssertEqual(DockStackLayout(appCount: 6).size(available: available).height, 162)
+        XCTAssertEqual(DockStackLayout(appCount: 7).size(available: available).height, 256)
+        XCTAssertEqual(DockStackLayout(appCount: 24).size(available: available).height, 444)
+        XCTAssertEqual(DockStackLayout(appCount: 25).size(available: available).height, 444)
+        XCTAssertEqual(DockStackLayout(appCount: 6, browseOnly: true).size(available: available).height, 190)
+        XCTAssertEqual(DockStackLayout(appCount: 6, hasBottomArrow: true).size(available: available).height, 170)
         let small = CGSize(width: 280, height: 180)
-        XCTAssertEqual(DockStackLayout.columns(width: small.width), 3)
+        XCTAssertEqual(DockStackLayout.columns(width: small.width), 2)
         XCTAssertEqual(DockStackLayout(appCount: 4).size(available: small), small)
     }
 
