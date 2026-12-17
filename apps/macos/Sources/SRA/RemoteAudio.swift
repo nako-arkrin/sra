@@ -85,10 +85,10 @@ final class AppAudioCapture {
     private var cancelled = false
     private(set) var retryAfter: ContinuousClock.Instant?
 
-    init(application: SCRunningApplication, display: SCDisplay) {
+    init(display: SCDisplay, excludingApplications: [SCRunningApplication]) {
         let output = AppAudioOutput()
         self.output = output
-        let filter = SCContentFilter(display: display, including: [application], exceptingWindows: [])
+        let filter = SCContentFilter(display: display, excludingApplications: excludingApplications, exceptingWindows: [])
         let config = SCStreamConfiguration()
         config.width = 16
         config.height = 16

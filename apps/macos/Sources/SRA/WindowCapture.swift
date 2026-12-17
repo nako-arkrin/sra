@@ -93,8 +93,13 @@ enum WindowCaptureFrame: Equatable {
 protocol WindowFrameSource: AnyObject {
     func start(size: WindowCaptureSize) async throws
     func resize(to size: WindowCaptureSize) async throws
+    func updateFilter(_ filter: SCContentFilter) async throws
     func stop() async
     func frame(refresh: Bool) -> WindowCaptureFrame
+}
+
+extension WindowFrameSource {
+    func updateFilter(_ filter: SCContentFilter) async throws {}
 }
 
 @MainActor
@@ -112,6 +117,10 @@ final class WindowCapturePool {
         }
         let frame = await capture.frame(size: size, refresh: refresh, screenshot: screenshot)
         return captures[window] === capture ? frame : .unavailable
+    }
+
+    func updateFilter(window: UInt64, filter: SCContentFilter) {
+        captures[window]?.updateFilter(filter)
     }
 
     func stop(window: UInt64) {
@@ -181,6 +190,14 @@ private final class WindowCapture {
         return .frame(bytes)
     }
 
+    func updateFilter(_ filter: SCContentFilter) {
+        guard !stopped, !fallback else { return }
+        let source = self.source
+        Task {
+            try? await source.updateFilter(filter)
+        }
+    }
+
     func stop() {
         stopped = true
         let pending = transition
@@ -196,7 +213,7 @@ private final class WindowCapture {
 
 @MainActor
 final class ScreenCaptureFrameSource: WindowFrameSource {
-    private let filter: SCContentFilter
+    private var filter: SCContentFilter
     private let output: WindowStreamOutput
     private var stream: SCStream?
 
@@ -217,6 +234,11 @@ final class ScreenCaptureFrameSource: WindowFrameSource {
     func resize(to size: WindowCaptureSize) async throws {
         output.expect(size)
         try await stream?.updateConfiguration(size.configuration())
+    }
+
+    func updateFilter(_ filter: SCContentFilter) async throws {
+        self.filter = filter
+        try await stream?.updateContentFilter(filter)
     }
 
     func stop() async {

@@ -125,6 +125,10 @@ final class MacHostBackend {
     private let accessibilityAllowed: () -> Bool
     private var connectedPeers: Set<String> = []
     private var audioDisplays: [SCDisplay] = []
+    private var shareableWindows: [SCWindow] = []
+    private var shareableApplications: [SCRunningApplication] = []
+    private var captureDisplayIDs: [UInt64: CGDirectDisplayID?] = [:]
+    private var captureExcludedIDs: [UInt64: Set<CGWindowID>] = [:]
     private var audioStreams: [UInt64: AppAudioCapture] = [:]
     private let fileOpener: FileOpener?
     private var stopped = false
@@ -390,7 +394,8 @@ final class MacHostBackend {
         var bytes = Data()
         for (id, target) in targets {
             guard let capture = audioStreams[id] else {
-                let capture = AppAudioCapture(application: target.0, display: target.1)
+                let excludedApps = shareableApplications.filter { $0.processID != target.0.processID }
+                let capture = AppAudioCapture(display: target.1, excludingApplications: excludedApps)
                 audioStreams[id] = capture
                 Task { await capture.start() }
                 continue
@@ -639,10 +644,16 @@ final class MacHostBackend {
             windows.removeAll()
             windowCaptures.retain(windows: [])
             audioDisplays.removeAll()
+            shareableWindows.removeAll()
+            shareableApplications.removeAll()
+            captureDisplayIDs.removeAll()
+            captureExcludedIDs.removeAll()
             stopAudio()
             return Data("[]".utf8)
         }
         audioDisplays = content.displays
+        shareableWindows = content.windows
+        shareableApplications = content.applications
         let catalog = Dictionary(grouping: catalogApps ?? model.installed, by: \.bundleID)
         var next: [UInt64: Surface] = [:]
         var catalogEntries: [[String: Any]] = []
@@ -720,6 +731,8 @@ final class MacHostBackend {
         sessionPolicyLogged.formIntersection(next.keys)
         screenshotFailureAt = screenshotFailureAt.filter { next[$0.key] != nil }
         windowCaptures.retain(windows: Set(next.keys))
+        captureDisplayIDs = captureDisplayIDs.filter { next[$0.key] != nil }
+        captureExcludedIDs = captureExcludedIDs.filter { next[$0.key] != nil }
         processes = processes.filter { pid, value in
             NSRunningApplication(processIdentifier: pid)?.launchDate == value.launchDate
         }
@@ -741,32 +754,67 @@ final class MacHostBackend {
         }
     }
 
+    nonisolated static func clampedSourceRect(windowFrame: CGRect, displayFrame: CGRect) -> CGRect? {
+        let intersection = windowFrame.intersection(displayFrame)
+        guard !intersection.isNull, intersection.width >= 1, intersection.height >= 1 else { return nil }
+        let x = max(0, floor(intersection.minX - displayFrame.minX))
+        let y = max(0, floor(intersection.minY - displayFrame.minY))
+        let maxWidth = displayFrame.width - x
+        let maxHeight = displayFrame.height - y
+        let width = min(ceil(intersection.maxX - displayFrame.minX) - x, maxWidth)
+        let height = min(ceil(intersection.maxY - displayFrame.minY) - y, maxHeight)
+        guard width >= 1, height >= 1 else { return nil }
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
     private func capture(_ body: Data) async -> Data? {
         guard let request = try? JSONDecoder().decode(WindowCaptureRequest.self, from: body) else { return Data() }
         let id = request.window
         guard !stopped, screenRecordingAllowed(), let surface = windows[id],
               model.policy.shares(surface.app.id) else {
             windowCaptures.stop(window: id)
+            captureDisplayIDs.removeValue(forKey: id)
+            captureExcludedIDs.removeValue(forKey: id)
             return Data()
         }
         let isCustomPopover = surface.window.windowLayer > 0 && surface.window.windowLayer < 100
         let liveFrame = Self.liveWindowBounds(windowID: surface.window.windowID) ?? surface.window.frame
         let filter: SCContentFilter
         let sourceRect: CGRect?
-        if surface.window.windowLayer == 0,
-           let display = audioDisplays.first(where: { $0.frame.intersects(liveFrame) }) {
-            // Display-scoped filter with single-window inclusion avoids macOS drawing the [📺👤] window-sharing pill
-            // on the window's titlebar while still isolating only this window.
-            filter = SCContentFilter(display: display, including: [surface.window])
-            sourceRect = CGRect(
-                x: max(0, liveFrame.minX - display.frame.minX),
-                y: max(0, liveFrame.minY - display.frame.minY),
-                width: min(liveFrame.width, display.frame.width),
-                height: min(liveFrame.height, display.frame.height)
-            )
+        let bestDisplay: SCDisplay? = surface.window.windowLayer == 0 ? audioDisplays.max { a, b in
+            let ia = liveFrame.intersection(a.frame)
+            let ib = liveFrame.intersection(b.frame)
+            return (ia.isNull ? 0 : ia.width * ia.height) < (ib.isNull ? 0 : ib.width * ib.height)
+        } : nil
+        if let display = bestDisplay,
+           let clamped = Self.clampedSourceRect(windowFrame: liveFrame, displayFrame: display.frame) {
+            // Use a display-scoped exclusion filter (style == .display) instead of desktopIndependentWindow or
+            // display:includingWindows: (both style == .window), so macOS does not replace the window's traffic
+            // lights with the [📺👤] per-window sharing pill.
+            let excluded = shareableWindows.filter {
+                $0.windowID != surface.window.windowID && $0.frame.intersects(display.frame)
+            }
+            let excludedIDs = Set(excluded.map(\.windowID))
+            let displayFilter = SCContentFilter(display: display, excludingWindows: excluded)
+            if #available(macOS 14.2, *) { displayFilter.includeMenuBar = false }
+            filter = displayFilter
+            sourceRect = clamped
+            if let previous = captureDisplayIDs[id], previous != display.displayID {
+                windowCaptures.stop(window: id)
+                captureExcludedIDs.removeValue(forKey: id)
+            } else if let previousExcluded = captureExcludedIDs[id], previousExcluded != excludedIDs {
+                windowCaptures.updateFilter(window: id, filter: displayFilter)
+            }
+            captureDisplayIDs[id] = display.displayID
+            captureExcludedIDs[id] = excludedIDs
         } else {
             filter = SCContentFilter(desktopIndependentWindow: surface.window)
             sourceRect = nil
+            if let previous = captureDisplayIDs[id], previous != nil {
+                windowCaptures.stop(window: id)
+                captureExcludedIDs.removeValue(forKey: id)
+            }
+            captureDisplayIDs.updateValue(nil, forKey: id)
         }
         let size = WindowCaptureSize(filter: filter, fallbackFrame: liveFrame, sourceRect: sourceRect, opaque: !isCustomPopover)
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {

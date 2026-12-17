@@ -30,6 +30,21 @@ final class WindowCaptureTests: XCTestCase {
         )
     }
 
+    func testClampedSourceRectStaysStrictlyInsideDisplayBounds() {
+        let display = CGRect(x: 1000, y: 0, width: 1728, height: 1116)
+        XCTAssertEqual(
+            MacHostBackend.clampedSourceRect(windowFrame: CGRect(x: 2000.4, y: 500.2, width: 900, height: 800), displayFrame: display),
+            CGRect(x: 1000, y: 500, width: 728, height: 616)
+        )
+        XCTAssertEqual(
+            MacHostBackend.clampedSourceRect(windowFrame: CGRect(x: 900, y: -50, width: 300, height: 200), displayFrame: display),
+            CGRect(x: 0, y: 0, width: 200, height: 150)
+        )
+        XCTAssertNil(
+            MacHostBackend.clampedSourceRect(windowFrame: CGRect(x: 0, y: 0, width: 500, height: 400), displayFrame: display)
+        )
+    }
+
     func testStreamKeepsNewestFrameAndSkipsIdleWithoutScreenshots() async {
         let capture = Fixture()
         let initial = await capture.poll(size)
