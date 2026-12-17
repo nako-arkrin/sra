@@ -1055,6 +1055,20 @@ final class CoreSession: ObservableObject {
             _ = launchWatch.end(window: id)
             pendingWindows.removeValue(forKey: id)
             detachedWindows.insert(surface)
+        } else if let move = payload["WindowMove"] as? [String: Any],
+                  let id = (move["window"] as? [String: NSNumber])?["value"]?.uint64Value,
+                  let bounds = move["bounds"] as? [String: Int],
+                  let bx = bounds["x"], let by = bounds["y"],
+                  let existing = windowSurfaces[id]?.bounds {
+            let nextBounds = RemoteSurface.Bounds(x: bx, y: by, width: bounds["width"] ?? existing.width,
+                                                  height: bounds["height"] ?? existing.height)
+            pendingWindows[id]?.surface.bounds = nextBounds
+            windowSurfaces[id]?.bounds = nextBounds
+            detachedWindows.resize(id, bounds: nextBounds)
+            if let app = remoteWindows[id], let updated = windowSurfaces[id] {
+                proxies[app]?.proxy.channel.send(.init(kind: .updateSurface, id: id, surface: updated,
+                                                       localIME: remoteWindowContext))
+            }
         } else if let resize = payload["WindowResize"] as? [String: Any],
                   let id = (resize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
                   let bounds = resize["bounds"] as? [String: Int], let w = bounds["width"], let h = bounds["height"] {

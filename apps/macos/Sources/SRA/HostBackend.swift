@@ -181,6 +181,7 @@ final class MacHostBackend {
     private var shareableApplications: [SCRunningApplication] = []
     private var captureDisplayIDs: [UInt64: CGDirectDisplayID?] = [:]
     private var captureExcludedIDs: [UInt64: Set<CGWindowID>] = [:]
+    private var compositedChildIDs: [UInt64: Set<CGWindowID>] = [:]
     private var audioStreams: [UInt64: AppAudioCapture] = [:]
     private let fileOpener: FileOpener?
     private var stopped = false
@@ -215,6 +216,7 @@ final class MacHostBackend {
         let app: InstalledApp
         let pid: pid_t
         let window: SCWindow
+        var parentID: UInt64? = nil
     }
 
     private struct WindowStage: Decodable {
@@ -752,6 +754,7 @@ final class MacHostBackend {
             shareableApplications.removeAll()
             captureDisplayIDs.removeAll()
             captureExcludedIDs.removeAll()
+            compositedChildIDs.removeAll()
             stopAudio()
             return Data("[]".utf8)
         }
@@ -760,8 +763,22 @@ final class MacHostBackend {
         shareableApplications = content.applications
         let catalog = Dictionary(grouping: catalogApps ?? model.installed, by: \.bundleID)
         var next: [UInt64: Surface] = [:]
+        var nextComposited: [UInt64: Set<CGWindowID>] = [:]
         var catalogEntries: [[String: Any]] = []
-        for window in content.windows {
+        func isFullyOnSingleDisplay(_ frame: CGRect) -> Bool {
+            guard let display = bestDisplay(for: frame),
+                  let clamped = Self.clampedSourceRect(windowFrame: frame, displayFrame: display.frame) else { return false }
+            return clamped.width >= frame.width - 4 && clamped.height >= frame.height - 4
+        }
+        // Sort titled & larger windows first so SCShareableContent's front-to-back order never visits an untitled
+        // overlay (such as Chromium's omnibox dropdown or a modal sheet) before its parent main window.
+        let orderedLayer0 = content.windows.sorted { a, b in
+            let aTitled = !(a.title ?? "").isEmpty
+            let bTitled = !(b.title ?? "").isEmpty
+            if aTitled != bTitled { return aTitled }
+            return (a.frame.width * a.frame.height) > (b.frame.width * b.frame.height)
+        }
+        for window in orderedLayer0 {
             let pid = window.owningApplication?.processID
             func reportCandidate(_ reason: String) {
                 guard let pid, report.contains(pid) else { return }
@@ -780,12 +797,19 @@ final class MacHostBackend {
                   app.launchURL != nil else { reportCandidate("sharing_policy"); continue }
             guard let instance = instanceID(for: process),
                   let id = Self.windowID(window.windowID, instance: instance) else { reportCandidate("process_identity"); continue }
-            let surface = Surface(id: id, instance: instance, app: app, pid: owner.processID, window: window)
-            guard placeOnVirtualDisplay(surface, process: process) else { reportCandidate("virtual_display"); continue }
-            let sheetParent = next.values.first {
-                $0.pid == owner.processID && $0.window.windowLayer == 0
-                    && (window.title ?? "").isEmpty
-                    && $0.window.frame.contains(window.frame.insetBy(dx: 8, dy: 8))
+            let sheetParent = (window.title ?? "").isEmpty ? next.values.first {
+                $0.pid == owner.processID && $0.window.windowLayer == 0 && $0.parentID == nil
+                    && ($0.window.frame.width > window.frame.width + 4 || $0.window.frame.height > window.frame.height + 4)
+                    && $0.window.frame.contains(window.frame)
+            } : nil
+            if let sheetParent, isFullyOnSingleDisplay(sheetParent.window.frame) {
+                nextComposited[sheetParent.id, default: []].insert(window.windowID)
+                continue
+            }
+            let surface = Surface(id: id, instance: instance, app: app, pid: owner.processID, window: window,
+                                  parentID: sheetParent?.id)
+            if sheetParent == nil {
+                guard placeOnVirtualDisplay(surface, process: process) else { reportCandidate("virtual_display"); continue }
             }
             next[id] = surface
             if report.contains(owner.processID) { StageDiagnostics.record(.host, .windowCandidate, .eligible, window: id) }
@@ -803,12 +827,12 @@ final class MacHostBackend {
         // (e.g. Qoder launching the user's browser for login) so the client can see and interact with them.
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let backdropIDs = desktopBackdrop.windowIDs
-        let includedNativeIDs = Set(next.values.map(\.window.windowID))
+        let includedNativeIDs = Set(next.values.map(\.window.windowID)).union(nextComposited.values.flatMap { $0 })
         if !connectedPeers.isEmpty,
            let ownerParent = next.values.filter({ ownedLaunches[$0.instance] != nil && $0.window.windowLayer == 0 })
                .max(by: { $0.instance < $1.instance }) {
             let defaultBrowserURL = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!)?.resolvingSymlinksInPath().standardizedFileURL
-            for window in content.windows {
+            for window in orderedLayer0 {
                 guard window.windowLayer == 0, window.isOnScreen,
                       window.frame.width >= 100, window.frame.height >= 60,
                       !includedNativeIDs.contains(window.windowID),
@@ -826,12 +850,23 @@ final class MacHostBackend {
                       let id = Self.windowID(window.windowID, instance: adopted.instance),
                       next[id] == nil else { continue }
                 _ = instanceID(for: process) // Record launchDate so focus/input checks accept this PID.
+                let sheetParent = (window.title ?? "").isEmpty ? next.values.first {
+                    $0.pid == owner.processID && $0.window.windowLayer == 0 && $0.parentID == nil
+                        && ($0.window.frame.width > window.frame.width + 4 || $0.window.frame.height > window.frame.height + 4)
+                        && $0.window.frame.contains(window.frame)
+                } : nil
+                if let sheetParent, isFullyOnSingleDisplay(sheetParent.window.frame) {
+                    nextComposited[sheetParent.id, default: []].insert(window.windowID)
+                    continue
+                }
                 adoptedWindows[window.windowID] = adopted
-                let surface = Surface(id: id, instance: adopted.instance, app: adopted.app, pid: owner.processID, window: window)
+                let surface = Surface(id: id, instance: adopted.instance, app: adopted.app, pid: owner.processID,
+                                      window: window, parentID: sheetParent?.id)
                 next[id] = surface
                 let rect = window.frame
+                let parentValue: Any = sheetParent.map { ["value": $0.id] as Any } ?? NSNull()
                 catalogEntries.append(["app": ["value": adopted.app.id], "window": [
-                    "window": ["value": id], "instance": ["value": adopted.instance], "parent": NSNull(),
+                    "window": ["value": id], "instance": ["value": adopted.instance], "parent": parentValue,
                     "title": window.title ?? adopted.app.name, "bounds": [
                         "x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)
                     ]
@@ -855,9 +890,15 @@ final class MacHostBackend {
                 guard rect.width >= 84, rect.height >= 48 else { continue }
             }
             let parent = parents.first(where: { $0.window.frame.intersects(rect) }) ?? parents[0]
+            if window.windowLayer < 100 && parent.window.windowLayer == 0 && parent.parentID == nil
+                && parent.window.frame.contains(rect) && isFullyOnSingleDisplay(parent.window.frame) {
+                nextComposited[parent.id, default: []].insert(window.windowID)
+                continue
+            }
             guard let id = Self.windowID(window.windowID, instance: parent.instance),
                   next[id] == nil else { continue }
-            let surface = Surface(id: id, instance: parent.instance, app: parent.app, pid: owner.processID, window: window)
+            let surface = Surface(id: id, instance: parent.instance, app: parent.app, pid: owner.processID,
+                                  window: window, parentID: parent.id)
             next[id] = surface
             catalogEntries.append(["app": ["value": parent.app.id], "window": [
                 "window": ["value": id], "instance": ["value": parent.instance], "parent": ["value": parent.id],
@@ -881,6 +922,7 @@ final class MacHostBackend {
             }
         }
         windows = next
+        compositedChildIDs = nextComposited
         sessionPolicyLogged.formIntersection(next.keys)
         screenshotFailureAt = screenshotFailureAt.filter { next[$0.key] != nil }
         windowCaptures.retain(windows: Set(next.keys))
@@ -932,22 +974,29 @@ final class MacHostBackend {
             return Data()
         }
         // Keep opaque backing for native NSMenu popovers (windowLayer >= 100) so CABackdropLayer does not
-        // render transparent black; keep transparent only for custom app popovers (0 < windowLayer < 100).
-        let isCustomPopover = surface.window.windowLayer > 0 && surface.window.windowLayer < 100
-        let useZeroCopyVideo = request.allowVideo && surface.window.windowLayer == 0 && VideoToolboxCodec.isAvailable
+        // render transparent black, and strip their uniform corner matte; keep transparent for custom/child popovers.
+        let isFloatingChild = surface.window.windowLayer > 0 || surface.parentID != nil
+        let isNativeMenuPopover = surface.window.windowLayer >= 100
+        let isCustomPopover = isFloatingChild && !isNativeMenuPopover
+        let useZeroCopyVideo = request.allowVideo && !isFloatingChild && VideoToolboxCodec.isAvailable
         let liveFrame = Self.liveWindowBounds(windowID: surface.window.windowID) ?? surface.window.frame
         let filter: SCContentFilter
         let sourceRect: CGRect?
-        let bestDisplay: SCDisplay? = surface.window.windowLayer == 0 ? bestDisplay(for: liveFrame) : nil
+        let bestDisplay: SCDisplay? = !isFloatingChild ? bestDisplay(for: liveFrame) : nil
         if let display = bestDisplay,
-           let clamped = Self.clampedSourceRect(windowFrame: liveFrame, displayFrame: display.frame) {
+           let clamped = Self.clampedSourceRect(windowFrame: liveFrame, displayFrame: display.frame),
+           clamped.width >= liveFrame.width - 4 && clamped.height >= liveFrame.height - 4 {
             if !connectedPeers.isEmpty { desktopBackdrop.ensure(displayID: display.displayID) }
             // Use a display-scoped exclusion filter (style == .display) instead of desktopIndependentWindow or
             // display:includingWindows: (both style == .window), so macOS does not replace the window's traffic
             // lights with the [📺👤] per-window sharing pill.
             let backdropIDs = desktopBackdrop.windowIDs
+            let keptChildren = compositedChildIDs[id] ?? []
             let excluded = shareableWindows.filter {
-                $0.windowID != surface.window.windowID && !backdropIDs.contains($0.windowID) && $0.frame.intersects(display.frame)
+                $0.windowID != surface.window.windowID
+                    && !backdropIDs.contains($0.windowID)
+                    && !keptChildren.contains($0.windowID)
+                    && $0.frame.intersects(display.frame)
             }
             let excludedIDs = Set(excluded.map(\.windowID))
             let displayFilter = SCContentFilter(display: display, excludingWindows: excluded)
@@ -972,16 +1021,18 @@ final class MacHostBackend {
             captureDisplayIDs.updateValue(nil, forKey: id)
         }
         let size = WindowCaptureSize(filter: filter, fallbackFrame: liveFrame, sourceRect: sourceRect,
-                                     opaque: !isCustomPopover, useVideo: useZeroCopyVideo)
+                                     opaque: !isCustomPopover, useVideo: useZeroCopyVideo,
+                                     stripOpaqueCorners: isNativeMenuPopover)
         let codec = self.videoCodec
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {
             ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useZeroCopyVideo ? codec : nil)
         }, screenshot: {
             do {
                 let screenshotSize = WindowCaptureSize(width: size.width, height: size.height,
-                                                       sourceRect: sourceRect, opaque: !isCustomPopover, useVideo: false)
+                                                       sourceRect: sourceRect, opaque: !isCustomPopover, useVideo: false,
+                                                       stripOpaqueCorners: isNativeMenuPopover)
                 let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: screenshotSize.configuration())
-                let data = await Task.detached { Self.encode(image) }.value
+                let data = await Task.detached { Self.encode(image, stripOpaqueCorners: isNativeMenuPopover) }.value
                 if data == nil { self.reportScreenshotFailure(window: id, reason: .rgba_conversion) }
                 return data
             } catch {
@@ -1005,7 +1056,7 @@ final class MacHostBackend {
         StageDiagnostics.record(.host, .screenshotError, reason, window: window, code: code)
     }
 
-    private nonisolated static func encode(_ image: CGImage) -> Data? {
+    private nonisolated static func encode(_ image: CGImage, stripOpaqueCorners: Bool = false) -> Data? {
         let width = image.width, height = image.height
         guard width > 0, height > 0, width <= WindowCaptureSize.maxWidth, height <= WindowCaptureSize.maxHeight,
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -1013,8 +1064,12 @@ final class MacHostBackend {
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
               let pixels = context.data else { return nil }
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let ptr = pixels.assumingMemoryBound(to: UInt8.self)
+        if stripOpaqueCorners {
+            WindowCaptureSize.stripCornerMatte(from: ptr, width: width, height: height)
+        }
         var header = [UInt32(width).bigEndian, UInt32(height).bigEndian].withUnsafeBytes { Data($0) }
-        header.append(pixels.assumingMemoryBound(to: UInt8.self), count: width * height * 4)
+        header.append(ptr, count: width * height * 4)
         return header
     }
 
@@ -1137,7 +1192,7 @@ final class MacHostBackend {
 
     private func focusSurface(_ surface: Surface, target: AXUIElement, in app: AXUIElement,
                               process: NSRunningApplication) async -> Bool {
-        if surface.window.windowLayer == 0 && hasOpenFloatingChild(pid: surface.pid) {
+        if surface.window.windowLayer == 0 && (hasOpenFloatingChild(pid: surface.pid) || !(compositedChildIDs[surface.id]?.isEmpty ?? true)) {
             // Never raise a layer-0 main window while a floating popover/menu of the same app is open,
             // otherwise kAXRaiseAction dismisses the popover before the click lands.
             if !process.isActive {
@@ -1212,7 +1267,7 @@ final class MacHostBackend {
         let buttonChanged = input.event.pointer.map { $0.buttons != buttons } ?? false
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
         let isContinuous = (input.event.pointer != nil && !buttonChanged) || input.event.scroll != nil || input.event.key != nil
-        let isFloatingChild = surface.window.windowLayer > 0
+        let isFloatingChild = surface.window.windowLayer > 0 || surface.parentID != nil
         let cachedMatches = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID
             && inputTarget?.launchDate == launchDate
         let target: AXUIElement?

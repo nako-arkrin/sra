@@ -257,14 +257,20 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         window.title = surface.title
         window.contentView = canvas
         if isChild {
-            window.level = .floating
+            // Keep child popovers at normal level; `addChildWindow(..., ordered: .above)` keeps them above the parent
+            // without elevating them above the macOS IME candidate window or other applications.
+            window.level = .normal
             window.hasShadow = true
             window.hidesOnDeactivate = true
             window.isOpaque = false
             window.backgroundColor = .clear
             canvas.layer?.backgroundColor = NSColor.clear.cgColor
-            canvas.layer?.cornerRadius = 10
-            canvas.layer?.masksToBounds = true
+            if #available(macOS 26.0, *) {
+                canvas.clippingCornerRadius = 16
+            } else {
+                canvas.clippingCornerRadius = 10
+            }
+            window.invalidateShadow()
         } else {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
@@ -276,7 +282,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
                 window.close()
             }
             controls.translatesAutoresizingMaskIntoConstraints = false
-            canvas.addSubview(controls)
+            canvas.addSubview(controls, positioned: .below, relativeTo: canvas.compositionView)
             NSLayoutConstraint.activate([
                 controls.topAnchor.constraint(equalTo: canvas.topAnchor),
                 controls.leadingAnchor.constraint(equalTo: canvas.leadingAnchor),
@@ -480,6 +486,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         } else {
             window.setFrame(NSRect(x: rawX, y: rawY, width: width, height: height), display: true)
         }
+        window.invalidateShadow()
     }
 
     func updateContext(_ context: RemoteWindowContext) {
@@ -784,6 +791,17 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let onDropFiles: ((RemoteFileDrop) -> Void)?
     var requestResync: (() -> Void)?
     var acceptsFileDrops: Bool { acceptsRemoteInteraction && onDropFiles != nil }
+    var clippingCornerRadius: CGFloat = 0 {
+        didSet { applyClippingCornerRadius() }
+    }
+    var compositionView: NSView { composition }
+
+    private func applyClippingCornerRadius() {
+        guard clippingCornerRadius > 0 else { return }
+        layer?.cornerRadius = clippingCornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+    }
     private let videoLayer = AVSampleBufferDisplayLayer()
     private var videoFormat: CMVideoFormatDescription?
     private var videoCodecTag: UInt8 = 0
@@ -826,8 +844,11 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         layer?.contentsGravity = .resizeAspect
         layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         videoLayer.videoGravity = .resizeAspect
+        videoLayer.zPosition = -1
         videoLayer.isHidden = true
         layer?.insertSublayer(videoLayer, at: 0)
+        composition.wantsLayer = true
+        composition.layer?.zPosition = 100
         composition.drawsBackground = true
         composition.backgroundColor = .textBackgroundColor
         composition.isHidden = true
@@ -856,7 +877,13 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
 
     override func layout() {
         super.layout()
+        applyClippingCornerRadius()
         updateVideoLayerFrame()
+    }
+
+    override func updateLayer() {
+        super.updateLayer()
+        applyClippingCornerRadius()
     }
 
     func updateVideoLayerFrame() {
@@ -1083,7 +1110,14 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     func updateCaretAnchor() {
         if hasMarkedText() {
             composition.sizeToFit()
-            composition.setFrameOrigin(caretAnchor.origin)
+            let anchor = caretAnchor
+            let size = composition.frame.size
+            let maxX = max(4, bounds.maxX - size.width - 4)
+            let maxY = max(4, bounds.maxY - size.height - 4)
+            let clampedX = min(max(anchor.origin.x, 4), maxX)
+            let clampedY = min(max(anchor.origin.y, 4), maxY)
+            composition.setFrameOrigin(NSPoint(x: clampedX, y: clampedY))
+            composition.layer?.zPosition = 100
             inputContext?.invalidateCharacterCoordinates()
         }
     }

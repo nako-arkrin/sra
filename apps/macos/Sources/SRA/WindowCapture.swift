@@ -36,8 +36,10 @@ struct WindowCaptureSize: Equatable {
     let sourceRect: CGRect?
     let opaque: Bool
     let useVideo: Bool
+    let stripOpaqueCorners: Bool
 
-    init(width: Int, height: Int, sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false) {
+    init(width: Int, height: Int, sourceRect: CGRect? = nil, opaque: Bool = true,
+         useVideo: Bool = false, stripOpaqueCorners: Bool = false) {
         if useVideo {
             self.width = max(2, width & ~1)
             self.height = max(2, height & ~1)
@@ -48,22 +50,26 @@ struct WindowCaptureSize: Equatable {
         self.sourceRect = sourceRect
         self.opaque = opaque
         self.useVideo = useVideo
+        self.stripOpaqueCorners = stripOpaqueCorners
     }
 
     static let maxWidth = 4096
     static let maxHeight = 2160
 
     init(contentSize: CGSize, fallbackFrame: CGRect = .zero, pointPixelScale: CGFloat,
-         sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false) {
+         sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false,
+         stripOpaqueCorners: Bool = false) {
         let size = (contentSize.width >= 1 && contentSize.height >= 1) ? contentSize : fallbackFrame.size
         let pixelScale = pointPixelScale > 0 ? pointPixelScale : 1
         let scale = min(pixelScale, CGFloat(Self.maxWidth) / max(1, size.width), CGFloat(Self.maxHeight) / max(1, size.height))
         self.init(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)),
-                  sourceRect: sourceRect, opaque: opaque, useVideo: useVideo)
+                  sourceRect: sourceRect, opaque: opaque, useVideo: useVideo,
+                  stripOpaqueCorners: stripOpaqueCorners)
     }
 
     init(filter: SCContentFilter, fallbackFrame: CGRect = .zero,
-         sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false) {
+         sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false,
+         stripOpaqueCorners: Bool = false) {
         let contentSize = sourceRect?.size ?? filter.contentRect.size
         self.init(
             contentSize: contentSize,
@@ -71,7 +77,8 @@ struct WindowCaptureSize: Equatable {
             pointPixelScale: CGFloat(filter.pointPixelScale),
             sourceRect: sourceRect,
             opaque: opaque,
-            useVideo: useVideo
+            useVideo: useVideo,
+            stripOpaqueCorners: stripOpaqueCorners
         )
     }
 
@@ -84,7 +91,7 @@ struct WindowCaptureSize: Equatable {
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
         config.shouldBeOpaque = opaque
-        if !opaque { config.backgroundColor = CGColor.clear }
+        config.backgroundColor = CGColor.clear
         config.captureResolution = .best
         if #available(macOS 14.2, *) { config.includeChildWindows = false }
         if #available(macOS 15.0, *) { config.presenterOverlayPrivacyAlertSetting = .never }
@@ -96,6 +103,60 @@ struct WindowCaptureSize: Equatable {
         config.queueDepth = useVideo ? 2 : 3
         config.scalesToFit = true
         return config
+    }
+
+    /// Strips uniform opaque corner matte (e.g. ScreenCaptureKit's white/black fill around rounded native `NSMenu`s)
+    /// via a bounded flood-fill from each corner so rounded popovers have exact transparent corners at any radius.
+    static func stripCornerMatte(from rgba: UnsafeMutablePointer<UInt8>, width: Int, height: Int, maxRadius: Int = 64) {
+        let radius = min(maxRadius, min(width, height) / 2)
+        guard radius >= 2 else { return }
+        func pixelOffset(_ x: Int, _ y: Int) -> Int { (y * width + x) * 4 }
+        let corners = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)]
+        let c0 = pixelOffset(0, 0)
+        let refR = Int(rgba[c0]), refG = Int(rgba[c0 + 1]), refB = Int(rgba[c0 + 2])
+        // Only strip when all 4 corners share the same uniform opaque matte (near-white or near-black).
+        let isNearBlack = refR <= 10 && refG <= 10 && refB <= 10
+        let isNearWhite = refR >= 245 && refG >= 245 && refB >= 245
+        guard isNearBlack || isNearWhite else { return }
+        let tolerance = 12
+        for (cx, cy) in corners {
+            let o = pixelOffset(cx, cy)
+            if abs(Int(rgba[o]) - refR) > tolerance || abs(Int(rgba[o + 1]) - refG) > tolerance ||
+                abs(Int(rgba[o + 2]) - refB) > tolerance || rgba[o + 3] < 250 { return }
+        }
+        var visited = [Bool](repeating: false, count: radius * radius)
+        var queue = [(Int, Int)]()
+        queue.reserveCapacity(radius * 4)
+        for (cx, cy) in corners {
+            let minX = cx == 0 ? 0 : width - radius
+            let minY = cy == 0 ? 0 : height - radius
+            visited.withUnsafeMutableBufferPointer { $0.initialize(repeating: false) }
+            queue.removeAll(keepingCapacity: true)
+            let startLX = cx - minX, startLY = cy - minY
+            visited[startLY * radius + startLX] = true
+            queue.append((startLX, startLY))
+            var head = 0
+            while head < queue.count {
+                let (lx, ly) = queue[head]
+                head += 1
+                let x = minX + lx, y = minY + ly
+                let o = pixelOffset(x, y)
+                rgba[o] = 0; rgba[o + 1] = 0; rgba[o + 2] = 0; rgba[o + 3] = 0
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = lx + dx, ny = ly + dy
+                    guard nx >= 0, nx < radius, ny >= 0, ny < radius else { continue }
+                    let idx = ny * radius + nx
+                    guard !visited[idx] else { continue }
+                    let no = pixelOffset(minX + nx, minY + ny)
+                    if abs(Int(rgba[no]) - refR) <= tolerance &&
+                        abs(Int(rgba[no + 1]) - refG) <= tolerance &&
+                        abs(Int(rgba[no + 2]) - refB) <= tolerance {
+                        visited[idx] = true
+                        queue.append((nx, ny))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -446,7 +507,8 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             }
             return
         }
-        let size = WindowCaptureSize(width: bufWidth, height: bufHeight)
+        let stripCorners = lock.withLock { self.size?.stripOpaqueCorners == true }
+        let size = WindowCaptureSize(width: bufWidth, height: bufHeight, stripOpaqueCorners: stripCorners)
         receive(status: status, size: size) { Self.rgba(buffer, size: size) }
     }
 
@@ -467,7 +529,12 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                                        rowBytes: CVPixelBufferGetBytesPerRow(buffer))
             var destination = vImage_Buffer(data: output.advanced(by: 8), height: source.height, width: source.width,
                                             rowBytes: width * 4)
-            return vImagePermuteChannels_ARGB8888(&source, &destination, [2, 1, 0, 3], vImage_Flags(kvImageNoFlags))
+            let status = vImagePermuteChannels_ARGB8888(&source, &destination, [2, 1, 0, 3], vImage_Flags(kvImageNoFlags))
+            if status == kvImageNoError && size.stripOpaqueCorners {
+                WindowCaptureSize.stripCornerMatte(from: output.advanced(by: 8).assumingMemoryBound(to: UInt8.self),
+                                                   width: width, height: height)
+            }
+            return status
         }
         return result == kvImageNoError ? data : nil
     }

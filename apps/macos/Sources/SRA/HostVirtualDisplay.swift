@@ -125,9 +125,16 @@ final class HostVirtualDisplay {
     }
 
     static func destination(for window: CGRect, on display: CGRect) -> CGPoint? {
-        guard !display.contains(window.origin) else { return nil }
-        return CGPoint(x: display.minX + max(24, (display.width - window.width) / 2),
-                       y: display.minY + max(32, (display.height - window.height) / 2))
+        if !display.contains(window.origin) {
+            return CGPoint(x: display.minX + max(24, (display.width - window.width) / 2),
+                           y: display.minY + max(32, (display.height - window.height) / 2))
+        }
+        // Pull windows that fit inside the display back on-screen when their bottom/right edge overflows,
+        // so display-scoped capture never truncates them.
+        guard window.width <= display.width, window.height <= display.height,
+              window.maxX > display.maxX + 2 || window.maxY > display.maxY + 2 else { return nil }
+        return CGPoint(x: max(display.minX, min(window.minX, display.maxX - window.width)),
+                       y: max(display.minY, min(window.minY, display.maxY - window.height)))
     }
 
     private static func selectActiveDisplayMode(id: CGDirectDisplayID, mode: DisplayMode) {

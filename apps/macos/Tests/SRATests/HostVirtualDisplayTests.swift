@@ -124,6 +124,8 @@ final class HostVirtualDisplayTests: XCTestCase {
         XCTAssertNil(HostVirtualDisplay.destination(for: CGRect(x: 2480, y: 40, width: 800, height: 600), on: display))
         let oversized = CGRect(x: 0, y: 0, width: 2500, height: 1500)
         XCTAssertEqual(HostVirtualDisplay.destination(for: oversized, on: display), CGPoint(x: 1944, y: -168))
+        let overflowing = CGRect(x: 2000, y: 600, width: 800, height: 600)
+        XCTAssertEqual(HostVirtualDisplay.destination(for: overflowing, on: display), CGPoint(x: 2000, y: 280))
     }
 
     @MainActor

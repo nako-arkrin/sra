@@ -45,6 +45,28 @@ final class WindowCaptureTests: XCTestCase {
         )
     }
 
+    func testStripCornerMatteClearsUniformWhiteCornersWithoutTouchingInterior() {
+        let w = 20, h = 20
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let o = (y * w + x) * 4
+                let inCorner = (x < 3 && y < 3) || (x >= w - 3 && y < 3) || (x < 3 && y >= h - 3) || (x >= w - 3 && y >= h - 3)
+                if inCorner {
+                    pixels[o] = 255; pixels[o + 1] = 255; pixels[o + 2] = 255; pixels[o + 3] = 255
+                } else {
+                    pixels[o] = 76; pixels[o + 1] = 76; pixels[o + 2] = 76; pixels[o + 3] = 255
+                }
+            }
+        }
+        pixels.withUnsafeMutableBufferPointer { buf in
+            WindowCaptureSize.stripCornerMatte(from: buf.baseAddress!, width: w, height: h)
+        }
+        XCTAssertEqual(pixels[3], 0)
+        XCTAssertEqual(pixels[(10 * w + 10) * 4 + 3], 255)
+        XCTAssertEqual(pixels[(10 * w + 10) * 4], 76)
+    }
+
     func testStreamKeepsNewestFrameAndSkipsIdleWithoutScreenshots() async {
         let capture = Fixture()
         let initial = await capture.poll(size)

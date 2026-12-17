@@ -365,6 +365,7 @@ enum RemoteProxyHelper {
                 if let parentID = surface.parent?.value, let parentWindow = windows[parentID] {
                     window.positionRelative(to: parentWindow)
                     if let childNSWindow = window.window {
+                        childNSWindow.level = parentWindow.window?.level ?? .normal
                         parentWindow.window?.addChildWindow(childNSWindow, ordered: .above)
                     }
                     window.showWindow(nil)
@@ -372,9 +373,9 @@ enum RemoteProxyHelper {
                 } else {
                     window.showWindow(nil)
                     window.window?.makeKeyAndOrderFront(nil)
+                    NSRunningApplication.current.activate(options: .activateAllWindows)
+                    app.activate()
                 }
-                NSRunningApplication.current.activate(options: .activateAllWindows)
-                app.activate()
             case .close:
                 let window = windows.removeValue(forKey: message.id)
                 contexts.removeValue(forKey: message.id)
