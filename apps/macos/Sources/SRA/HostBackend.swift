@@ -114,6 +114,55 @@ enum HostLocalInput {
 }
 
 @MainActor
+private final class HostDesktopBackdrop {
+    private final class Window: NSWindow {
+        override var canBecomeKey: Bool { false }
+        override var canBecomeMain: Bool { false }
+    }
+
+    private var windows: [CGDirectDisplayID: Window] = [:]
+
+    var windowIDs: Set<CGWindowID> {
+        Set(windows.values.compactMap { $0.windowNumber > 0 ? CGWindowID($0.windowNumber) : nil })
+    }
+
+    func sync(displayIDs: Set<CGDirectDisplayID>) {
+        for id in Array(windows.keys) where !displayIDs.contains(id) {
+            windows.removeValue(forKey: id)?.orderOut(nil)
+        }
+        for id in displayIDs {
+            ensure(displayID: id)
+        }
+    }
+
+    func ensure(displayID: CGDirectDisplayID) {
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
+        }) else { return }
+        if let existing = windows[displayID] {
+            if existing.frame != screen.frame { existing.setFrame(screen.frame, display: true) }
+            if !existing.isVisible { existing.orderFront(nil) }
+            return
+        }
+        let window = Window(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.backgroundColor = .black
+        window.isOpaque = true
+        window.ignoresMouseEvents = true
+        window.hasShadow = false
+        window.isReleasedWhenClosed = false
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+        window.orderFront(nil)
+        windows[displayID] = window
+    }
+
+    func hideAll() {
+        for window in windows.values { window.orderOut(nil) }
+        windows.removeAll()
+    }
+}
+
+@MainActor
 final class MacHostBackend {
     typealias FileOpener = (URL, URL, Bool) async -> NSRunningApplication?
 
@@ -124,6 +173,7 @@ final class MacHostBackend {
     private let peerIsTrusted: (String) -> Bool
     private let audioEnabled: () -> Bool
     private let virtualDisplay: HostVirtualDisplay
+    private let desktopBackdrop = HostDesktopBackdrop()
     private let accessibilityAllowed: () -> Bool
     private var connectedPeers: Set<String> = []
     private var audioDisplays: [SCDisplay] = []
@@ -319,6 +369,7 @@ final class MacHostBackend {
         stopAudio()
         windowCaptures.retain(windows: [])
         releaseInput()
+        desktopBackdrop.hideAll()
         virtualDisplay.stop()
         windows.removeAll()
     }
@@ -332,9 +383,44 @@ final class MacHostBackend {
     func setHostPeers(_ peers: Set<String>) {
         connectedPeers = peers
         if peers.isEmpty {
+            desktopBackdrop.hideAll()
             virtualDisplay.stop()
         } else {
             startVirtualDisplayCreation()
+            syncDesktopBackdrop()
+        }
+    }
+
+    private func syncDesktopBackdrop() {
+        guard !stopped, !connectedPeers.isEmpty else {
+            desktopBackdrop.hideAll()
+            return
+        }
+        var targetDisplays: Set<CGDirectDisplayID> = []
+        if let vBounds = virtualDisplay.bounds,
+           let vID = NSScreen.screens.compactMap({ $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID })
+               .first(where: { CGDisplayBounds($0).equalTo(vBounds) }) {
+            targetDisplays.insert(vID)
+        }
+        for surface in windows.values where surface.window.windowLayer == 0 {
+            if let display = bestDisplay(for: surface.window.frame) {
+                targetDisplays.insert(display.displayID)
+            }
+        }
+        if targetDisplays.isEmpty && !virtualDisplay.enabled {
+            targetDisplays.insert(CGMainDisplayID())
+        }
+        desktopBackdrop.sync(displayIDs: targetDisplays)
+    }
+
+    private func bestDisplay(for frame: CGRect) -> SCDisplay? {
+        audioDisplays.max { a, b in
+            let ia = frame.intersection(a.frame)
+            let ib = frame.intersection(b.frame)
+            return (ia.isNull ? 0 : ia.width * ia.height) < (ib.isNull ? 0 : ib.width * ib.height)
+        }.flatMap { display in
+            let intersection = frame.intersection(display.frame)
+            return (!intersection.isNull && intersection.width >= 1 && intersection.height >= 1) ? display : nil
         }
     }
 
@@ -738,6 +824,7 @@ final class MacHostBackend {
         windowCaptures.retain(windows: Set(next.keys))
         captureDisplayIDs = captureDisplayIDs.filter { next[$0.key] != nil }
         captureExcludedIDs = captureExcludedIDs.filter { next[$0.key] != nil }
+        syncDesktopBackdrop()
         processes = processes.filter { pid, value in
             NSRunningApplication(processIdentifier: pid)?.launchDate == value.launchDate
         }
@@ -786,18 +873,16 @@ final class MacHostBackend {
         let liveFrame = Self.liveWindowBounds(windowID: surface.window.windowID) ?? surface.window.frame
         let filter: SCContentFilter
         let sourceRect: CGRect?
-        let bestDisplay: SCDisplay? = surface.window.windowLayer == 0 ? audioDisplays.max { a, b in
-            let ia = liveFrame.intersection(a.frame)
-            let ib = liveFrame.intersection(b.frame)
-            return (ia.isNull ? 0 : ia.width * ia.height) < (ib.isNull ? 0 : ib.width * ib.height)
-        } : nil
+        let bestDisplay: SCDisplay? = surface.window.windowLayer == 0 ? bestDisplay(for: liveFrame) : nil
         if let display = bestDisplay,
            let clamped = Self.clampedSourceRect(windowFrame: liveFrame, displayFrame: display.frame) {
+            if !connectedPeers.isEmpty { desktopBackdrop.ensure(displayID: display.displayID) }
             // Use a display-scoped exclusion filter (style == .display) instead of desktopIndependentWindow or
             // display:includingWindows: (both style == .window), so macOS does not replace the window's traffic
             // lights with the [📺👤] per-window sharing pill.
+            let backdropIDs = desktopBackdrop.windowIDs
             let excluded = shareableWindows.filter {
-                $0.windowID != surface.window.windowID && $0.frame.intersects(display.frame)
+                $0.windowID != surface.window.windowID && !backdropIDs.contains($0.windowID) && $0.frame.intersects(display.frame)
             }
             let excludedIDs = Set(excluded.map(\.windowID))
             let displayFilter = SCContentFilter(display: display, excludingWindows: excluded)
