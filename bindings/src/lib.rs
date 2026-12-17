@@ -44,6 +44,18 @@ pub type SraFrameCallback = Option<
 >;
 pub type SraAudioCallback =
     Option<extern "C" fn(context: *mut c_void, instance: u64, pcm: *const u8, length: usize)>;
+pub type SraVideoCallback = Option<
+    extern "C" fn(
+        context: *mut c_void,
+        window: u64,
+        width: u32,
+        height: u32,
+        codec: u8,
+        keyframe: bool,
+        data: *const u8,
+        length: usize,
+    ),
+>;
 pub type SraReply = extern "C" fn(context: *mut c_void, bytes: *const u8, length: usize) -> i32;
 /// Host operation callback with UTF-8 JSON requests.
 /// `capture` receives `{"window":1,"refresh":false}` (u64 window ID, boolean refresh),
@@ -69,6 +81,7 @@ pub struct SraHandle {
     trust: Trust,
     callbacks: Callbacks,
     audio: Mutex<SraAudioCallback>,
+    video: Mutex<SraVideoCallback>,
     host: Mutex<Option<HostService>>,
     host_release: Mutex<Option<mpsc::Receiver<()>>>,
     next_host: AtomicU64,
@@ -99,6 +112,7 @@ struct Callbacks {
     event: SraEventCallback,
     frame: SraFrameCallback,
     audio: SraAudioCallback,
+    video: SraVideoCallback,
 }
 
 impl Callbacks {
@@ -137,6 +151,29 @@ impl Callbacks {
                 instance,
                 pcm.as_ptr(),
                 pcm.len(),
+            );
+        }
+    }
+
+    fn video(
+        self,
+        window: u64,
+        width: u32,
+        height: u32,
+        codec: u8,
+        keyframe: bool,
+        data: &[u8],
+    ) {
+        if let Some(callback) = self.video {
+            callback(
+                self.context as *mut c_void,
+                window,
+                width,
+                height,
+                codec,
+                keyframe,
+                data.as_ptr(),
+                data.len(),
             );
         }
     }
@@ -323,9 +360,11 @@ unsafe fn create_node(
             event,
             frame,
             audio: None,
+            video: None,
             context: context as usize,
         },
         audio: Mutex::default(),
+        video: Mutex::default(),
         host: Mutex::default(),
         host_release: Mutex::default(),
         next_host: AtomicU64::new(1),
@@ -344,6 +383,18 @@ unsafe fn create_node(
 pub unsafe extern "C" fn sra_set_audio_callback(handle: *const SraHandle, audio: SraAudioCallback) {
     if let Some(handle) = unsafe { handle.as_ref() } {
         *handle.audio.lock().unwrap() = audio;
+    }
+}
+
+/// Set the compressed video passthrough callback for future client connections, using the existing
+/// callback context. Full-window video frames bypass CPU RGBA decoding when set.
+///
+/// # Safety
+/// Handle must be live. The callback may only read the supplied bytes during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_set_video_callback(handle: *const SraHandle, video: SraVideoCallback) {
+    if let Some(handle) = unsafe { handle.as_ref() } {
+        *handle.video.lock().unwrap() = video;
     }
 }
 
@@ -960,6 +1011,7 @@ fn start_client(
         allow_pairing: !trusted_only,
         callbacks: Callbacks {
             audio: *handle.audio.lock().unwrap(),
+            video: *handle.video.lock().unwrap(),
             ..handle.callbacks
         },
         addresses,

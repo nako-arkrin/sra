@@ -194,6 +194,7 @@ final class MacHostBackend {
     private var sessionPolicyLogged: Set<UInt64> = []
     private var windows: [UInt64: Surface] = [:]
     private let windowCaptures = WindowCapturePool()
+    private let videoCodec = VideoToolboxCodec()
     private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date, bounds: CGRect)?
     private var inputWindow: AXUIElement?
     private var inputFocusConfirmedAt: CFAbsoluteTime = 0
@@ -368,6 +369,7 @@ final class MacHostBackend {
         HostLocalInput.stopMonitoring()
         stopAudio()
         windowCaptures.retain(windows: [])
+        videoCodec.resetAll()
         releaseInput()
         desktopBackdrop.hideAll()
         virtualDisplay.stop()
@@ -870,6 +872,7 @@ final class MacHostBackend {
             return Data()
         }
         let isCustomPopover = surface.window.windowLayer > 0 && surface.window.windowLayer < 100
+        let useZeroCopyVideo = request.allowVideo && surface.window.windowLayer == 0 && VideoToolboxCodec.isAvailable
         let liveFrame = Self.liveWindowBounds(windowID: surface.window.windowID) ?? surface.window.frame
         let filter: SCContentFilter
         let sourceRect: CGRect?
@@ -906,12 +909,16 @@ final class MacHostBackend {
             }
             captureDisplayIDs.updateValue(nil, forKey: id)
         }
-        let size = WindowCaptureSize(filter: filter, fallbackFrame: liveFrame, sourceRect: sourceRect, opaque: !isCustomPopover)
+        let size = WindowCaptureSize(filter: filter, fallbackFrame: liveFrame, sourceRect: sourceRect,
+                                     opaque: !isCustomPopover, useVideo: useZeroCopyVideo)
+        let codec = self.videoCodec
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {
-            ScreenCaptureFrameSource(filter: filter, window: id)
+            ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useZeroCopyVideo ? codec : nil)
         }, screenshot: {
             do {
-                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: size.configuration())
+                let screenshotSize = WindowCaptureSize(width: size.width, height: size.height,
+                                                       sourceRect: sourceRect, opaque: !isCustomPopover, useVideo: false)
+                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: screenshotSize.configuration())
                 let data = await Task.detached { Self.encode(image) }.value
                 if data == nil { self.reportScreenshotFailure(window: id, reason: .rgba_conversion) }
                 return data

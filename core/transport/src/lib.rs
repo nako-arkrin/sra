@@ -93,6 +93,7 @@ impl ServerCertVerifier for PinnedServer {
 fn transport() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config
+        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
         .max_concurrent_bidi_streams(5u32.into())
         .max_concurrent_uni_streams(0u32.into())
         .datagram_receive_buffer_size(Some(16 * 1024))

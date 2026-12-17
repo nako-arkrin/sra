@@ -598,6 +598,43 @@ impl Encoder {
         Ok(Some(frame))
     }
 
+    pub fn next_encoded_video(
+        &mut self,
+        width: u32,
+        height: u32,
+        video: EncodedVideo,
+    ) -> Result<FrameUpdate> {
+        let _ = image_len(width, height)?;
+        self.previous = None;
+        self.mode = QualityMode::Video;
+        self.lossy_region = None;
+        self.active_video_rect = Some((0, 0, width, height));
+        self.force_video_keyframe = false;
+        self.number = self
+            .number
+            .checked_add(1)
+            .context("frame number exhausted")?;
+        let full = video.keyframe;
+        Ok(FrameUpdate {
+            number: self.number,
+            width,
+            height,
+            full,
+            tiles: Vec::new(),
+            copies: Vec::new(),
+            video: Some(VideoFrame {
+                codec: video.codec as i32,
+                keyframe: video.keyframe,
+                data: video.data,
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }),
+            ..FrameUpdate::default()
+        })
+    }
+
     fn finish_frame(
         &mut self,
         image: &Image,
@@ -718,6 +755,45 @@ impl Decoder {
 
     pub fn apply(&mut self, frame: &FrameUpdate) -> Result<FrameStatus> {
         self.apply_with_video(0, frame, None)
+    }
+
+    /// Validates sequence/contiguity for a full-window hardware-encoded video frame that will be
+    /// decoded directly on the GPU without an RGBA CPU copy. Returns `Ok(None)` if the frame is
+    /// not a full-window video-only update.
+    pub fn accept_passthrough_video(&mut self, frame: &FrameUpdate) -> Result<Option<FrameStatus>> {
+        let Some(video) = &frame.video else {
+            return Ok(None);
+        };
+        if !frame.tiles.is_empty() {
+            return Ok(None);
+        }
+        if frame.number <= self.number {
+            return Ok(Some(FrameStatus::Stale));
+        }
+        let _ = image_len(frame.width, frame.height)?;
+        ensure!(
+            frame.copies.is_empty(),
+            "video frame must not include scroll copies"
+        );
+        ensure!(
+            !video.data.is_empty()
+                && VideoCodec::try_from(video.codec)
+                    .is_ok_and(|codec| codec != VideoCodec::Unspecified),
+            "invalid video frame"
+        );
+        let rect = validate_video_rect(frame, video)?;
+        if rect != (0, 0, frame.width, frame.height) {
+            return Ok(None);
+        }
+        let contiguous =
+            self.number.checked_add(1) == Some(frame.number) && self.video_rect == Some(rect);
+        if !video.keyframe && !contiguous {
+            return Ok(Some(FrameStatus::Resync));
+        }
+        self.image = None;
+        self.number = frame.number;
+        self.video_rect = Some(rect);
+        Ok(Some(FrameStatus::Applied))
     }
 
     pub fn apply_with_video(

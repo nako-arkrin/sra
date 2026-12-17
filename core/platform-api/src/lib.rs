@@ -82,6 +82,12 @@ impl std::error::Error for LocalInputActive {}
 
 pub enum CaptureUpdate {
     Frame(Image),
+    Encoded {
+        width: u32,
+        height: u32,
+        video: EncodedVideo,
+        encode_us: u32,
+    },
     Unchanged,
     Unavailable,
 }
@@ -93,6 +99,14 @@ pub trait WindowCapture: Send + Sync {
             Some(image) => CaptureUpdate::Frame(image),
             None => CaptureUpdate::Unavailable,
         })
+    }
+    fn capture_update_with_video(
+        &self,
+        window: u64,
+        refresh: bool,
+        _allow_video: bool,
+    ) -> Result<CaptureUpdate> {
+        self.capture_update(window, refresh)
     }
     fn stop_capture(&self, _window: u64) {}
     fn video_encoder(&self) -> Option<Arc<dyn HardwareEncoder>> {

@@ -21,6 +21,11 @@ final class VideoToolboxCodec: @unchecked Sendable {
             || canCreateSession(codec: kCMVideoCodecType_H264)
     }()
 
+    static let supportsHEVC: Bool = {
+        VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+            && canCreateSession(codec: kCMVideoCodecType_HEVC)
+    }()
+
     private static func canCreateSession(codec: CMVideoCodecType) -> Bool {
         var session: VTCompressionSession?
         let spec: [CFString: Any] = [
@@ -319,9 +324,78 @@ final class VideoToolboxCodec: @unchecked Sendable {
         return outputRGBA
     }
 
-    private func makeEncoder(width: Int, height: Int) -> EncoderState? {
-        let codecType: CMVideoCodecType = kCMVideoCodecType_H264
-        let codecTag = Self.codecH264
+    func encodePixelBuffer(
+        window: UInt64,
+        pixelBuffer: CVPixelBuffer,
+        width: Int,
+        height: Int,
+        forceKeyframe: Bool,
+        preferHEVC: Bool = true
+    ) -> (codec: UInt8, keyframe: Bool, data: Data, encodeUs: UInt32)? {
+        guard width >= 2, height >= 2, width <= Self.maxWidth, height <= Self.maxHeight else {
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let useHEVC = preferHEVC && Self.supportsHEVC
+        let expectedCodec = useHEVC ? Self.codecHEVC : Self.codecH264
+        let state: EncoderState
+        var needKeyframe = forceKeyframe
+        if let existing = encoders[window], existing.width == width, existing.height == height,
+           existing.codec == expectedCodec {
+            state = existing
+        } else {
+            guard let created = makeEncoder(width: width, height: height, preferHEVC: useHEVC) else { return nil }
+            encoders[window] = created
+            state = created
+            needKeyframe = true
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let pts = CMTime(value: state.frameIndex, timescale: 60)
+        let duration = CMTime(value: 1, timescale: 60)
+        state.frameIndex += 1
+
+        let properties: CFDictionary? = needKeyframe
+            ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)
+            : nil
+
+        var encodedData: Data?
+        var isKeyframe = false
+        let codec = state.codec
+        let encodeStatus = VTCompressionSessionEncodeFrame(
+            state.session,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: duration,
+            frameProperties: properties,
+            infoFlagsOut: nil
+        ) { status, _, sampleBuffer in
+            guard status == noErr, let sampleBuffer else { return }
+            let key = Self.isSampleKeyframe(sampleBuffer)
+            if let annexB = Self.extractAnnexB(from: sampleBuffer, codec: codec, includeParameterSets: key) {
+                encodedData = annexB
+                isKeyframe = key
+            }
+        }
+        guard encodeStatus == noErr else {
+            encoders.removeValue(forKey: window)
+            return nil
+        }
+        let completeStatus = VTCompressionSessionCompleteFrames(state.session, untilPresentationTimeStamp: pts)
+        guard completeStatus == noErr, let encodedData, !encodedData.isEmpty else {
+            encoders.removeValue(forKey: window)
+            return nil
+        }
+        let elapsedUs = UInt32(min(Double(UInt32.max), max(0, (CFAbsoluteTimeGetCurrent() - start) * 1_000_000)))
+        return (codec: codec, keyframe: isKeyframe, data: encodedData, encodeUs: elapsedUs)
+    }
+
+    private func makeEncoder(width: Int, height: Int, preferHEVC: Bool = false) -> EncoderState? {
+        let useHEVC = preferHEVC && Self.supportsHEVC
+        let codecType: CMVideoCodecType = useHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        let codecTag = useHEVC ? Self.codecHEVC : Self.codecH264
         let spec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
         ]
@@ -342,17 +416,27 @@ final class VideoToolboxCodec: @unchecked Sendable {
 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(
-            session,
-            key: kVTCompressionPropertyKey_ProfileLevel,
-            value: kVTProfileLevel_H264_Main_AutoLevel
-        )
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 60))
+        if useHEVC {
+            VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_ProfileLevel,
+                value: kVTProfileLevel_HEVC_Main_AutoLevel
+            )
+        } else {
+            VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_ProfileLevel,
+                value: kVTProfileLevel_H264_Main_AutoLevel
+            )
+        }
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            value: NSNumber(value: 60)
+            value: NSNumber(value: 120)
         )
-        let bitrate = max(2_000_000, min(16_000_000, width * height * 6))
+        let bitrate = max(4_000_000, min(25_000_000, width * height * (useHEVC ? 6 : 8)))
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_AverageBitRate,
@@ -549,7 +633,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
         return output.isEmpty ? nil : output
     }
 
-    private static func parseAnnexB(_ data: Data) -> [Data]? {
+    static func parseAnnexB(_ data: Data) -> [Data]? {
         data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             let count = bytes.count
@@ -582,7 +666,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
         }
     }
 
-    private static func partitionNALUs(_ nalus: [Data], codec: UInt8) -> ([Data], [Data]) {
+    static func partitionNALUs(_ nalus: [Data], codec: UInt8) -> ([Data], [Data]) {
         var params: [Data] = []
         var slices: [Data] = []
         for nalu in nalus where !nalu.isEmpty {
@@ -605,7 +689,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
         return (params, slices)
     }
 
-    private static func makeFormatDescription(
+    static func makeFormatDescription(
         codec: UInt8,
         parameterSets: [Data]
     ) -> CMVideoFormatDescription? {
@@ -649,7 +733,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
         return status == noErr ? format : nil
     }
 
-    private static func makeSampleBuffer(
+    static func makeSampleBuffer(
         from nalus: [Data],
         format: CMVideoFormatDescription
     ) -> CMSampleBuffer? {
@@ -696,7 +780,30 @@ final class VideoToolboxCodec: @unchecked Sendable {
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuffer
         )
-        return sampleStatus == noErr ? sampleBuffer : nil
+        guard sampleStatus == noErr, let sampleBuffer else { return nil }
+        return sampleBuffer
+    }
+
+    static func makeDisplaySampleBuffer(
+        from nalus: [Data],
+        format: CMVideoFormatDescription
+    ) -> CMSampleBuffer? {
+        guard let sampleBuffer = makeSampleBuffer(from: nalus, format: format) else { return nil }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DoNotDisplay).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanFalse).toOpaque()
+            )
+        }
+        return sampleBuffer
     }
 
     private func readUInt32BE(_ data: Data, offset: Int) -> UInt32 {

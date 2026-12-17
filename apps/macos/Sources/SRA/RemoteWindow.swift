@@ -1,4 +1,6 @@
+import AVFoundation
 import AppKit
+import CoreMedia
 
 final class RemoteFrameInbox: @unchecked Sendable {
     struct Frame {
@@ -212,6 +214,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     var requestTextContext: ((String) -> Void)? {
         didSet { canvas.requestTextContext = requestTextContext }
     }
+    var requestResync: (() -> Void)? {
+        didSet { canvas.requestResync = requestResync }
+    }
 
     init(
         surface: RemoteSurface,
@@ -368,6 +373,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let size = viewport ?? fittedSize
         displayScale = scale
         canvas.layer?.contentsGravity = scale == 1 ? .topLeft : .resizeAspect
+        canvas.updateVideoLayerFrame()
         guard let visible else {
             window.setContentSize(size)
             canvas.updateCaretAnchor()
@@ -505,7 +511,22 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             canvas.layer?.contentsScale = scale
         }
         pendingImage = nil
+        canvas.clearVideo()
         canvas.layer?.contents = image
+        let wasWaiting = canvas.isWaitingForFrame
+        canvas.setWaitingForFrame(false)
+        if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
+        if previous != canvas.imageRect { canvas.updateCaretAnchor() }
+    }
+
+    func displayVideo(_ data: Data, width: Int, height: Int, codec: UInt8, keyframe: Bool) {
+        guard width > 0, height > 0, width <= 4096, height <= 2160, !data.isEmpty else { return }
+        let previous = canvas.imageRect
+        if requestResize != nil, hostContentSize.width > 0 {
+            canvas.layer?.contentsScale = CGFloat(width) / hostContentSize.width
+        }
+        guard canvas.displayVideo(data, width: width, height: height, codec: codec, keyframe: keyframe) else { return }
+        pendingImage = nil
         let wasWaiting = canvas.isWaitingForFrame
         canvas.setWaitingForFrame(false)
         if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
@@ -741,20 +762,34 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         didSet { if oldValue != caret { updateCaretAnchor() } }
     }
     let onDropFiles: ((RemoteFileDrop) -> Void)?
+    var requestResync: (() -> Void)?
     var acceptsFileDrops: Bool { acceptsRemoteInteraction && onDropFiles != nil }
+    private let videoLayer = AVSampleBufferDisplayLayer()
+    private var videoFormat: CMVideoFormatDescription?
+    private var videoCodecTag: UInt8 = 0
+    private var videoPixelSize: CGSize = .zero
+    private var hasVideoFrame = false
+    private var lastVideoResyncAt: CFAbsoluteTime = 0
     private var buttons: UInt32 = 0
     private var lastClick: TimeInterval = 0
     var imageRect: CGRect {
-        guard let image = layer?.contents,
-              CFGetTypeID(image as CFTypeRef) == CGImage.typeID else { return bounds }
-        let cgImage = unsafeDowncast(image as AnyObject, to: CGImage.self)
+        let pixelSize: CGSize
+        if hasVideoFrame && videoPixelSize.width > 0 && videoPixelSize.height > 0 {
+            pixelSize = videoPixelSize
+        } else if let image = layer?.contents, CFGetTypeID(image as CFTypeRef) == CGImage.typeID {
+            let cgImage = unsafeDowncast(image as AnyObject, to: CGImage.self)
+            pixelSize = CGSize(width: cgImage.width, height: cgImage.height)
+        } else {
+            return bounds
+        }
         if let layer, layer.contentsGravity == .topLeft {
-            let width = CGFloat(cgImage.width) / layer.contentsScale
-            let height = CGFloat(cgImage.height) / layer.contentsScale
+            let scale = max(1, layer.contentsScale)
+            let width = pixelSize.width / scale
+            let height = pixelSize.height / scale
             return CGRect(x: bounds.minX, y: bounds.maxY - height, width: width, height: height)
         }
-        let scale = min(bounds.width / CGFloat(cgImage.width), bounds.height / CGFloat(cgImage.height))
-        let width = CGFloat(cgImage.width) * scale, height = CGFloat(cgImage.height) * scale
+        let scale = min(bounds.width / pixelSize.width, bounds.height / pixelSize.height)
+        let width = pixelSize.width * scale, height = pixelSize.height * scale
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
@@ -770,6 +805,9 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         wantsLayer = true
         layer?.contentsGravity = .resizeAspect
         layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        videoLayer.videoGravity = .resizeAspect
+        videoLayer.isHidden = true
+        layer?.insertSublayer(videoLayer, at: 0)
         composition.drawsBackground = true
         composition.backgroundColor = .textBackgroundColor
         composition.isHidden = true
@@ -795,6 +833,75 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     required init?(coder: NSCoder) { nil }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func layout() {
+        super.layout()
+        updateVideoLayerFrame()
+    }
+
+    func updateVideoLayerFrame() {
+        guard hasVideoFrame else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.frame = imageRect
+        CATransaction.commit()
+    }
+
+    func clearVideo() {
+        guard hasVideoFrame || videoFormat != nil else { return }
+        hasVideoFrame = false
+        videoPixelSize = .zero
+        videoFormat = nil
+        videoCodecTag = 0
+        videoLayer.isHidden = true
+        videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+    }
+
+    private func triggerVideoResync() {
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastVideoResyncAt >= 0.25 else { return }
+        lastVideoResyncAt = now
+        requestResync?()
+    }
+
+    func displayVideo(_ data: Data, width: Int, height: Int, codec: UInt8, keyframe: Bool) -> Bool {
+        if videoLayer.sampleBufferRenderer.status == .failed {
+            videoLayer.sampleBufferRenderer.flush()
+            videoFormat = nil
+            if !keyframe {
+                triggerVideoResync()
+                return false
+            }
+        }
+        guard let nalus = VideoToolboxCodec.parseAnnexB(data), !nalus.isEmpty else { return false }
+        let (paramSets, sliceNALUs) = VideoToolboxCodec.partitionNALUs(nalus, codec: codec)
+        guard !sliceNALUs.isEmpty else { return false }
+        let dimensionsChanged = Int(videoPixelSize.width) != width || Int(videoPixelSize.height) != height
+        let codecChanged = videoCodecTag != codec
+        if keyframe || videoFormat == nil || dimensionsChanged || codecChanged {
+            if let format = VideoToolboxCodec.makeFormatDescription(codec: codec, parameterSets: paramSets) {
+                if videoFormat != nil && (dimensionsChanged || codecChanged) {
+                    videoLayer.sampleBufferRenderer.flush()
+                }
+                videoFormat = format
+                videoCodecTag = codec
+            } else if videoFormat == nil || dimensionsChanged || codecChanged {
+                triggerVideoResync()
+                return false
+            }
+        }
+        guard let activeFormat = videoFormat,
+              let sampleBuffer = VideoToolboxCodec.makeDisplaySampleBuffer(from: sliceNALUs, format: activeFormat) else {
+            return false
+        }
+        videoLayer.sampleBufferRenderer.enqueue(sampleBuffer)
+        videoPixelSize = CGSize(width: width, height: height)
+        hasVideoFrame = true
+        layer?.contents = nil
+        if videoLayer.isHidden { videoLayer.isHidden = false }
+        updateVideoLayerFrame()
+        return true
+    }
 
     private func send(_ event: RemoteInput.Event, source: NSEvent) {
         guard acceptsRemoteInteraction else { return }

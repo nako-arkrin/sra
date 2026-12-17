@@ -133,15 +133,49 @@ impl WindowCapture for NativePlatform {
     }
 
     fn capture_update(&self, window: u64, refresh: bool) -> Result<CaptureUpdate> {
+        self.capture_update_with_video(window, refresh, false)
+    }
+
+    fn capture_update_with_video(
+        &self,
+        window: u64,
+        refresh: bool,
+        allow_video: bool,
+    ) -> Result<CaptureUpdate> {
         let bytes = self.request(
             "capture",
-            &serde_json::json!({ "window": window, "refresh": refresh }),
+            &serde_json::json!({ "window": window, "refresh": refresh, "allow_video": allow_video }),
         )?;
         if bytes.is_empty() {
             return Ok(CaptureUpdate::Unavailable);
         }
         if bytes == [0] {
             return Ok(CaptureUpdate::Unchanged);
+        }
+        // Raw RGBA headers start with big-endian u32 width <= 4096 (0x00001000), so byte 0 is always 0x00.
+        // Prefix 0x01 marks a hardware-encoded full-window video frame:
+        // [0x01][codec: u8][keyframe: u8][width: u32 BE][height: u32 BE][encode_us: u32 BE][annex_b...]
+        if bytes[0] == 1 {
+            ensure!(allow_video, "unexpected encoded video frame without video capability");
+            ensure!(bytes.len() > 15, "invalid platform encoded video header");
+            let codec = VideoCodec::try_from(i32::from(bytes[1]))
+                .ok()
+                .filter(|codec| *codec != VideoCodec::Unspecified)
+                .ok_or_else(|| anyhow::anyhow!("unsupported video codec: {}", bytes[1]))?;
+            let keyframe = bytes[2] != 0;
+            let width = u32::from_be_bytes(bytes[3..7].try_into().unwrap());
+            let height = u32::from_be_bytes(bytes[7..11].try_into().unwrap());
+            let encode_us = u32::from_be_bytes(bytes[11..15].try_into().unwrap());
+            return Ok(CaptureUpdate::Encoded {
+                width,
+                height,
+                video: EncodedVideo {
+                    codec,
+                    keyframe,
+                    data: bytes[15..].to_vec(),
+                },
+                encode_us,
+            });
         }
         ensure!(bytes.len() >= 8, "invalid platform RGBA image header");
         let width = u32::from_be_bytes(bytes[..4].try_into().unwrap());

@@ -6,19 +6,25 @@ import ScreenCaptureKit
 struct WindowCaptureRequest: Decodable {
     let window: UInt64
     let refresh: Bool
+    let allowVideo: Bool
     let legacy: Bool
 
-    private enum CodingKeys: CodingKey { case window, refresh }
+    private enum CodingKeys: String, CodingKey {
+        case window, refresh
+        case allowVideo = "allow_video"
+    }
 
     init(from decoder: Decoder) throws {
         if let window = try? decoder.singleValueContainer().decode(UInt64.self) {
             self.window = window
             refresh = true
+            allowVideo = false
             legacy = true
         } else {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             window = try values.decode(UInt64.self, forKey: .window)
             refresh = try values.decode(Bool.self, forKey: .refresh)
+            allowVideo = try values.decodeIfPresent(Bool.self, forKey: .allowVideo) ?? false
             legacy = false
         }
     }
@@ -29,35 +35,43 @@ struct WindowCaptureSize: Equatable {
     let height: Int
     let sourceRect: CGRect?
     let opaque: Bool
+    let useVideo: Bool
 
-    init(width: Int, height: Int, sourceRect: CGRect? = nil, opaque: Bool = true) {
-        self.width = width
-        self.height = height
+    init(width: Int, height: Int, sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false) {
+        if useVideo {
+            self.width = max(2, width & ~1)
+            self.height = max(2, height & ~1)
+        } else {
+            self.width = width
+            self.height = height
+        }
         self.sourceRect = sourceRect
         self.opaque = opaque
+        self.useVideo = useVideo
     }
 
     static let maxWidth = 4096
     static let maxHeight = 2160
 
     init(contentSize: CGSize, fallbackFrame: CGRect = .zero, pointPixelScale: CGFloat,
-         sourceRect: CGRect? = nil, opaque: Bool = true) {
+         sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false) {
         let size = (contentSize.width >= 1 && contentSize.height >= 1) ? contentSize : fallbackFrame.size
         let pixelScale = pointPixelScale > 0 ? pointPixelScale : 1
         let scale = min(pixelScale, CGFloat(Self.maxWidth) / max(1, size.width), CGFloat(Self.maxHeight) / max(1, size.height))
         self.init(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)),
-                  sourceRect: sourceRect, opaque: opaque)
+                  sourceRect: sourceRect, opaque: opaque, useVideo: useVideo)
     }
 
     init(filter: SCContentFilter, fallbackFrame: CGRect = .zero,
-         sourceRect: CGRect? = nil, opaque: Bool = true) {
+         sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false) {
         let contentSize = sourceRect?.size ?? filter.contentRect.size
         self.init(
             contentSize: contentSize,
             fallbackFrame: fallbackFrame,
             pointPixelScale: CGFloat(filter.pointPixelScale),
             sourceRect: sourceRect,
-            opaque: opaque
+            opaque: opaque,
+            useVideo: useVideo
         )
     }
 
@@ -74,9 +88,11 @@ struct WindowCaptureSize: Equatable {
         if #available(macOS 14.2, *) { config.includeChildWindows = false }
         if #available(macOS 15.0, *) { config.presenterOverlayPrivacyAlertSetting = .never }
         config.colorSpaceName = CGColorSpace.sRGB
-        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.pixelFormat = useVideo
+            ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            : kCVPixelFormatType_32BGRA
         config.minimumFrameInterval = CMTime(value: 16, timescale: 1_000)
-        config.queueDepth = 3
+        config.queueDepth = useVideo ? 2 : 3
         config.scalesToFit = true
         return config
     }
@@ -217,9 +233,9 @@ final class ScreenCaptureFrameSource: WindowFrameSource {
     private let output: WindowStreamOutput
     private var stream: SCStream?
 
-    init(filter: SCContentFilter, window: UInt64) {
+    init(filter: SCContentFilter, window: UInt64, videoCodec: VideoToolboxCodec? = nil) {
         self.filter = filter
-        output = WindowStreamOutput(window: window)
+        output = WindowStreamOutput(window: window, videoCodec: videoCodec)
     }
 
     func start(size: WindowCaptureSize) async throws {
@@ -253,40 +269,118 @@ final class ScreenCaptureFrameSource: WindowFrameSource {
 
 final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let window: UInt64?
+    private let videoCodec: VideoToolboxCodec?
     private let lock = NSLock()
     private var size: WindowCaptureSize?
     private var latest: Data?
     private var fresh = false
+    private var encodedQueue: [(keyframe: Bool, payload: Data)] = []
+    private var lastEncodedKeyframe: Data?
+    private var latestPixelBuffer: CVPixelBuffer?
+    private var forceNextKeyframe = true
     private var failed = false
     private var waitingSince: ContinuousClock.Instant?
 
-    init(window: UInt64? = nil) { self.window = window }
+    init(window: UInt64? = nil, videoCodec: VideoToolboxCodec? = nil) {
+        self.window = window
+        self.videoCodec = videoCodec
+    }
 
     func expect(_ size: WindowCaptureSize) {
         lock.withLock {
             self.size = size
             latest = nil
             fresh = false
+            encodedQueue.removeAll()
+            lastEncodedKeyframe = nil
+            latestPixelBuffer = nil
+            forceNextKeyframe = true
             waitingSince = .now
         }
     }
 
     func clear() {
+        let win = window
         lock.withLock {
             size = nil
             latest = nil
             fresh = false
+            encodedQueue.removeAll()
+            lastEncodedKeyframe = nil
+            latestPixelBuffer = nil
+            forceNextKeyframe = true
             waitingSince = nil
         }
+        if let win { videoCodec?.resetEncoder(window: win) }
     }
 
     func frame(refresh: Bool) -> WindowCaptureFrame {
-        lock.withLock {
+        let (isVideo, state): (Bool, (failed: Bool, timedOut: Bool, queued: Data?, keyframe: Data?, pixel: CVPixelBuffer?, size: WindowCaptureSize?)) = lock.withLock {
+            let timedOut = waitingSince.map { $0.duration(to: .now) >= .seconds(2) } == true
+            if size?.useVideo == true && videoCodec != nil {
+                if failed || timedOut { return (true, (failed, timedOut, nil, nil, nil, size)) }
+                if refresh {
+                    if let keyIdx = encodedQueue.lastIndex(where: \.keyframe) {
+                        let packet = encodedQueue[keyIdx].payload
+                        encodedQueue.removeFirst(keyIdx + 1)
+                        return (true, (false, false, packet, nil, nil, size))
+                    }
+                    encodedQueue.removeAll()
+                    forceNextKeyframe = true
+                    return (true, (false, false, nil, lastEncodedKeyframe, latestPixelBuffer, size))
+                }
+                if !encodedQueue.isEmpty {
+                    let packet = encodedQueue.removeFirst().payload
+                    return (true, (false, false, packet, nil, nil, size))
+                }
+                return (true, (false, false, nil, nil, nil, size))
+            }
+            return (false, (failed, timedOut, nil, nil, nil, size))
+        }
+        if isVideo {
+            if state.failed || state.timedOut { return .failed }
+            if let queued = state.queued { return .frame(queued) }
+            if refresh, let win = window, let codec = videoCodec,
+               let pixel = state.pixel, let sz = state.size,
+               let encoded = codec.encodePixelBuffer(window: win, pixelBuffer: pixel,
+                                                     width: sz.width, height: sz.height,
+                                                     forceKeyframe: true) {
+                let packet = Self.packEncodedVideo(encoded, width: sz.width, height: sz.height)
+                lock.withLock {
+                    forceNextKeyframe = false
+                    lastEncodedKeyframe = packet
+                    waitingSince = nil
+                }
+                return .frame(packet)
+            }
+            if refresh, let keyframe = state.keyframe { return .frame(keyframe) }
+            return .unchanged
+        }
+        return lock.withLock {
             if failed || waitingSince.map({ $0.duration(to: .now) >= .seconds(2) }) == true { return .failed }
             guard let latest, fresh || refresh else { return .unchanged }
             fresh = false
             return .frame(latest)
         }
+    }
+
+    private static func packEncodedVideo(
+        _ encoded: (codec: UInt8, keyframe: Bool, data: Data, encodeUs: UInt32),
+        width: Int,
+        height: Int
+    ) -> Data {
+        var packet = Data(capacity: 15 + encoded.data.count)
+        packet.append(1) // Magic prefix 0x01 = encoded video frame
+        packet.append(encoded.codec)
+        packet.append(encoded.keyframe ? 1 : 0)
+        var w = UInt32(width).bigEndian
+        var h = UInt32(height).bigEndian
+        var us = encoded.encodeUs.bigEndian
+        packet.append(Data(bytes: &w, count: 4))
+        packet.append(Data(bytes: &h, count: 4))
+        packet.append(Data(bytes: &us, count: 4))
+        packet.append(encoded.data)
+        return packet
     }
 
     func receive(status: SCFrameStatus, size: WindowCaptureSize, pixels: () -> Data?) {
@@ -317,7 +411,41 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                   as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int, let status = SCFrameStatus(rawValue: raw),
               let buffer = sampleBuffer.imageBuffer else { return }
-        let size = WindowCaptureSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        guard status == .complete else { return }
+        let bufWidth = CVPixelBufferGetWidth(buffer)
+        let bufHeight = CVPixelBufferGetHeight(buffer)
+        let videoTarget: (win: UInt64, codec: VideoToolboxCodec, forceKey: Bool)? = lock.withLock {
+            guard !failed, let expected = self.size, expected.useVideo,
+                  expected.width == bufWidth, expected.height == bufHeight,
+                  let win = self.window, let codec = self.videoCodec else { return nil }
+            let forceKey = self.forceNextKeyframe || self.encodedQueue.count >= 6
+            if self.encodedQueue.count >= 6 { self.encodedQueue.removeAll() }
+            self.latestPixelBuffer = buffer
+            return (win, codec, forceKey)
+        }
+        if let target = videoTarget {
+            guard let encoded = target.codec.encodePixelBuffer(
+                window: target.win,
+                pixelBuffer: buffer,
+                width: bufWidth,
+                height: bufHeight,
+                forceKeyframe: target.forceKey
+            ) else { return }
+            let packet = Self.packEncodedVideo(encoded, width: bufWidth, height: bufHeight)
+            lock.withLock {
+                guard !failed, self.size?.width == bufWidth, self.size?.height == bufHeight,
+                      self.size?.useVideo == true else { return }
+                if encoded.keyframe {
+                    encodedQueue.removeAll()
+                    lastEncodedKeyframe = packet
+                    forceNextKeyframe = false
+                }
+                encodedQueue.append((keyframe: encoded.keyframe, payload: packet))
+                waitingSince = nil
+            }
+            return
+        }
+        let size = WindowCaptureSize(width: bufWidth, height: bufHeight)
         receive(status: status, size: size) { Self.rgba(buffer, size: size) }
     }
 

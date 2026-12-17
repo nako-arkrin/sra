@@ -386,6 +386,17 @@ final class CoreSession: ObservableObject {
                 deviceID = id.map { String(format: "%02x", $0) }.joined()
             }
             if Self.experimentalRemoteWindows {
+                sra_set_video_callback(handle) { context, window, width, height, codec, keyframe, data, count in
+                    guard let context, let data, width > 0, height > 0, width <= 4096, height <= 2160,
+                          count > 0, count <= UInt(4096 * 2160 * 4) else { return }
+                    let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
+                    let payload = Data(bytes: data, count: Int(count))
+                    DispatchQueue.main.async {
+                        guard let session = owner.session, session.generation == owner.generation else { return }
+                        session.displayRemoteVideo(payload, window: window, width: Int(width), height: Int(height),
+                                                   codec: codec, keyframe: keyframe)
+                    }
+                }
                 sra_set_audio_callback(handle) { context, instance, pcm, count in
                     guard let context, count == 0 || count == UInt(RemotePCM.byteCount) else { return }
                     let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
@@ -1062,6 +1073,24 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    private func displayRemoteVideo(_ data: Data, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool) {
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        guard connected != nil, !disconnecting, reconnectSnapshot?.missing.contains(window) != true else { return }
+        if let app = remoteWindows[window] {
+            if launchWatch.end(window: window) { recordFirstFrame(window) }
+            proxies[app]?.proxy.channel.displayVideo(data, id: window, width: width, height: height,
+                                                     codec: codec, keyframe: keyframe)
+        } else if pendingWindows[window] != nil {
+            openPendingWindow(window)
+            if let app = remoteWindows[window] {
+                if launchWatch.end(window: window) { recordFirstFrame(window) }
+                proxies[app]?.proxy.channel.displayVideo(data, id: window, width: width, height: height,
+                                                         codec: codec, keyframe: keyframe)
+            }
+        }
+        #endif
+    }
+
     private func displayRemoteFrame(_ frame: RemoteFrameInbox.Frame, window: UInt64) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         guard connected != nil, !disconnecting, reconnectSnapshot?.missing.contains(window) != true else { return }
@@ -1276,6 +1305,9 @@ final class CoreSession: ObservableObject {
         }
         guard remoteWindows[message.id] == appID else { return }
         switch message.kind {
+        case .resync:
+            guard !reconnecting else { return }
+            _ = sendRemoteCommand(["command": "resync", "window": message.id])
         case .requestResize:
             guard !reconnecting, !launchWatch.isWaiting(for: message.id),
                   remoteWindowResize, activeProxyWindows.contains(message.id),

@@ -553,7 +553,7 @@ impl CaptureWork {
         compression: Compression,
     ) -> (Self, Result<Option<sra_protocol::FrameUpdate>>) {
         let read_start = Instant::now();
-        let update = platform.capture_update(self.window, self.refresh);
+        let update = platform.capture_update_with_video(self.window, self.refresh, video.is_some());
         let read_us = read_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
         let result = update.and_then(|update| match update {
             CaptureUpdate::Frame(image) => {
@@ -571,6 +571,17 @@ impl CaptureWork {
                     frame.encode_us = Some(encode_us);
                     frame
                 }))
+            }
+            CaptureUpdate::Encoded {
+                width,
+                height,
+                video: encoded,
+                encode_us,
+            } => {
+                let mut frame = self.encoder.next_encoded_video(width, height, encoded)?;
+                frame.capture_us = Some(read_us.saturating_sub(encode_us));
+                frame.encode_us = Some(encode_us);
+                Ok(Some(frame))
             }
             CaptureUpdate::Unchanged => Ok(None),
             CaptureUpdate::Unavailable => anyhow::bail!("no captured image"),

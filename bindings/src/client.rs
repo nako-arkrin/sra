@@ -760,6 +760,47 @@ impl Node {
         rtt_us: u32,
     ) -> Result<()> {
         let window_id = frame.window.unwrap().value;
+        if self.callbacks.video.is_some()
+            && let Some(status) = decoder.accept_passthrough_video(&frame)?
+        {
+            match status {
+                FrameStatus::Applied => {
+                    if let Some(video) = &frame.video {
+                        self.callbacks.video(
+                            window_id,
+                            frame.width,
+                            frame.height,
+                            video.codec as u8,
+                            video.keyframe,
+                            &video.data,
+                        );
+                    }
+                    self.callbacks.event(
+                        "latency",
+                        json!({
+                            "window": window_id,
+                            "capture_us": frame.capture_us,
+                            "encode_us": frame.encode_us,
+                            "rtt_us": rtt_us,
+                            "decode_us": 0,
+                        }),
+                    );
+                }
+                FrameStatus::Stale => {}
+                FrameStatus::Resync => {
+                    if let Some(video) = &self.video_decoder {
+                        video.reset(window_id);
+                    }
+                    control
+                        .send(Body::StreamResync(Stream {
+                            window: Some(WindowId { value: window_id }),
+                            stream: Some(StreamId { value: window_id }),
+                        }))
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
         let decode_start = std::time::Instant::now();
         let status = decoder.apply_with_video(window_id, &frame, self.video_decoder.as_deref())?;
         let decode_us = decode_start.elapsed().as_micros().min(u32::MAX as u128) as u32;

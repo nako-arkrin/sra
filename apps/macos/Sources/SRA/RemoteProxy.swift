@@ -4,7 +4,7 @@ import CryptoKit
 
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
-        case open, close, frame, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
+        case open, close, frame, videoFrame, resync, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
         case latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
     }
     let kind: Kind
@@ -14,6 +14,9 @@ struct ProxyMessage: Codable {
     var fileDrop: RemoteFileDrop?
     var width: Int?
     var height: Int?
+    var codec: UInt8?
+    var keyframe: Bool?
+    var payloadLength: Int?
     var localIME: Bool?
     var paused: Bool?
     var context: RemoteWindowContext?
@@ -71,6 +74,13 @@ final class ProxyChannel: @unchecked Sendable {
         }
     }
 
+    func displayVideo(_ data: Data, id: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool) {
+        writer.async {
+            try? self.write(.init(kind: .videoFrame, id: id, width: width, height: height,
+                                  codec: codec, keyframe: keyframe, payloadLength: data.count), data: data)
+        }
+    }
+
     func disconnect() {
         shutdown(input.fileDescriptor, SHUT_RDWR)
     }
@@ -96,6 +106,11 @@ final class ProxyChannel: @unchecked Sendable {
         let count = header.reduce(0) { ($0 << 8) | Int($1) }
         guard (1...65536).contains(count), let metadata = try readExactly(count) else { return nil }
         let message = try JSONDecoder().decode(ProxyMessage.self, from: metadata)
+        if message.kind == .videoFrame {
+            guard let len = message.payloadLength, (1...(4096 * 2160 * 4)).contains(len),
+                  let payload = try readExactly(len) else { return nil }
+            return (message, payload)
+        }
         guard message.kind == .frame else { return (message, Data()) }
         guard let w = message.width, let h = message.height, (1...4096).contains(w), (1...2160).contains(h),
               let frame = try readExactly(w * h * 4) else { return nil }
@@ -303,6 +318,9 @@ enum RemoteProxyHelper {
                 window.requestTextContext = { request in
                     channel.send(.init(kind: .requestContext, id: surface.id, requestID: request))
                 }
+                window.requestResync = {
+                    channel.send(.init(kind: .resync, id: surface.id))
+                }
                 window.didBecomeKey = {
                     keyID = surface.id
                     menu.update(window: surface.id, items: contexts[surface.id]?.menus ?? [])
@@ -337,6 +355,10 @@ enum RemoteProxyHelper {
             case .frame:
                 guard let w = message.width, let h = message.height else { return }
                 windows[message.id]?.display(data, width: w, height: h)
+            case .videoFrame:
+                guard let w = message.width, let h = message.height,
+                      let codec = message.codec else { return }
+                windows[message.id]?.displayVideo(data, width: w, height: h, codec: codec, keyframe: message.keyframe == true)
             case .focus:
                 guard let window = windows[message.id]?.window else { return }
                 if window.isMiniaturized { window.deminiaturize(nil) }
