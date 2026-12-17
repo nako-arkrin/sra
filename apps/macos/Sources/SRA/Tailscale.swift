@@ -1,6 +1,13 @@
 import Darwin
 import Foundation
 
+enum TailscalePath: Equatable, Sendable {
+    case probing
+    case direct(endpoint: String, rttMs: Int?)
+    case relay(region: String, rttMs: Int?)
+    case unknown
+}
+
 enum Tailscale {
     static let cliPaths = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale",
                            "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
@@ -42,11 +49,58 @@ enum Tailscale {
     }
 
     private static func statusJSON(executable: String) -> Data? {
+        runCLI(executable: executable, arguments: ["status", "--json"], timeoutMs: 650, requireZeroExit: true)
+    }
+
+    static func probeDirectPath(peerIP: String, executables: [String] = cliPaths) async -> TailscalePath {
+        guard isIPv4(peerIP) else { return .unknown }
+        return await Task.detached(priority: .utility) {
+            for path in executables where FileManager.default.isExecutableFile(atPath: path) {
+                if let data = runCLI(executable: path,
+                                     arguments: ["ping", "-c", "4", "--until-direct", "--timeout", "2s", peerIP],
+                                     timeoutMs: 9_000, requireZeroExit: false) {
+                    let parsed = parsePingOutput(String(decoding: data, as: UTF8.self))
+                    if parsed != .unknown { return parsed }
+                }
+            }
+            return .unknown
+        }.value
+    }
+
+    static func parsePingOutput(_ output: String) -> TailscalePath {
+        var latest: TailscalePath = .unknown
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard let viaRange = line.range(of: " via "),
+                  let inRange = line.range(of: " in ", range: viaRange.upperBound..<line.endIndex) else { continue }
+            let via = String(line[viaRange.upperBound..<inRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let tail = String(line[inRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            let rttMs: Int?
+            if tail.hasSuffix("ms"), let value = Double(tail.dropLast(2)) {
+                rttMs = Int(value.rounded())
+            } else if tail.hasSuffix("µs") || tail.hasSuffix("us") {
+                rttMs = 0
+            } else if tail.hasSuffix("s"), let value = Double(tail.dropLast(1)) {
+                rttMs = Int((value * 1000).rounded())
+            } else {
+                rttMs = nil
+            }
+            if via.hasPrefix("DERP("), let close = via.firstIndex(of: ")") {
+                let region = String(via[via.index(via.startIndex, offsetBy: 5)..<close])
+                latest = .relay(region: region, rttMs: rttMs)
+            } else if !via.isEmpty {
+                latest = .direct(endpoint: via, rttMs: rttMs)
+            }
+        }
+        return latest
+    }
+
+    private static func runCLI(executable: String, arguments: [String], timeoutMs: Int, requireZeroExit: Bool) -> Data? {
         let process = Process()
         let pipe = Pipe()
         let exited = DispatchSemaphore(value: 0)
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["status", "--json"]
+        process.arguments = arguments
         var environment = ProcessInfo.processInfo.environment
         environment["TAILSCALE_BE_CLI"] = "1"
         process.environment = environment
@@ -59,20 +113,23 @@ enum Tailscale {
         defer {
             if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
         }
-        let deadline = DispatchTime.now() + .milliseconds(650)
+        let deadline = DispatchTime.now() + .milliseconds(timeoutMs)
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
         var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         while let timeout = remainingMilliseconds(until: deadline), poll(&descriptor, 1, timeout) > 0 {
             let count = read(fd, &buffer, buffer.count)
             if count == 0 {
-                guard exited.wait(timeout: deadline) == .success, process.terminationStatus == 0 else { return nil }
+                let finished = exited.wait(timeout: deadline) == .success
+                if requireZeroExit {
+                    return (finished && process.terminationStatus == 0) ? data : nil
+                }
                 return data
             }
             guard count > 0, data.count + count <= 4 * 1024 * 1024 else { return nil }
             data.append(contentsOf: buffer.prefix(count))
         }
-        return nil
+        return data.isEmpty ? nil : (requireZeroExit ? nil : data)
     }
 
     static func isIPv4(_ address: String) -> Bool {

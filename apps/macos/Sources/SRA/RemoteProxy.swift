@@ -4,7 +4,7 @@ import CryptoKit
 
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
-        case open, close, frame, videoFrame, resync, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
+        case open, close, frame, videoFrame, resync, launching, stopLaunching, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
         case latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
     }
     let kind: Kind
@@ -239,9 +239,23 @@ final class RemoteProxy {
 @MainActor
 private final class RemoteProxyAppDelegate: NSObject, NSApplicationDelegate {
     let channel: ProxyChannel
+    var onActivate: (() -> Void)?
 
     init(channel: ProxyChannel) {
         self.channel = channel
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        onActivate?()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        onActivate?()
+        if !flag {
+            NSRunningApplication.current.activate(options: .activateAllWindows)
+            sender.activate()
+        }
+        return false
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -274,6 +288,17 @@ enum RemoteProxyHelper {
         app.delegate = delegate
         var contexts: [UInt64: RemoteWindowContext] = [:]
         var keyID: UInt64?
+        var launchAttentionID: Int?
+        var launchBounceTimer: Timer?
+        func stopLaunchBounce() {
+            launchBounceTimer?.invalidate()
+            launchBounceTimer = nil
+            if let request = launchAttentionID {
+                app.cancelUserAttentionRequest(request)
+                launchAttentionID = nil
+            }
+        }
+        delegate.onActivate = { stopLaunchBounce() }
         let refresh = Timer(timeInterval: 0.4, repeats: true) { _ in
             MainActor.assumeIsolated {
                 guard app.isActive, let id = keyID, windows[id]?.acceptsRemoteInteraction == true else { return }
@@ -283,7 +308,17 @@ enum RemoteProxyHelper {
         RunLoop.main.add(refresh, forMode: .default)
         channel.start { message, data in
             switch message.kind {
+            case .launching:
+                guard windows.isEmpty else { return }
+                stopLaunchBounce()
+                launchAttentionID = app.requestUserAttention(.criticalRequest)
+                launchBounceTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { _ in
+                    MainActor.assumeIsolated { stopLaunchBounce() }
+                }
+            case .stopLaunching:
+                stopLaunchBounce()
             case .open:
+                stopLaunchBounce()
                 guard let surface = message.surface, surface.id == message.id, windows[surface.id] == nil else { return }
                 let window = RemoteWindow(surface: surface, deliver: { input in
                     channel.send(.init(kind: .input, id: surface.id, input: input))
@@ -364,6 +399,12 @@ enum RemoteProxyHelper {
                       let codec = message.codec else { return }
                 windows[message.id]?.displayVideo(data, width: w, height: h, codec: codec, keyframe: message.keyframe == true)
             case .focus:
+                if message.id == 0 {
+                    stopLaunchBounce()
+                    NSRunningApplication.current.activate(options: .activateAllWindows)
+                    app.activate()
+                    return
+                }
                 guard let window = windows[message.id]?.window else { return }
                 if window.isMiniaturized { window.deminiaturize(nil) }
                 window.makeKeyAndOrderFront(nil)

@@ -238,6 +238,9 @@ final class CoreSession: ObservableObject {
     private var publishedTrustSnapshot: Data?
     private var addresses: [String: String] = [:]
     @Published private(set) var preferredHostPort: UInt16?
+    @Published private(set) var tailscalePath: TailscalePath?
+    private var tailscalePeerIP: String?
+    private var tailscaleProbeTask: Task<Void, Never>?
     @Published private(set) var directAddresses: [String: String]
     @Published private(set) var lastEndpoints: [String: String] = [:]
     @Published private(set) var tailscaleAddresses: PairedTailscaleAddresses {
@@ -568,6 +571,34 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    func retryTailscaleHolePunch() {
+        guard connectionRoute == .tailscale, let ip = tailscalePeerIP else { return }
+        probeTailscalePath(peerIP: ip)
+    }
+
+    private func probeTailscalePath(peerIP: String) {
+        tailscaleProbeTask?.cancel()
+        tailscalePeerIP = peerIP
+        tailscalePath = .probing
+        let currentGeneration = generation
+        tailscaleProbeTask = Task { [weak self] in
+            let result = await Tailscale.probeDirectPath(peerIP: peerIP)
+            await MainActor.run {
+                guard let self, self.generation == currentGeneration,
+                      self.connectionRoute == .tailscale, self.tailscalePeerIP == peerIP,
+                      !Task.isCancelled else { return }
+                self.tailscalePath = result
+            }
+        }
+    }
+
+    private func clearTailscaleProbe() {
+        tailscaleProbeTask?.cancel()
+        tailscaleProbeTask = nil
+        tailscalePeerIP = nil
+        tailscalePath = nil
+    }
+
     func applyPreferredHostPort(_ port: UInt16?) {
         let normalized = (port ?? 0) == 0 ? nil : port
         guard normalized != preferredHostPort else { return }
@@ -737,10 +768,23 @@ final class CoreSession: ObservableObject {
         dockBackgroundApps.remove(app.id)
         let restored = restoreDetachedWindows(for: app.id)
         if focusProxy(for: app.id) || restored { return }
+        if let proxy = proxies[app.id]?.proxy {
+            // Proxy is already running with 0 windows (e.g. Preview); activate its top menu bar without opening a window.
+            proxy.focus(window: 0)
+            return
+        }
+        if let proxy = try? ensureProxy(for: app) {
+            proxy.channel.send(.init(kind: .launching, id: 0))
+        }
         #endif
         StageDiagnostics.record(.client, .launchRequest)
         if !sendRemoteCommand(["command": "launch", "app": app.id]) {
             StageDiagnostics.record(.client, .launchResult, .failed)
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            if !remoteWindows.values.contains(app.id) {
+                proxies.removeValue(forKey: app.id)?.proxy.stop()
+            }
+            #endif
         }
     }
 
@@ -923,12 +967,18 @@ final class CoreSession: ObservableObject {
         if let state = payload["AppStateChanged"] as? [String: Any], let running = state["running"] as? Bool,
            let instance = (state["instance"] as? [String: NSNumber])?["value"]?.uint64Value {
             let canQuit = state["can_quit"] as? Bool == true
+            let appID = (state["app"] as? [String: String])?["value"]
             guard running else {
                 dockInstances.remove(instance)
                 launchWatch.cancel(instance: instance)
+                #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+                if let appID, !remoteWindows.values.contains(appID) {
+                    proxies.removeValue(forKey: appID)?.proxy.stop()
+                }
+                #endif
                 return
             }
-            if let app = (state["app"] as? [String: String])?["value"] {
+            if let app = appID {
                 dockInstances.record(instance, app: app, canQuit: canQuit)
                 if dockBackgroundApps.contains(app) { return }
             }
@@ -938,6 +988,14 @@ final class CoreSession: ObservableObject {
                 try? await Task.sleep(for: LaunchStageWatch.windowTimeout)
                 guard let self, self.launchWatch.missingWindow(instance: instance, token: token) else { return }
                 StageDiagnostics.record(.client, .windowTimeout, .timeout)
+                #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+                if let appID, let proxy = self.proxies[appID]?.proxy {
+                    // Windowless / menu-bar-only launch (e.g. Preview): stop bouncing and keep Dock icon alive
+                    // so clicking it switches the top menu bar until a window or dialog is created.
+                    proxy.channel.send(.init(kind: .stopLaunching, id: 0))
+                    return
+                }
+                #endif
                 let message = String(localized: "The app opened on the Host, but no shareable window was found.")
                 if !RemoteAppClose.noWindowChoices(canQuit: canQuit).isEmpty {
                     self.offerAppClose(message: message, instance: instance, canQuit: true, keepRunning: {})
@@ -1156,35 +1214,39 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    private func ensureProxy(for app: RemoteApp) throws -> RemoteProxy {
+        if let existing = proxies[app.id]?.proxy { return existing }
+        let token = UUID()
+        let proxy = try RemoteProxy(app: app) { [weak self] message in
+            guard let self, self.proxies[app.id]?.token == token else { return }
+            self.proxyEvent(message, appID: app.id)
+        } ended: { [weak self] in
+            guard let self, self.proxies[app.id]?.token == token else { return }
+            self.proxies.removeValue(forKey: app.id)
+            for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
+                StageDiagnostics.record(.client, .windowClosed, .proxy_exit, window: id)
+                _ = self.launchWatch.end(window: id)
+                self.remoteWindows.removeValue(forKey: id)
+                self.windowLatencyThrottles.removeValue(forKey: id)
+                self.deactivateProxy(id)
+                if let surface = self.windowSurfaces[id] { self.detachedWindows.insert(surface) }
+                if self.reconnecting { self.reconnectMinimized.insert(id) }
+                self.sendRemoteCommand(["command": "minimize", "window": id])
+            }
+        }
+        proxies[app.id] = (token, proxy)
+        return proxy
+    }
+
     private func openPendingWindow(_ id: UInt64) {
         guard !reconnecting, let (surface, pendingFrame, latency) = pendingWindows[id],
               let app = activeApplications.first(where: { $0.id == surface.app?.value }) else { return }
         pendingWindows.removeValue(forKey: id)
         do {
-            if proxies[app.id] == nil {
-                let token = UUID()
-                let proxy = try RemoteProxy(app: app) { [weak self] message in
-                    guard let self, self.proxies[app.id]?.token == token else { return }
-                    self.proxyEvent(message, appID: app.id)
-                } ended: { [weak self] in
-                    guard let self, self.proxies[app.id]?.token == token else { return }
-                    self.proxies.removeValue(forKey: app.id)
-                    for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
-                        StageDiagnostics.record(.client, .windowClosed, .proxy_exit, window: id)
-                        _ = self.launchWatch.end(window: id)
-                        self.remoteWindows.removeValue(forKey: id)
-                        self.windowLatencyThrottles.removeValue(forKey: id)
-                        self.deactivateProxy(id)
-                        if let surface = self.windowSurfaces[id] { self.detachedWindows.insert(surface) }
-                        if self.reconnecting { self.reconnectMinimized.insert(id) }
-                        self.sendRemoteCommand(["command": "minimize", "window": id])
-                    }
-                }
-                proxies[app.id] = (token, proxy)
-            }
+            let proxy = try ensureProxy(for: app)
             remoteWindows[id] = app.id
             StageDiagnostics.record(.client, .proxyOpened, window: id)
-            if let proxy = proxies[app.id]?.proxy {
+            if true {
                 if latency != nil {
                     _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
                 }
@@ -1795,6 +1857,14 @@ final class CoreSession: ObservableObject {
                                     count: payload["reconnect_attempts"] as? Int, elapsedMs: payload["elapsed_ms"] as? Int)
             StageDiagnostics.record(.client, .handshake, resumed ? .resumed : .fresh)
             connectionRoute = route
+            if route == .tailscale,
+               let endpoint = payload["endpoint"] as? String,
+               let ip = endpoint.split(separator: ":").first.map(String.init),
+               Tailscale.isIPv4(ip) {
+                probeTailscalePath(peerIP: ip)
+            } else {
+                clearTailscaleProbe()
+            }
             if let connected {
                 let endpoint = payload["endpoint"] as? String
                 if route?.remembersEndpoint == true {
@@ -1912,6 +1982,7 @@ final class CoreSession: ObservableObject {
             connecting = connected
             connected = nil
             connectionRoute = nil
+            clearTailscaleProbe()
             reconnecting = true
             refreshTailscalePresence()
         case "reconnect_attempt":
@@ -1930,6 +2001,7 @@ final class CoreSession: ObservableObject {
             disconnecting = false
             connected = nil
             connectionRoute = nil
+            clearTailscaleProbe()
             resetConnectionAttempt()
         case "error":
             let code = payload["code"] as? Int32
@@ -2044,6 +2116,7 @@ final class CoreSession: ObservableObject {
             self.screenObserver = nil
         }
         presenceSharing.stop()
+        clearTailscaleProbe()
         presenceRefresh?.cancel()
         presenceRefresh = nil
         refreshingPeer = nil

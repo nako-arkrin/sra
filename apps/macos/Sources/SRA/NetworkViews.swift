@@ -53,7 +53,31 @@ struct NetworkSettings: View {
                 LabeledContent("Connection Priority") { Text("Direct First") }
                 LabeledContent("Current Route") {
                     if let route = core.connectionRoute {
-                        Label(route.title, systemImage: route.icon)
+                        HStack(spacing: 6) {
+                            Label(route.title, systemImage: route.icon)
+                            if route == .tailscale, let path = core.tailscalePath {
+                                switch path {
+                                case .probing:
+                                    ProgressView().controlSize(.small)
+                                    Text("Hole Punching…").font(.caption).foregroundStyle(.secondary)
+                                case .direct(_, let rtt):
+                                    Text(rtt.map { "Direct · \($0) ms" } ?? "Direct")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                case .relay(let region, let rtt):
+                                    Text(rtt.map { "DERP (\(region)) · \($0) ms" } ?? "DERP (\(region))")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                    Button("Retry") { core.retryTailscaleHolePunch() }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption)
+                                case .unknown:
+                                    Button("Retry") { core.retryTailscaleHolePunch() }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption)
+                                }
+                            }
+                        }
                     } else if core.reconnecting {
                         Text("Reconnecting…")
                     } else if core.connecting != nil {

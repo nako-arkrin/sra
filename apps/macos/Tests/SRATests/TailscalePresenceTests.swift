@@ -129,4 +129,19 @@ final class TailscalePresenceTests: XCTestCase {
         sharing.sync(localIP: "100.64.0.3", hostPort: nil, start: bind)
         XCTAssertEqual(boundIPs.count, 2)
     }
+
+    func testParsePingOutputRecognizesDirectAndDERP() {
+        let upgraded = """
+        pong from host (100.64.0.2) via DERP(hkg) in 48.6ms
+        pong from host (100.64.0.2) via 203.0.113.5:41641 in 12.4ms
+        """
+        XCTAssertEqual(Tailscale.parsePingOutput(upgraded), .direct(endpoint: "203.0.113.5:41641", rttMs: 12))
+        XCTAssertEqual(
+            Tailscale.parsePingOutput("pong from host (100.64.0.2) via DERP(tok) in 1.2s\n"),
+            .relay(region: "tok", rttMs: 1200))
+        XCTAssertEqual(
+            Tailscale.parsePingOutput("pong from host (100.64.0.2) via [::1]:41641 in 450µs\n"),
+            .direct(endpoint: "[::1]:41641", rttMs: 0))
+        XCTAssertEqual(Tailscale.parsePingOutput("timed out waiting for pong\n"), .unknown)
+    }
 }
