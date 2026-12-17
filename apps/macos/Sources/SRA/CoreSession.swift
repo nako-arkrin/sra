@@ -230,6 +230,7 @@ final class CoreSession: ObservableObject {
     private var remoteWindowContext = false
     private var remoteWindowResize = false
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
+    private var launchingProxyApps: Set<String> = []
     #endif
     private var handle: OpaquePointer?
     private var context: UnsafeMutableRawPointer?
@@ -663,6 +664,9 @@ final class CoreSession: ObservableObject {
         disconnecting = true
         stageLatency = nil
         stopRemoteAudio()
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        launchingProxyApps.removeAll()
+        #endif
         if pauseAutomaticConnections { automaticHosts.enabled = false }
         clearPairingPrompt(.client)
     }
@@ -774,6 +778,7 @@ final class CoreSession: ObservableObject {
             return
         }
         if let proxy = try? ensureProxy(for: app) {
+            launchingProxyApps.insert(app.id)
             proxy.channel.send(.init(kind: .launching, id: 0))
         }
         #endif
@@ -781,6 +786,7 @@ final class CoreSession: ObservableObject {
         if !sendRemoteCommand(["command": "launch", "app": app.id]) {
             StageDiagnostics.record(.client, .launchResult, .failed)
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            launchingProxyApps.remove(app.id)
             if !remoteWindows.values.contains(app.id) {
                 proxies.removeValue(forKey: app.id)?.proxy.stop()
             }
@@ -980,6 +986,9 @@ final class CoreSession: ObservableObject {
             }
             if let app = appID {
                 dockInstances.record(instance, app: app, canQuit: canQuit)
+                #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+                launchingProxyApps.remove(app)
+                #endif
                 if dockBackgroundApps.contains(app) { return }
             }
             let token = launchWatch.launched(instance)
@@ -1095,12 +1104,16 @@ final class CoreSession: ObservableObject {
             switch reason {
             case "application is not shared", "too many app instances in this session":
                 StageDiagnostics.record(.client, .launchResult, .policy)
+                cleanupRejectedLaunchProxies()
             case "platform could not launch application":
                 StageDiagnostics.record(.client, .launchResult, .failed)
+                cleanupRejectedLaunchProxies()
             case "screen_recording_denied":
                 StageDiagnostics.record(.client, .launchResult, .permission)
+                cleanupRejectedLaunchProxies()
             case "virtual_display_unavailable", "virtual_display_accessibility_denied":
                 StageDiagnostics.record(.client, .launchResult, .virtual_display)
+                cleanupRejectedLaunchProxies()
             case "local_input_active", "input_target_unavailable":
                 StageDiagnostics.record(.client, .inputRejected, .init(sanitizing: reason))
             case let reason where reason.hasPrefix("input_target_unavailable:"):
@@ -1228,6 +1241,15 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    private func cleanupRejectedLaunchProxies() {
+        for appID in launchingProxyApps {
+            if !remoteWindows.values.contains(appID) {
+                proxies.removeValue(forKey: appID)?.proxy.stop()
+            }
+        }
+        launchingProxyApps.removeAll()
+    }
+
     private func ensureProxy(for app: RemoteApp) throws -> RemoteProxy {
         if let existing = proxies[app.id]?.proxy { return existing }
         let token = UUID()
@@ -1258,26 +1280,25 @@ final class CoreSession: ObservableObject {
         pendingWindows.removeValue(forKey: id)
         do {
             let proxy = try ensureProxy(for: app)
+            launchingProxyApps.remove(app.id)
             remoteWindows[id] = app.id
             StageDiagnostics.record(.client, .proxyOpened, window: id)
-            if true {
-                if latency != nil {
-                    _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
-                }
-                proxy.yieldActivation()
-                let channel = proxy.channel
-                channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
-                                   paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay,
-                                   syncSize: remoteWindowResize))
-                if let frame = pendingFrame {
-                    recordFirstFrame(id)
-                    channel.display(frame, id: id)
-                } else {
-                    watchFirstFrame(window: id, instance: surface.instance?.value)
-                }
-                activeProxyWindows.insert(id)
-                sendRemoteCommand(["command": "restore", "window": id])
+            if latency != nil {
+                _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
             }
+            proxy.yieldActivation()
+            let channel = proxy.channel
+            channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
+                               paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay,
+                               syncSize: remoteWindowResize))
+            if let frame = pendingFrame {
+                recordFirstFrame(id)
+                channel.display(frame, id: id)
+            } else {
+                watchFirstFrame(window: id, instance: surface.instance?.value)
+            }
+            activeProxyWindows.insert(id)
+            sendRemoteCommand(["command": "restore", "window": id])
         } catch {
             StageDiagnostics.record(.client, .proxyFailed, window: id, code: (error as NSError).code)
             self.error = error.localizedDescription
@@ -1451,6 +1472,9 @@ final class CoreSession: ObservableObject {
         stageLatency = nil
         summaryLatencyThrottle = LatencyThrottle()
         stopRemoteAudio()
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        launchingProxyApps.removeAll()
+        #endif
         remoteInputPaused = false
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         launchWatch = LaunchStageWatch()
@@ -1975,6 +1999,9 @@ final class CoreSession: ObservableObject {
             stageLatency = nil
             summaryLatencyThrottle = LatencyThrottle()
             stopRemoteAudio()
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            launchingProxyApps.removeAll()
+            #endif
             remoteInputPaused = false
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             reconnectSnapshot = nil

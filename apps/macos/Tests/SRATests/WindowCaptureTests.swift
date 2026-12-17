@@ -59,10 +59,13 @@ final class WindowCaptureTests: XCTestCase {
                 }
             }
         }
+        // Simulate anti-aliased outer corner pixel like (204,204,204) seen on macOS 26/27 NSMenu captures.
+        pixels[0] = 204; pixels[1] = 204; pixels[2] = 204; pixels[3] = 255
         pixels.withUnsafeMutableBufferPointer { buf in
             WindowCaptureSize.stripCornerMatte(from: buf.baseAddress!, width: w, height: h)
         }
         XCTAssertEqual(pixels[3], 0)
+        XCTAssertEqual(pixels[(1 * w + 1) * 4 + 3], 0)
         XCTAssertEqual(pixels[(10 * w + 10) * 4 + 3], 255)
         XCTAssertEqual(pixels[(10 * w + 10) * 4], 76)
     }

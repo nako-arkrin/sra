@@ -111,28 +111,38 @@ struct WindowCaptureSize: Equatable {
         let radius = min(maxRadius, min(width, height) / 2)
         guard radius >= 2 else { return }
         func pixelOffset(_ x: Int, _ y: Int) -> Int { (y * width + x) * 4 }
-        let corners = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)]
-        let c0 = pixelOffset(0, 0)
+        // Sample slightly inset (1px) when large enough so a 1px anti-aliased outer border pixel at (0,0)
+        // does not prevent detecting a pure-white or pure-black corner matte right inside it.
+        let inset = radius >= 4 ? 1 : 0
+        let sampleCorners = [
+            (inset, inset),
+            (width - 1 - inset, inset),
+            (inset, height - 1 - inset),
+            (width - 1 - inset, height - 1 - inset)
+        ]
+        let c0 = pixelOffset(sampleCorners[0].0, sampleCorners[0].1)
         let refR = Int(rgba[c0]), refG = Int(rgba[c0 + 1]), refB = Int(rgba[c0 + 2])
         // Only strip when all 4 corners share the same uniform opaque matte (near-white or near-black).
         let isNearBlack = refR <= 10 && refG <= 10 && refB <= 10
         let isNearWhite = refR >= 245 && refG >= 245 && refB >= 245
         guard isNearBlack || isNearWhite else { return }
-        let tolerance = 12
-        for (cx, cy) in corners {
+        let tolerance = 16
+        for (cx, cy) in sampleCorners {
             let o = pixelOffset(cx, cy)
             if abs(Int(rgba[o]) - refR) > tolerance || abs(Int(rgba[o + 1]) - refG) > tolerance ||
                 abs(Int(rgba[o + 2]) - refB) > tolerance || rgba[o + 3] < 250 { return }
         }
+        let corners = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)]
         var visited = [Bool](repeating: false, count: radius * radius)
         var queue = [(Int, Int)]()
         queue.reserveCapacity(radius * 4)
-        for (cx, cy) in corners {
+        for (idxCorner, (cx, cy)) in corners.enumerated() {
             let minX = cx == 0 ? 0 : width - radius
             let minY = cy == 0 ? 0 : height - radius
             visited.withUnsafeMutableBufferPointer { $0.initialize(repeating: false) }
             queue.removeAll(keepingCapacity: true)
-            let startLX = cx - minX, startLY = cy - minY
+            let (sx, sy) = sampleCorners[idxCorner]
+            let startLX = sx - minX, startLY = sy - minY
             visited[startLY * radius + startLX] = true
             queue.append((startLX, startLY))
             var head = 0
@@ -147,10 +157,17 @@ struct WindowCaptureSize: Equatable {
                     guard nx >= 0, nx < radius, ny >= 0, ny < radius else { continue }
                     let idx = ny * radius + nx
                     guard !visited[idx] else { continue }
-                    let no = pixelOffset(minX + nx, minY + ny)
-                    if abs(Int(rgba[no]) - refR) <= tolerance &&
+                    let gx = minX + nx, gy = minY + ny
+                    let no = pixelOffset(gx, gy)
+                    let matchesMatte = abs(Int(rgba[no]) - refR) <= tolerance &&
                         abs(Int(rgba[no + 1]) - refG) <= tolerance &&
-                        abs(Int(rgba[no + 2]) - refB) <= tolerance {
+                        abs(Int(rgba[no + 2]) - refB) <= tolerance
+                    // Also clear 1px anti-aliased outer edge pixels directly touching the cleared matte corner.
+                    let isOuterEdge = gx == 0 || gy == 0 || gx == width - 1 || gy == height - 1
+                    let isBlendedEdge = isOuterEdge && (isNearWhite
+                        ? (Int(rgba[no]) >= 180 && Int(rgba[no + 1]) >= 180 && Int(rgba[no + 2]) >= 180)
+                        : (Int(rgba[no]) <= 75 && Int(rgba[no + 1]) <= 75 && Int(rgba[no + 2]) <= 75))
+                    if matchesMatte || isBlendedEdge {
                         visited[idx] = true
                         queue.append((nx, ny))
                     }

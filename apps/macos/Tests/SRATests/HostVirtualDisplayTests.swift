@@ -126,6 +126,9 @@ final class HostVirtualDisplayTests: XCTestCase {
         XCTAssertEqual(HostVirtualDisplay.destination(for: oversized, on: display), CGPoint(x: 1944, y: -168))
         let overflowing = CGRect(x: 2000, y: 600, width: 800, height: 600)
         XCTAssertEqual(HostVirtualDisplay.destination(for: overflowing, on: display), CGPoint(x: 2000, y: 280))
+        // Maximized window sitting right below menu bar should not trigger an infinite pull-back loop.
+        let maximizedBelowMenuBar = CGRect(x: 1920, y: -162, width: 1920, height: 1050)
+        XCTAssertNil(HostVirtualDisplay.destination(for: maximizedBelowMenuBar, on: display))
     }
 
     @MainActor

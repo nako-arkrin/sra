@@ -561,6 +561,7 @@ final class MacHostBackend {
         }
         let placementEpoch = virtualDisplay.placementEpoch
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
+        let existingWithWindows = Self.pidsWithVisibleLayer0Windows(existing)
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.createsNewApplicationInstance = true
@@ -571,7 +572,10 @@ final class MacHostBackend {
         guard let process = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration) else { return nil }
         let pid = process.processIdentifier
         result = .identity
-        guard !existing.contains(pid), process.bundleIdentifier == app.bundleID,
+        // Allow reusing an already-running single-instance process ONLY when it had no visible windows
+        // (e.g. its previous window on the main display was closed, leaving the process idle in the background).
+        guard (!existing.contains(pid) || !existingWithWindows.contains(pid)),
+              process.bundleIdentifier == app.bundleID,
               process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == url,
               let instance = instanceID(for: process) else {
             return nil
@@ -606,6 +610,25 @@ final class MacHostBackend {
               let launchDate = process.launchDate,
               launchDate == processes[surface.pid]?.launchDate else { return false }
         return process.terminate()
+    }
+
+    private static func pidsWithVisibleLayer0Windows(_ pids: Set<pid_t>) -> Set<pid_t> {
+        guard !pids.isEmpty,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var result: Set<pid_t> = []
+        for entry in list {
+            guard let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pids.contains(pid),
+                  let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == 0,
+                  let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds),
+                  rect.width >= 100, rect.height >= 60 else { continue }
+            result.insert(pid)
+        }
+        return result
     }
 
     static func matchesQuitTarget(_ owned: LaunchIdentity, current: LaunchIdentity?) -> Bool {
@@ -810,9 +833,10 @@ final class MacHostBackend {
             let sheetParent = (window.title ?? "").isEmpty ? next.values.first {
                 $0.pid == owner.processID && $0.window.windowLayer == 0 && $0.parentID == nil
                     && ($0.window.frame.width > window.frame.width + 4 || $0.window.frame.height > window.frame.height + 4)
-                    && $0.window.frame.contains(window.frame)
+                    && $0.window.frame.intersects(window.frame)
             } : nil
-            if let sheetParent, isFullyOnSingleDisplay(sheetParent.window.frame) {
+            if let sheetParent, sheetParent.window.frame.contains(window.frame),
+               isFullyOnSingleDisplay(sheetParent.window.frame) {
                 nextComposited[sheetParent.id, default: []].insert(window.windowID)
                 continue
             }
@@ -840,7 +864,8 @@ final class MacHostBackend {
         let includedNativeIDs = Set(next.values.map(\.window.windowID)).union(nextComposited.values.flatMap { $0 })
         if !connectedPeers.isEmpty,
            let ownerParent = next.values.filter({ ownedLaunches[$0.instance] != nil && $0.window.windowLayer == 0 })
-               .max(by: { $0.instance < $1.instance }) {
+               .max(by: { $0.instance < $1.instance })
+               ?? next.values.filter({ $0.window.windowLayer == 0 && $0.parentID == nil }).max(by: { $0.instance < $1.instance }) {
             let defaultBrowserURL = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!)?.resolvingSymlinksInPath().standardizedFileURL
             for window in orderedLayer0 {
                 guard window.windowLayer == 0, window.isOnScreen,
@@ -856,16 +881,17 @@ final class MacHostBackend {
                 let isSharedApp = (catalog[owner.bundleIdentifier] ?? []).contains { $0.url == url && model.policy.shares($0.id) }
                 guard isDefaultBrowser || (onVirtual && isSharedApp) else { continue }
                 let adopted = adoptedWindows[window.windowID] ?? (ownerParent.app, ownerParent.instance)
-                guard ownedLaunches[adopted.instance] != nil,
+                guard (ownedLaunches[adopted.instance] != nil || next.values.contains(where: { $0.instance == adopted.instance })),
                       let id = Self.windowID(window.windowID, instance: adopted.instance),
                       next[id] == nil else { continue }
                 _ = instanceID(for: process) // Record launchDate so focus/input checks accept this PID.
                 let sheetParent = (window.title ?? "").isEmpty ? next.values.first {
                     $0.pid == owner.processID && $0.window.windowLayer == 0 && $0.parentID == nil
                         && ($0.window.frame.width > window.frame.width + 4 || $0.window.frame.height > window.frame.height + 4)
-                        && $0.window.frame.contains(window.frame)
+                        && $0.window.frame.intersects(window.frame)
                 } : nil
-                if let sheetParent, isFullyOnSingleDisplay(sheetParent.window.frame) {
+                if let sheetParent, sheetParent.window.frame.contains(window.frame),
+                   isFullyOnSingleDisplay(sheetParent.window.frame) {
                     nextComposited[sheetParent.id, default: []].insert(window.windowID)
                     continue
                 }
@@ -951,21 +977,27 @@ final class MacHostBackend {
 
     private func placeOnVirtualDisplay(_ surface: Surface, process: NSRunningApplication) -> Bool {
         guard virtualDisplay.enabled else { return true }
+        let wid = surface.window.windowID
+        let liveFrame = Self.liveWindowBounds(windowID: wid) ?? surface.window.frame
         if let owned = ownedLaunches[surface.instance], owned.identity == LaunchIdentity(process) {
-            return virtualDisplay.placeWindow(surface.window.frame, launchEpoch: owned.placementEpoch,
-                                              ownerConnected: connectedPeers.contains(owned.peer),
-                                              allowed: canLaunch(owned.app, for: owned.peer)) { destination in
+            if virtualDisplayMoveAttempts[wid, default: 0] >= 3 { return true }
+            let placed = virtualDisplay.placeWindow(liveFrame, launchEpoch: owned.placementEpoch,
+                                                    ownerConnected: connectedPeers.contains(owned.peer),
+                                                    allowed: canLaunch(owned.app, for: owned.peer)) { destination in
+                virtualDisplayMoveAttempts[wid, default: 0] += 1
                 var origin = destination
                 let app = AXUIElementCreateApplication(surface.pid)
                 if let window = accessibilityWindow(surface, in: app), let value = AXValueCreate(.cgPoint, &origin) {
                     _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
                 }
             }
+            if placed { virtualDisplayMoveAttempts.removeValue(forKey: wid) }
+            return placed
         }
         // Also move newly opened / reopened windows of already-running shared apps (e.g. a single-instance app
         // whose previous window was closed on the main display, or a window launched by another app) during an
         // active remote session.
-        guard !connectedPeers.isEmpty, !preexistingWindowIDs.contains(surface.window.windowID) else { return true }
+        guard !connectedPeers.isEmpty, !preexistingWindowIDs.contains(wid) else { return true }
         return moveSurfaceToVirtualDisplay(surface)
     }
 

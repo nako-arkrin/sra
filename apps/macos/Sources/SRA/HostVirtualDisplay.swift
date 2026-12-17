@@ -126,15 +126,21 @@ final class HostVirtualDisplay {
 
     static func destination(for window: CGRect, on display: CGRect) -> CGPoint? {
         if !display.contains(window.origin) {
-            return CGPoint(x: display.minX + max(24, (display.width - window.width) / 2),
-                           y: display.minY + max(32, (display.height - window.height) / 2))
+            let offsetX = window.width > display.width ? 24 : max(0, (display.width - window.width) / 2)
+            let offsetY = window.height > display.height ? 32 : max(32, (display.height - window.height) / 2)
+            return CGPoint(x: display.minX + offsetX, y: display.minY + offsetY)
         }
-        // Pull windows that fit inside the display back on-screen when their bottom/right edge overflows,
-        // so display-scoped capture never truncates them.
-        guard window.width <= display.width, window.height <= display.height,
-              window.maxX > display.maxX + 2 || window.maxY > display.maxY + 2 else { return nil }
-        return CGPoint(x: max(display.minX, min(window.minX, display.maxX - window.width)),
-                       y: max(display.minY, min(window.minY, display.maxY - window.height)))
+        // Pull windows that fit below the menu bar back inside the display when their bottom/right edge overflows,
+        // so display-scoped capture never truncates them. Never request a Y inside the menu bar (<= 44pt),
+        // because macOS clamps Y back down and would cause an infinite reposition loop.
+        let topInset: CGFloat = 44
+        let pullX = window.width <= display.width && window.maxX > display.maxX + 2
+        let pullY = window.height <= display.height - topInset && window.maxY > display.maxY + 2
+        guard pullX || pullY else { return nil }
+        let targetX = pullX ? max(display.minX, display.maxX - window.width) : window.minX
+        let targetY = pullY ? max(display.minY + topInset, display.maxY - window.height) : window.minY
+        guard abs(targetX - window.minX) > 2 || abs(targetY - window.minY) > 2 else { return nil }
+        return CGPoint(x: targetX, y: targetY)
     }
 
     private static func selectActiveDisplayMode(id: CGDirectDisplayID, mode: DisplayMode) {
