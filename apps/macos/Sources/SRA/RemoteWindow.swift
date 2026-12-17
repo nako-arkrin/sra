@@ -1102,7 +1102,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func rightMouseUp(with event: NSEvent) { release(event, button: 2) }
     override func mouseDragged(with event: NSEvent) { if buttons & 1 != 0 { move(event) } }
     override func rightMouseDragged(with event: NSEvent) { if buttons & 2 != 0 { move(event) } }
-    override func mouseMoved(with event: NSEvent) { if event.timestamp - lastClick > 0.04 { lastClick = event.timestamp; move(event) } }
+    override func mouseMoved(with event: NSEvent) { if event.timestamp - lastClick > 0.016 { lastClick = event.timestamp; move(event) } }
     override func scrollWheel(with event: NSEvent) {
         guard pointerIsInImage(event) else { return }
         move(event)

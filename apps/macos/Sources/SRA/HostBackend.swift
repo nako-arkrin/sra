@@ -1190,7 +1190,8 @@ final class MacHostBackend {
                       isFocused(target, in: app, pid: pid), canLaunch(surface.app.id, for: peer) else { return unresolved("text_recheck") }
             }
             guard !HostLocalInput.isActive() else { return localActivity }
-            Self.postText(text, keyCode: input.event.textInsert?.macKeyCode, source: remoteEventSource, pid: pid)
+            Self.postText(text, keyCode: input.event.textInsert?.macKeyCode, source: remoteEventSource,
+                          pid: pid, useHID: process.isActive)
         } else if let action = menuAction {
             guard let peer, canLaunch(surface.app.id, for: peer),
                   let item = menuTree(in: app).actions[action],
@@ -1229,12 +1230,11 @@ final class MacHostBackend {
             }
             pointer = CGPoint(x: frame.minX + max(0, min(0.999, point.x)) * frame.width,
                               y: frame.minY + max(0, min(0.999, point.y)) * frame.height)
-            let dragging = buttons != 0 && buttons == point.buttons
             if buttonChanged {
-                captureHostCursorBeforeWarp()
                 HostLocalInput.recordSynthetic(.mouseMoved)
                 CGWarpMouseCursorPosition(pointer)
                 CGAssociateMouseAndMouseCursorPosition(1)
+                lastScrollWarp = pointer
             }
             for (bit, button, down, up) in [
                 (UInt32(1), CGMouseButton.left, CGEventType.leftMouseDown, CGEventType.leftMouseUp),
@@ -1258,24 +1258,16 @@ final class MacHostBackend {
                                     mouseButton: buttons & 2 != 0 ? .right : .left)
                 event?.flags = flags
                 event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
-                if dragging {
-                    event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(surface.window.windowID))
-                    event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(surface.window.windowID))
-                    HostLocalInput.recordSynthetic(type)
-                    event?.post(tap: .cghidEventTap)
-                } else {
-                    event?.postToPid(pid)
-                }
+                event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(surface.window.windowID))
+                event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(surface.window.windowID))
+                HostLocalInput.recordSynthetic(type)
+                event?.post(tap: .cghidEventTap)
+                lastScrollWarp = pointer
             }
             buttons = point.buttons
-            if buttonChanged && buttons == 0 {
-                scheduleHostCursorRestore()
-            }
         } else if let scroll = input.event.scroll {
-            let needsWarp = savedHostCursor == nil
-                || lastScrollWarp.map({ abs($0.x - pointer.x) > 2 || abs($0.y - pointer.y) > 2 }) ?? true
+            let needsWarp = lastScrollWarp.map({ abs($0.x - pointer.x) > 2 || abs($0.y - pointer.y) > 2 }) ?? true
             if needsWarp {
-                captureHostCursorBeforeWarp()
                 HostLocalInput.recordSynthetic(.mouseMoved)
                 CGWarpMouseCursorPosition(pointer)
                 CGAssociateMouseAndMouseCursorPosition(1)
@@ -1290,7 +1282,6 @@ final class MacHostBackend {
             HostLocalInput.recordSynthetic(.scrollWheel)
             if !flags.isEmpty { HostLocalInput.recordSynthetic(.flagsChanged) }
             event?.post(tap: .cghidEventTap)
-            scheduleHostCursorRestore()
         }
         return Data()
     }
@@ -1442,13 +1433,22 @@ final class MacHostBackend {
               let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode ?? 0, keyDown: false) else { return [] }
         down.flags = []
         up.flags = []
+        down.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+        up.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
         units.withUnsafeBufferPointer { down.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
         return [down, up]
     }
 
-    private static func postText(_ text: String, keyCode: UInt16?, source: CGEventSource, pid: pid_t) {
+    private static func postText(_ text: String, keyCode: UInt16?, source: CGEventSource, pid: pid_t, useHID: Bool = false) {
         func post(_ units: [UInt16]) {
-            unicodeEvents(units, keyCode: keyCode, source: source).forEach { $0.postToPid(pid) }
+            let events = unicodeEvents(units, keyCode: keyCode, source: source)
+            if useHID {
+                HostLocalInput.recordSynthetic(.keyDown)
+                HostLocalInput.recordSynthetic(.keyUp)
+                events.forEach { $0.post(tap: .cghidEventTap) }
+            } else {
+                events.forEach { $0.postToPid(pid) }
+            }
         }
         var units: [UInt16] = []
         for scalar in text.unicodeScalars {
