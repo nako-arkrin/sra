@@ -19,6 +19,7 @@ struct DockAppInstances {
     }
 
     func canQuit(_ instance: UInt64) -> Bool { owned[instance] != nil }
+    func appID(for instance: UInt64) -> String? { owned[instance] }
 
     func ownedInstances(for app: String) -> [UInt64] { owned.keys.filter { owned[$0] == app } }
     func quitTarget(for app: String) -> UInt64? { ownedInstances(for: app).max() }

@@ -4,7 +4,7 @@ import CryptoKit
 
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
-        case open, close, frame, videoFrame, resync, launching, stopLaunching, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
+        case open, close, frame, videoFrame, resync, launching, stopLaunching, quitApp, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
         case latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
     }
     let kind: Kind
@@ -240,9 +240,18 @@ final class RemoteProxy {
 private final class RemoteProxyAppDelegate: NSObject, NSApplicationDelegate {
     let channel: ProxyChannel
     var onActivate: (() -> Void)?
+    var allowTerminate = false
 
     init(channel: ProxyChannel) {
         self.channel = channel
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if allowTerminate { return .terminateNow }
+        // Route user-initiated Quit (Cmd+Q, App Menu -> Quit, Dock icon -> Quit) to the Host instead of
+        // silently killing the local proxy and leaving the remote app running on the Host.
+        channel.send(.init(kind: .quitApp, id: 0))
+        return .terminateCancel
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -455,7 +464,10 @@ enum RemoteProxyHelper {
                 windows[message.id]?.setLatencyOverlayVisible(message.showLatencyOverlay == true)
             default: break
             }
-        } ended: { app.terminate(nil) }
+        } ended: {
+            delegate.allowTerminate = true
+            app.terminate(nil)
+        }
         app.run()
     }
 }

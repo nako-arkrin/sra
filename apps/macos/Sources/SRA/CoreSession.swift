@@ -231,6 +231,7 @@ final class CoreSession: ObservableObject {
     private var remoteWindowResize = false
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
     private var launchingProxyApps: Set<String> = []
+    private var pendingQuitApps: [UInt64: String] = [:]
     #endif
     private var handle: OpaquePointer?
     private var context: UnsafeMutableRawPointer?
@@ -666,6 +667,7 @@ final class CoreSession: ObservableObject {
         stopRemoteAudio()
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         launchingProxyApps.removeAll()
+        pendingQuitApps.removeAll()
         #endif
         if pauseAutomaticConnections { automaticHosts.enabled = false }
         clearPairingPrompt(.client)
@@ -985,7 +987,10 @@ final class CoreSession: ObservableObject {
                 return
             }
             if let app = appID {
-                dockInstances.record(instance, app: app, canQuit: canQuit)
+                let effectiveCanQuit = canQuit || windowSurfaces.values.contains {
+                    $0.instance?.value == instance && $0.canQuit == true
+                }
+                dockInstances.record(instance, app: app, canQuit: effectiveCanQuit)
                 #if DEBUG || SRA_EXPERIMENTAL_TRIAL
                 launchingProxyApps.remove(app)
                 #endif
@@ -1013,10 +1018,18 @@ final class CoreSession: ObservableObject {
                 }
             }
         } else if let result = payload["AppQuitResult"] as? [String: Any],
-                  (result["instance"] as? [String: NSNumber])?["value"] != nil,
+                  let instance = (result["instance"] as? [String: NSNumber])?["value"]?.uint64Value,
                   let requested = result["requested"] as? Bool {
             StageDiagnostics.record(.client, .quitResult, requested ? .accepted : .declined)
-            if !requested { error = String(localized: "The Host did not accept the request to quit this application.") }
+            let pendingApp = pendingQuitApps.removeValue(forKey: instance)
+            if requested {
+                if let appID = pendingApp ?? dockInstances.appID(for: instance),
+                   !remoteWindows.values.contains(appID) {
+                    proxies.removeValue(forKey: appID)?.proxy.stop()
+                }
+            } else {
+                error = String(localized: "The Host did not accept the request to quit this application.")
+            }
         } else if let raw = payload["WindowCreate"], let data = try? JSONSerialization.data(withJSONObject: raw),
                   let surface = try? JSONDecoder().decode(RemoteSurface.self, from: data) {
             let id = surface.id
@@ -1370,8 +1383,11 @@ final class CoreSession: ObservableObject {
         }
     }
 
-    private func requestAppQuit(_ instance: UInt64) {
+    private func requestAppQuit(_ instance: UInt64, appID: String? = nil) {
         guard dockInstances.canQuit(instance) else { return }
+        if let appID = appID ?? dockInstances.appID(for: instance) {
+            pendingQuitApps[instance] = appID
+        }
         StageDiagnostics.record(.client, .quitRequest)
         sendRemoteCommand(["command": "quit", "instance": instance])
     }
@@ -1386,6 +1402,26 @@ final class CoreSession: ObservableObject {
     }
 
     private func proxyEvent(_ message: ProxyMessage, appID: String) {
+        if message.kind == .quitApp {
+            guard !reconnecting else {
+                proxies.removeValue(forKey: appID)?.proxy.stop()
+                return
+            }
+            dockBackgroundApps.remove(appID)
+            let instance = dockInstances.quitTarget(for: appID)
+                ?? windowSurfaces.values.first(where: { $0.app?.value == appID })?.instance?.value
+            if let instance {
+                pendingQuitApps[instance] = appID
+                StageDiagnostics.record(.client, .quitRequest)
+                if !sendRemoteCommand(["command": "quit", "instance": instance]) {
+                    pendingQuitApps.removeValue(forKey: instance)
+                    proxies.removeValue(forKey: appID)?.proxy.stop()
+                }
+            } else {
+                proxies.removeValue(forKey: appID)?.proxy.stop()
+            }
+            return
+        }
         if message.kind == .dropFiles, let drop = message.fileDrop {
             guard !reconnecting else { return }
             if message.id == 0 {
@@ -1437,7 +1473,7 @@ final class CoreSession: ObservableObject {
                 return
             }
             guard RemoteAppClose.shouldAsk(otherWindows: remoteWindows.contains(where: {
-                $0.key != message.id && $0.value == appID
+                $0.key != message.id && $0.value == appID && windowSurfaces[$0.key]?.parent == nil
             })) else {
                 detachProxy(message.id)
                 return
@@ -1474,6 +1510,7 @@ final class CoreSession: ObservableObject {
         stopRemoteAudio()
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         launchingProxyApps.removeAll()
+        pendingQuitApps.removeAll()
         #endif
         remoteInputPaused = false
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
@@ -2001,6 +2038,7 @@ final class CoreSession: ObservableObject {
             stopRemoteAudio()
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             launchingProxyApps.removeAll()
+            pendingQuitApps.removeAll()
             #endif
             remoteInputPaused = false
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL

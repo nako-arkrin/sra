@@ -603,13 +603,61 @@ final class MacHostBackend {
            owned.peer == request.peer, owned.app == request.app,
            let process = NSRunningApplication(processIdentifier: owned.identity.pid),
            Self.matchesQuitTarget(owned.identity, current: LaunchIdentity(process)) {
-            return process.terminate()
+            return terminateProcessReliably(process)
         }
-        guard let surface = windows.values.first(where: { $0.instance == request.instance && $0.app.id == request.app }),
-              let process = NSRunningApplication(processIdentifier: surface.pid),
-              let launchDate = process.launchDate,
-              launchDate == processes[surface.pid]?.launchDate else { return false }
-        return process.terminate()
+        if let surface = windows.values.first(where: { $0.instance == request.instance && $0.app.id == request.app }),
+           let process = NSRunningApplication(processIdentifier: surface.pid),
+           let launchDate = process.launchDate,
+           launchDate == processes[surface.pid]?.launchDate {
+            return terminateProcessReliably(process)
+        }
+        // Fallback for windowless apps (e.g. Preview or an app whose windows were already closed)
+        // that are still tracked in `processes` under this instance ID.
+        if let expectedURL = catalogApp(id: request.app)?.url,
+           let entry = processes.first(where: { $0.value.id == request.instance }),
+           let process = NSRunningApplication(processIdentifier: entry.key),
+           process.launchDate == entry.value.launchDate,
+           process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == expectedURL {
+            return terminateProcessReliably(process)
+        }
+        return false
+    }
+
+    private func terminateProcessReliably(_ process: NSRunningApplication) -> Bool {
+        let pid = process.processIdentifier
+        let identity = LaunchIdentity(process)
+        let beforeWindows = Self.onScreenWindowIDs(for: pid)
+        var requested = process.terminate()
+        if !requested && !process.isTerminated {
+            requested = process.forceTerminate()
+        }
+        if let identity, !process.isTerminated {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1_200))
+                guard let current = NSRunningApplication(processIdentifier: pid),
+                      !current.isTerminated,
+                      Self.matchesQuitTarget(identity, current: LaunchIdentity(current)) else { return }
+                // Only force-terminate if the app did NOT pop up a new save/confirmation sheet or dialog.
+                let afterWindows = Self.onScreenWindowIDs(for: pid)
+                if afterWindows.isSubset(of: beforeWindows) {
+                    _ = current.forceTerminate()
+                }
+            }
+        }
+        return requested || process.isTerminated
+    }
+
+    private static func onScreenWindowIDs(for pid: pid_t) -> Set<CGWindowID> {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var ids: Set<CGWindowID> = []
+        for entry in list {
+            guard let owner = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, owner == pid,
+                  let wid = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
+            ids.insert(wid)
+        }
+        return ids
     }
 
     private static func pidsWithVisibleLayer0Windows(_ pids: Set<pid_t>) -> Set<pid_t> {
