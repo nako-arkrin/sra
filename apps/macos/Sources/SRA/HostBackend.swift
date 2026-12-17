@@ -842,9 +842,10 @@ final class MacHostBackend {
         adoptedWindows = adoptedWindows.filter { activeNativeIDs.contains($0.key) }
         // Stream floating popovers / menus / sheets of already-shared layer-0 windows as independent child streams
         // so `includeChildWindows = false` removes macOS's system sharing pill while keeping popovers interactive.
+        let maxPopoverLayer = min(400, Int(CGWindowLevelForKey(.draggingWindow)))
         let parentsByPID = Dictionary(grouping: next.values, by: \.pid)
         for window in content.windows {
-            guard window.windowLayer > 0, window.windowLayer <= 105, window.isOnScreen,
+            guard window.windowLayer > 0, window.windowLayer < maxPopoverLayer, window.isOnScreen,
                   let owner = window.owningApplication,
                   let parents = parentsByPID[owner.processID], !parents.isEmpty else { continue }
             let rect = window.frame
@@ -930,7 +931,9 @@ final class MacHostBackend {
             captureExcludedIDs.removeValue(forKey: id)
             return Data()
         }
-        let isFloating = surface.window.windowLayer > 0
+        // Keep opaque backing for native NSMenu popovers (windowLayer >= 100) so CABackdropLayer does not
+        // render transparent black; keep transparent only for custom app popovers (0 < windowLayer < 100).
+        let isCustomPopover = surface.window.windowLayer > 0 && surface.window.windowLayer < 100
         let useZeroCopyVideo = request.allowVideo && surface.window.windowLayer == 0 && VideoToolboxCodec.isAvailable
         let liveFrame = Self.liveWindowBounds(windowID: surface.window.windowID) ?? surface.window.frame
         let filter: SCContentFilter
@@ -969,14 +972,14 @@ final class MacHostBackend {
             captureDisplayIDs.updateValue(nil, forKey: id)
         }
         let size = WindowCaptureSize(filter: filter, fallbackFrame: liveFrame, sourceRect: sourceRect,
-                                     opaque: !isFloating, useVideo: useZeroCopyVideo)
+                                     opaque: !isCustomPopover, useVideo: useZeroCopyVideo)
         let codec = self.videoCodec
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {
             ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useZeroCopyVideo ? codec : nil)
         }, screenshot: {
             do {
                 let screenshotSize = WindowCaptureSize(width: size.width, height: size.height,
-                                                       sourceRect: sourceRect, opaque: !isFloating, useVideo: false)
+                                                       sourceRect: sourceRect, opaque: !isCustomPopover, useVideo: false)
                 let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: screenshotSize.configuration())
                 let data = await Task.detached { Self.encode(image) }.value
                 if data == nil { self.reportScreenshotFailure(window: id, reason: .rgba_conversion) }
@@ -1134,6 +1137,14 @@ final class MacHostBackend {
 
     private func focusSurface(_ surface: Surface, target: AXUIElement, in app: AXUIElement,
                               process: NSRunningApplication) async -> Bool {
+        if surface.window.windowLayer == 0 && hasOpenFloatingChild(pid: surface.pid) {
+            // Never raise a layer-0 main window while a floating popover/menu of the same app is open,
+            // otherwise kAXRaiseAction dismisses the popover before the click lands.
+            if !process.isActive {
+                Self.activateProcess(surface.pid, windowID: surface.window.windowID)
+            }
+            return true
+        }
         return await Self.raiseAndConfirmFocusAsync(shouldAbort: {
             self.stopped || HostLocalInput.isActive()
         }, raise: {

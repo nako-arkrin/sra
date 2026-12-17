@@ -333,7 +333,7 @@ enum RemoteProxyHelper {
                         parentWindow.window?.addChildWindow(childNSWindow, ordered: .above)
                     }
                     window.showWindow(nil)
-                    window.window?.makeKeyAndOrderFront(nil)
+                    window.window?.orderFront(nil)
                 } else {
                     window.showWindow(nil)
                     window.window?.makeKeyAndOrderFront(nil)

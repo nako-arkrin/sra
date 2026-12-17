@@ -155,7 +155,7 @@ struct RemoteSurface: Codable, Identifiable {
 }
 
 private final class FloatingPopoverWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
+    override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
@@ -259,9 +259,12 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if isChild {
             window.level = .floating
             window.hasShadow = true
+            window.hidesOnDeactivate = true
             window.isOpaque = false
             window.backgroundColor = .clear
             canvas.layer?.backgroundColor = NSColor.clear.cgColor
+            canvas.layer?.cornerRadius = 10
+            canvas.layer?.masksToBounds = true
         } else {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
@@ -462,10 +465,21 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let height = CGFloat(childBounds.height) * scaleY
         let dx = CGFloat(childX - parentX) * scaleX
         let dy = CGFloat(childY - parentY) * scaleY
-        // Convert Host top-left Y offset to AppKit bottom-left Y coordinate
-        let x = parentFrame.minX + dx
-        let y = parentFrame.maxY - dy - height
-        window.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        // Convert Host top-left Y offset to AppKit bottom-left Y coordinate and clamp inside visible screen bounds.
+        let rawX = parentFrame.minX + dx
+        let rawY = parentFrame.maxY - dy - height
+        let anchorCenter = NSPoint(x: parentFrame.midX, y: parentFrame.midY)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorCenter) })
+            ?? parentWindow.screen ?? window.screen ?? NSScreen.main
+        if let visible = screen?.visibleFrame {
+            let clampedW = min(width, max(50, visible.width - 12))
+            let clampedH = min(height, max(22, visible.height - 12))
+            let clampedX = min(max(rawX, visible.minX + 6), max(visible.minX + 6, visible.maxX - clampedW - 6))
+            let clampedY = min(max(rawY, visible.minY + 6), max(visible.minY + 6, visible.maxY - clampedH - 6))
+            window.setFrame(NSRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH), display: true)
+        } else {
+            window.setFrame(NSRect(x: rawX, y: rawY, width: width, height: height), display: true)
+        }
     }
 
     func updateContext(_ context: RemoteWindowContext) {
