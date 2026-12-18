@@ -240,6 +240,14 @@ final class CoreSession: ObservableObject {
     private var publishedTrustSnapshot: Data?
     private var addresses: [String: String] = [:]
     @Published private(set) var preferredHostPort: UInt16?
+    @Published private(set) var cloudflareSignaling: CloudflareSignalingConfiguration?
+    @Published private(set) var hostSignalingState: CloudflareSignalingState = .off
+    @Published private(set) var holePunchPeerEndpoint: String?
+    private var hostSignalingDaemon: CloudflareHostSignalingDaemon?
+    private var cloudflarePresenceHosts: [String: CloudflareHostPresence] = [:]
+    private var cloudflarePresenceTask: Task<Void, Never>?
+    private var pendingSignalingBridge: SignalingUDPBridge?
+    private var activeSignalingBridge: SignalingUDPBridge?
     @Published private(set) var tailscalePath: TailscalePath?
     private var tailscalePeerIP: String?
     private var tailscaleProbeTask: Task<Void, Never>?
@@ -302,6 +310,9 @@ final class CoreSession: ObservableObject {
         self.localTailscaleIPv4 = localTailscaleIPv4
         let relaySettings = defaults.dictionary(forKey: "crossNetworkRelay") as? [String: String]
         relay = RelayConfiguration(address: relaySettings?["address"] ?? "", id: relaySettings?["id"] ?? "")
+        let signalingSettings = defaults.dictionary(forKey: "cloudflareSignaling") as? [String: String]
+        cloudflareSignaling = CloudflareSignalingConfiguration(urlString: signalingSettings?["url"] ?? "",
+                                                               token: signalingSettings?["token"])
         let savedPort = defaults.integer(forKey: "preferredHostUDPPort")
         preferredHostPort = savedPort > 0 ? UInt16(exactly: savedPort) : nil
         directAddresses = defaults.dictionary(forKey: "crossNetworkDirectAddresses") as? [String: String] ?? [:]
@@ -546,6 +557,7 @@ final class CoreSession: ObservableObject {
 
     private func stopHost(_ handle: OpaquePointer) {
         presenceSharing.stop()
+        stopHostSignalingDaemon()
         if let token = prompt?.hostToken { _ = sra_pair_approve(handle, token, false) }
         for token in promptQueue.compactMap(\.hostToken) { _ = sra_pair_approve(handle, token, false) }
         promptQueue.removeAll { $0.host }
@@ -628,6 +640,68 @@ final class CoreSession: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func applyCloudflareSignaling(_ configuration: CloudflareSignalingConfiguration?) -> Bool {
+        guard configuration != cloudflareSignaling else { return true }
+        cloudflareSignaling = configuration
+        if let configuration {
+            var dict = ["url": configuration.urlString]
+            if let token = configuration.token { dict["token"] = token }
+            defaults.set(dict, forKey: "cloudflareSignaling")
+        } else {
+            defaults.removeObject(forKey: "cloudflareSignaling")
+            cloudflarePresenceTask?.cancel()
+            cloudflarePresenceTask = nil
+            cloudflarePresenceHosts = [:]
+            publishDiscoveredHosts()
+        }
+        syncHostSignalingDaemon()
+        if configuration != nil, role?.connects == true {
+            refreshCloudflarePresence()
+        }
+        return true
+    }
+
+    private func syncHostSignalingDaemon() {
+        hostSignalingDaemon?.stop()
+        hostSignalingDaemon = nil
+        guard hosting, let port = hostPort, let config = cloudflareSignaling,
+              let seed = trust?.seed, let identity = SignalingIdentity(seed: seed) else {
+            hostSignalingState = .off
+            return
+        }
+        hostSignalingState = .connecting
+        let currentGeneration = generation
+        hostSignalingDaemon = CloudflareHostSignalingDaemon(
+            config: config,
+            identity: identity,
+            hostName: name,
+            hostQuicPort: port
+        ) { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == currentGeneration,
+                      self.hosting, self.cloudflareSignaling == config else { return }
+                self.hostSignalingState = state
+            }
+        }
+    }
+
+    private func stopHostSignalingDaemon() {
+        hostSignalingDaemon?.stop()
+        hostSignalingDaemon = nil
+        hostSignalingState = .off
+    }
+
+    private func closeSignalingBridges(includeActive: Bool = true) {
+        pendingSignalingBridge?.close()
+        pendingSignalingBridge = nil
+        if includeActive {
+            activeSignalingBridge?.close()
+            activeSignalingBridge = nil
+            holePunchPeerEndpoint = nil
+        }
+    }
+
     private func configureRelay(_ configuration: RelayConfiguration?, on handle: OpaquePointer) -> Bool {
         if let configuration { return sra_set_relay(handle, configuration.address, configuration.id) == 0 }
         return sra_set_relay(handle, nil, nil) == 0
@@ -654,6 +728,7 @@ final class CoreSession: ObservableObject {
         if resolveTask != nil {
             resolveTask?.cancel()
             resolveTask = nil
+            closeSignalingBridges(includeActive: false)
             if connected == nil {
                 connecting = nil
                 connectStarted = nil
@@ -1639,6 +1714,7 @@ final class CoreSession: ObservableObject {
     }
 
     func hasManualRoute(to peer: String, allowsLocalNetwork: Bool = true) -> Bool {
+        if cloudflareSignaling != nil { return true }
         if let saved = directAddresses[peer], NetworkAddresses.directEndpoint(saved) != nil,
            NetworkAddresses.numericEndpoint(saved) == nil {
             return true
@@ -1659,6 +1735,7 @@ final class CoreSession: ObservableObject {
     func refreshConnection(to device: RemoteDevice, allowsLocalNetwork: Bool = true) {
         guard canRefreshConnection(to: device.id, allowsLocalNetwork: allowsLocalNetwork) else { return }
         refreshTailscalePresence()
+        refreshCloudflarePresence()
         if connected == device.id {
             requestCatalog()
         } else if let refresh = presenceRefresh {
@@ -1720,7 +1797,7 @@ final class CoreSession: ObservableObject {
               !disconnecting, !reconnecting, catalogRequests[peer] == nil,
               sra_peer_is_trusted_for(handle, peer, false) else { return false }
         let normalizedDirect = directAddress.flatMap(NetworkAddresses.directEndpoint)
-        if normalizedDirect != nil { return true }
+        if normalizedDirect != nil || cloudflareSignaling != nil { return true }
         let routes = networkAddresses(for: peer, manual: true, trustedOnly: true, directAddress: nil,
                                       reauthorize: true)
         return routes.hasPath(relay: relay)
@@ -1736,13 +1813,18 @@ final class CoreSession: ObservableObject {
                                   tailscaleAvailable: Bool? = nil,
                                   reauthorize: Bool = false, allowsLocalNetwork: Bool = true) -> NetworkAddresses {
         let rawDirect = directAddress ?? directAddresses[peer]
-        let directList: [String]
+        var directList: [String]
         if let resolvedDirect {
             directList = resolvedDirect
         } else if let rawDirect, let numeric = NetworkAddresses.numericEndpoint(rawDirect) {
             directList = [numeric]
         } else {
             directList = []
+        }
+        if let cfIPv6 = cloudflarePresenceHosts[peer]?.ipv6 {
+            for ep in cfIPv6 where !directList.contains(ep) {
+                directList.append(ep)
+            }
         }
         let hasTailscale = { tailscaleAvailable ?? (self.localTailscaleIPv4() != nil) }
         let tailscale = hasTailscale()
@@ -1767,28 +1849,75 @@ final class CoreSession: ObservableObject {
                          tailscaleAvailable: Bool? = nil, requirePaired: Bool = false, reauthorize: Bool = false,
                          allowsLocalNetwork: Bool = true) {
         let candidateDirect = directAddress ?? directAddresses[device.id]
-        if let candidateDirect, NetworkAddresses.numericEndpoint(candidateDirect) == nil,
-           let normalizedHostname = NetworkAddresses.directEndpoint(candidateDirect),
+        let normalizedHostname: String?
+        if let candidateDirect, NetworkAddresses.numericEndpoint(candidateDirect) == nil {
+            normalizedHostname = NetworkAddresses.directEndpoint(candidateDirect)
+        } else {
+            normalizedHostname = nil
+        }
+        let signalingConfig = (addresses[device.id] == nil) ? cloudflareSignaling : nil
+        let signalingIdentity = (signalingConfig != nil) ? trust.flatMap { SignalingIdentity(seed: $0.seed) } : nil
+        if (normalizedHostname != nil || (signalingConfig != nil && signalingIdentity != nil)),
            handle != nil, role?.connects == true, device.id != deviceID,
            connecting == nil, connected == nil, !disconnecting, catalogRequests[device.id] == nil {
             let gen = generation
+            let numericDirect = candidateDirect.flatMap(NetworkAddresses.numericEndpoint)
             connecting = device.id
             connectStarted = .now
             resolveTask?.cancel()
+            closeSignalingBridges(includeActive: false)
             resolveTask = Task { [weak self] in
-                let resolved = await NetworkAddresses.resolveDirectEndpoints(normalizedHostname)
+                async let dnsResolved: [String] = {
+                    if let normalizedHostname {
+                        return await NetworkAddresses.resolveDirectEndpoints(normalizedHostname)
+                    }
+                    return numericDirect.map { [$0] } ?? []
+                }()
+                async let holePunch: CloudflareClientSignaling.NegotiationResult? = {
+                    if let signalingConfig, let signalingIdentity {
+                        return await CloudflareClientSignaling.negotiateHolePunch(
+                            config: signalingConfig,
+                            identity: signalingIdentity,
+                            hostID: device.id
+                        )
+                    }
+                    return nil
+                }()
+                let (resolvedDNS, punched) = await (dnsResolved, holePunch)
                 await MainActor.run {
                     guard let self, self.generation == gen, self.resolveTask != nil,
-                          !Task.isCancelled else { return }
+                          !Task.isCancelled else {
+                        punched?.bridge?.close()
+                        return
+                    }
                     self.resolveTask = nil
                     self.connecting = nil
                     self.connectStarted = nil
-                    if resolved.isEmpty, directAddress != nil, manual {
+                    self.pendingSignalingBridge?.close()
+                    self.pendingSignalingBridge = punched?.bridge
+
+                    var merged: [String] = []
+                    if let bridgeEndpoint = punched?.bridge?.localEndpoint {
+                        merged.append(bridgeEndpoint)
+                    }
+                    for ipv6 in punched?.directIPv6 ?? [] where !merged.contains(ipv6) {
+                        merged.append(ipv6)
+                    }
+                    for ep in resolvedDNS where !merged.contains(ep) {
+                        merged.append(ep)
+                    }
+
+                    if merged.isEmpty, normalizedHostname != nil, directAddress != nil, manual,
+                       signalingConfig == nil {
                         self.error = String(localized: "Could not resolve the direct host address.")
                         return
                     }
-                    self.startClientConnection(device, manual: manual, directAddress: directAddress.map { _ in normalizedHostname },
-                                               resolvedDirect: resolved, tailscaleAvailable: tailscaleAvailable,
+                    let effectiveDirectArg = normalizedHostname != nil
+                        ? directAddress.map { _ in normalizedHostname! }
+                        : directAddress
+                    self.startClientConnection(device, manual: manual, directAddress: effectiveDirectArg,
+                                               resolvedDirect: merged.isEmpty ? nil : Array(merged.prefix(4)),
+                                               tailscaleAvailable: tailscaleAvailable,
                                                requirePaired: requirePaired, reauthorize: reauthorize,
                                                allowsLocalNetwork: allowsLocalNetwork)
                 }
@@ -1812,6 +1941,7 @@ final class CoreSession: ObservableObject {
         guard let handle, role?.connects == true, device.id != deviceID,
               routes.hasPath(relay: relay), let json = routes.json,
               connecting == nil, connected == nil, !disconnecting, catalogRequests[device.id] == nil else {
+            closeSignalingBridges(includeActive: false)
             if manual {
                 StageDiagnostics.record(.client, .connectRejected, .blocked)
                 error = CoreError.failed.localizedDescription
@@ -1829,11 +1959,12 @@ final class CoreSession: ObservableObject {
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
             allowsPairing = !trustedOnly
-            let resolvedSet = Set(resolvedDirect ?? [])
+            let resolvedSet = Set((resolvedDirect ?? []).filter { $0 != pendingSignalingBridge?.localEndpoint })
             pendingDirectAddress = directAddress.map { ($0, routes.lan, reauthorize && routes.direct.count > 1, resolvedSet) }
             names[device.id] = device.name
             defaults.set(names, forKey: "pairedDeviceNames")
         } else {
+            closeSignalingBridges(includeActive: false)
             if result == SRA_ERR_NOT_PAIRED {
                 automaticHosts.forget(device.id)
                 tailscaleAddresses.forget(device.id)
@@ -1858,13 +1989,69 @@ final class CoreSession: ObservableObject {
     }
 
     private func publishDiscoveredHosts() {
-        let discovered = lanDevices.merging(presenceHosts.mapValues { RemoteDevice(id: $0.id, name: $0.name) }) {
+        let withTailscale = lanDevices.merging(presenceHosts.mapValues { RemoteDevice(id: $0.id, name: $0.name) }) {
             lan, _ in lan
         }
+        let discovered = withTailscale.merging(
+            cloudflarePresenceHosts.mapValues {
+                RemoteDevice(id: $0.hostID, name: $0.name.isEmpty ? displayName($0.hostID) : $0.name)
+            }
+        ) { existing, _ in existing }
         if Set(devices.map(\.id)) != Set(discovered.keys) {
             StageDiagnostics.record(.client, .discovered, count: discovered.count)
         }
         devices = discovered.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func refreshCloudflarePresence() {
+        guard cloudflarePresenceTask == nil else { return }
+        guard let config = cloudflareSignaling, role?.connects == true else {
+            if !cloudflarePresenceHosts.isEmpty {
+                cloudflarePresenceHosts = [:]
+                publishDiscoveredHosts()
+            }
+            return
+        }
+        let targets = paired.map(\.id)
+        guard !targets.isEmpty else {
+            if !cloudflarePresenceHosts.isEmpty {
+                cloudflarePresenceHosts = [:]
+                publishDiscoveredHosts()
+            }
+            return
+        }
+        let currentGeneration = generation
+        cloudflarePresenceTask = Task { [weak self] in
+            var online: [String: CloudflareHostPresence] = [:]
+            await withTaskGroup(of: CloudflareHostPresence?.self) { group in
+                for hostID in targets {
+                    group.addTask {
+                        await CloudflareClientSignaling.checkPresence(config: config, hostID: hostID)
+                    }
+                }
+                for await item in group {
+                    if let item { online[item.hostID] = item }
+                }
+            }
+            await MainActor.run {
+                guard let self, self.generation == currentGeneration else { return }
+                self.cloudflarePresenceTask = nil
+                guard self.cloudflareSignaling == config else { return }
+                var namesChanged = false
+                for item in online.values where !item.name.isEmpty && self.names[item.hostID] != item.name {
+                    self.names[item.hostID] = item.name
+                    namesChanged = true
+                }
+                if namesChanged {
+                    self.defaults.set(self.names, forKey: "pairedDeviceNames")
+                }
+                if self.cloudflarePresenceHosts != online {
+                    self.cloudflarePresenceHosts = online
+                    self.publishDiscoveredHosts()
+                    self.requestCatalog()
+                }
+            }
+        }
     }
 
     private func refreshTailscalePresence() {
@@ -1907,13 +2094,14 @@ final class CoreSession: ObservableObject {
         let nearbyIDs = Set(nearby.map(\.id))
         let remembered = paired.filter {
             !nearbyIDs.contains($0.id) && catalogRequests[$0.id] == nil
-                && networkAddresses(for: $0.id, manual: false, trustedOnly: true,
-                                    tailscaleAvailable: tailscaleAvailable).hasPath(relay: nil)
+                && (cloudflareSignaling != nil || networkAddresses(for: $0.id, manual: false, trustedOnly: true,
+                                                                   tailscaleAvailable: tailscaleAvailable).hasPath(relay: nil))
         }
         if let known = automaticHosts.nextHost(in: nearby, trusted: trust?.trustedIDs(for: .outbound) ?? [],
                                                remembered: remembered,
                                                preferred: lastDisconnectedHost.flatMap {
                                                    let knownEndpoint = lastEndpoints[$0] != nil
+                                                       || cloudflareSignaling != nil
                                                        || (tailscaleAvailable && tailscaleAddresses.endpoints[$0] != nil)
                                                    return knownEndpoint ? $0 : nil
                                                }) {
@@ -1935,6 +2123,7 @@ final class CoreSession: ObservableObject {
             hostPort = (payload["port"] as? NSNumber)?.uint16Value
             if let hostPort { defaults.set(Int(hostPort), forKey: "lastHostUDPPort") }
             syncTailscalePresenceResponder()
+            syncHostSignalingDaemon()
         case "host_peer":
             guard let peer = payload["peer"] as? String, let connected = payload["connected"] as? Bool else { return }
             StageDiagnostics.record(.host, connected ? .peerConnected : .peerDisconnected)
@@ -1954,6 +2143,7 @@ final class CoreSession: ObservableObject {
             addresses = found.mapValues(\.1)
             found = [:]
             refreshTailscalePresence()
+            refreshCloudflarePresence()
             publishDiscoveredHosts()
             for peer in library.availablePeers where addresses[peer] == nil && peer != connected {
                 library.markUnavailable(peer)
@@ -2008,13 +2198,33 @@ final class CoreSession: ObservableObject {
             }
             #endif
             connected = connecting ?? connected
-            let route = (payload["path"] as? String).flatMap(ConnectionRoute.init(rawValue:))
+            let endpoint = payload["endpoint"] as? String
+            var route = (payload["path"] as? String).flatMap(ConnectionRoute.init(rawValue:))
+            if let pendingBridge = pendingSignalingBridge {
+                if endpoint == pendingBridge.localEndpoint {
+                    activeSignalingBridge?.close()
+                    activeSignalingBridge = pendingBridge
+                    pendingSignalingBridge = nil
+                    holePunchPeerEndpoint = pendingBridge.remoteEndpoint
+                    route = .holePunch
+                } else {
+                    pendingBridge.close()
+                    pendingSignalingBridge = nil
+                    activeSignalingBridge?.close()
+                    activeSignalingBridge = nil
+                    holePunchPeerEndpoint = nil
+                }
+            } else {
+                activeSignalingBridge?.close()
+                activeSignalingBridge = nil
+                holePunchPeerEndpoint = nil
+            }
             StageDiagnostics.record(.client, .connected, .init(sanitizing: route?.rawValue),
                                     count: payload["reconnect_attempts"] as? Int, elapsedMs: payload["elapsed_ms"] as? Int)
             StageDiagnostics.record(.client, .handshake, resumed ? .resumed : .fresh)
             connectionRoute = route
             if route == .tailscale,
-               let endpoint = payload["endpoint"] as? String,
+               let endpoint,
                let ip = endpoint.split(separator: ":").first.map(String.init),
                Tailscale.isIPv4(ip) {
                 probeTailscalePath(peerIP: ip)
@@ -2022,7 +2232,6 @@ final class CoreSession: ObservableObject {
                 clearTailscaleProbe()
             }
             if let connected {
-                let endpoint = payload["endpoint"] as? String
                 if route?.remembersEndpoint == true {
                     rememberEndpoint(payload, for: connected)
                 }
@@ -2148,8 +2357,10 @@ final class CoreSession: ObservableObject {
             connected = nil
             connectionRoute = nil
             clearTailscaleProbe()
+            closeSignalingBridges()
             reconnecting = true
             refreshTailscalePresence()
+            refreshCloudflarePresence()
         case "reconnect_attempt":
             StageDiagnostics.record(.client, .reconnectAttempt, count: payload["count"] as? Int)
         case "disconnected":
@@ -2168,6 +2379,7 @@ final class CoreSession: ObservableObject {
             connected = nil
             connectionRoute = nil
             clearTailscaleProbe()
+            closeSignalingBridges()
             resetConnectionAttempt()
         case "error":
             let code = payload["code"] as? Int32
@@ -2215,6 +2427,7 @@ final class CoreSession: ObservableObject {
                 }
             }
             disconnecting = false
+            closeSignalingBridges(includeActive: false)
             resetConnectionAttempt()
         default:
             break
@@ -2282,8 +2495,13 @@ final class CoreSession: ObservableObject {
             self.screenObserver = nil
         }
         presenceSharing.stop()
+        stopHostSignalingDaemon()
+        closeSignalingBridges()
         clearTailscaleProbe()
         setClipboardAllowed(false)
+        cloudflarePresenceTask?.cancel()
+        cloudflarePresenceTask = nil
+        cloudflarePresenceHosts = [:]
         presenceRefresh?.cancel()
         presenceRefresh = nil
         refreshingPeer = nil

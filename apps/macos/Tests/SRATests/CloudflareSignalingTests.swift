@@ -1,0 +1,162 @@
+import CryptoKit
+import Darwin
+import Foundation
+import XCTest
+@testable import SRA
+
+final class CloudflareSignalingTests: XCTestCase {
+    func testConfigurationNormalizesHTTPSAndLoopbackHTTPAndRejectsInsecureURLs() {
+        let https = CloudflareSignalingConfiguration(urlString: "  https://signal.example.com///  ", token: " secret-token ")
+        XCTAssertNotNil(https)
+        XCTAssertEqual(https?.urlString, "https://signal.example.com")
+        XCTAssertEqual(https?.token, "secret-token")
+        XCTAssertEqual(https?.httpURL(path: "/v1/presence/abc")?.absoluteString, "https://signal.example.com/v1/presence/abc")
+        XCTAssertEqual(https?.webSocketURL(path: "/v1/host/abc")?.absoluteString, "wss://signal.example.com/v1/host/abc")
+
+        let local = CloudflareSignalingConfiguration(urlString: "http://localhost:8787/", token: "   ")
+        XCTAssertNotNil(local)
+        XCTAssertNil(local?.token)
+        XCTAssertEqual(local?.webSocketURL(path: "/v1/host/abc")?.absoluteString, "ws://localhost:8787/v1/host/abc")
+
+        XCTAssertNil(CloudflareSignalingConfiguration(urlString: "http://signal.example.com"))
+        XCTAssertNil(CloudflareSignalingConfiguration(urlString: "wss://signal.example.com"))
+        XCTAssertNil(CloudflareSignalingConfiguration(urlString: "https://signal.example.com?foo=1"))
+        XCTAssertNil(CloudflareSignalingConfiguration(urlString: ""))
+    }
+
+    func testSignalingIdentityDerivesDeviceIDAndValidEd25519Signature() throws {
+        let seed = Data((0..<32).map { UInt8($0 + 7) })
+        let identity = try XCTUnwrap(SignalingIdentity(seed: seed))
+        let expectedKey = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
+        let expectedDeviceID = SHA256.hash(data: expectedKey.publicKey.rawRepresentation)
+            .map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(identity.deviceID, expectedDeviceID)
+        XCTAssertEqual(identity.pubkeyHex.count, 64)
+
+        let hostID = String(repeating: "a", count: 64)
+        let url = try XCTUnwrap(URL(string: "https://signal.example.com/v1/client/\(hostID)"))
+        let req = try XCTUnwrap(identity.signedRequest(url: url, role: "client", hostID: hostID,
+                                                       token: "tok123", nowMs: 1_776_000_000_000))
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer tok123")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-SRA-Pubkey"), identity.pubkeyHex)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-SRA-Timestamp"), "1776000000000")
+
+        let sigHex = try XCTUnwrap(req.value(forHTTPHeaderField: "X-SRA-Signature"))
+        var sigBytes = Data()
+        var idx = sigHex.startIndex
+        while idx < sigHex.endIndex {
+            let next = sigHex.index(idx, offsetBy: 2)
+            sigBytes.append(try XCTUnwrap(UInt8(sigHex[idx..<next], radix: 16)))
+            idx = next
+        }
+        let payload = Data("sra-signal-v1|client|\(hostID)|1776000000000".utf8)
+        XCTAssertTrue(expectedKey.publicKey.isValidSignature(sigBytes, for: payload))
+    }
+
+    func testSTUNMappedEndpointDecodesXorMappedIPv4AndPort() {
+        let port: UInt16 = 54321
+        let xorPort = port ^ 0x2112
+        let response: [UInt8] = [
+            0x01, 0x01, 0x00, 0x0c,
+            0x21, 0x12, 0xa4, 0x42,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+            0x00, 0x20, 0x00, 0x08,
+            0x00, 0x01, UInt8(xorPort >> 8), UInt8(xorPort & 0xff),
+            198 ^ 0x21, 51 ^ 0x12, 100 ^ 0xa4, 77 ^ 0x42,
+        ]
+        XCTAssertEqual(SignalingUDPPunch.parseSTUNMappedEndpoint(response[...]), "198.51.100.77:54321")
+    }
+
+    func testDirectCandidatesCapAtFourForRustBindingsLimit() {
+        let addresses = NetworkAddresses(
+            lan: "192.168.1.10:4242",
+            direct: ["127.0.0.1:50001", "[2001:db8::1]:4242", "203.0.113.10:4242", "198.51.100.99:4242"],
+            tailscale: "100.64.0.5:4242",
+            remembered: "198.51.100.20:4242"
+        )
+        XCTAssertEqual(addresses.direct.count, 4)
+        XCTAssertEqual(addresses.direct, [
+            "198.51.100.20:4242",
+            "127.0.0.1:50001",
+            "[2001:db8::1]:4242",
+            "203.0.113.10:4242",
+        ])
+    }
+
+    func testSimultaneousUDPHolePunchAndBidirectionalLoopbackBridge() async throws {
+        let (clientPunchFD, clientPunchPort) = try XCTUnwrap(SignalingUDPPunch.bindUDPSocketIPv4(loopbackOnly: true))
+        let (hostPunchFD, hostPunchPort) = try XCTUnwrap(SignalingUDPPunch.bindUDPSocketIPv4(loopbackOnly: true))
+        let (mockHostQuicFD, mockHostQuicPort) = try XCTUnwrap(SignalingUDPPunch.bindUDPSocketIPv4(loopbackOnly: true))
+        let (mockClientQuicFD, _) = try XCTUnwrap(SignalingUDPPunch.bindUDPSocketIPv4(loopbackOnly: true))
+        defer {
+            Darwin.close(mockHostQuicFD)
+            Darwin.close(mockClientQuicFD)
+        }
+
+        let token = try XCTUnwrap(SignalingUDPPunch.decodeHexToken("0123456789abcdef0123456789abcdef"))
+        let clientEndpoint = "127.0.0.1:\(clientPunchPort)"
+        let hostEndpoint = "127.0.0.1:\(hostPunchPort)"
+
+        async let clientTask = Task.detached {
+            SignalingUDPPunch.punchHole(on: clientPunchFD, peerCandidates: [hostEndpoint], token: token, timeoutMs: 1_500)
+        }.value
+        async let hostTask = Task.detached {
+            SignalingUDPPunch.punchHole(on: hostPunchFD, peerCandidates: [clientEndpoint], token: token, timeoutMs: 1_500)
+        }.value
+
+        let (clientOutcomeOpt, hostOutcomeOpt) = await (clientTask, hostTask)
+        let clientOutcome = try XCTUnwrap(clientOutcomeOpt)
+        let hostOutcome = try XCTUnwrap(hostOutcomeOpt)
+        XCTAssertEqual(clientOutcome.peerEndpoint, hostEndpoint)
+        XCTAssertEqual(hostOutcome.peerEndpoint, clientEndpoint)
+
+        let clientBridge = try XCTUnwrap(SignalingUDPBridge(punchedFD: clientPunchFD, outcome: clientOutcome, hostQuicPort: nil))
+        let hostBridge = try XCTUnwrap(SignalingUDPBridge(punchedFD: hostPunchFD, outcome: hostOutcome, hostQuicPort: mockHostQuicPort))
+        defer {
+            clientBridge.close()
+            hostBridge.close()
+        }
+
+        var bridgeAddr = try XCTUnwrap(SignalingUDPPunch.parseIPv4SockAddr(clientBridge.localEndpoint))
+        let pingPayload = Data("quic-client-hello-over-punched-udp".utf8)
+        let sentToBridge = pingPayload.withUnsafeBytes { raw in
+            withUnsafePointer(to: &bridgeAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(mockClientQuicFD, raw.baseAddress, raw.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        XCTAssertEqual(sentToBridge, pingPayload.count)
+
+        var hostPfd = pollfd(fd: mockHostQuicFD, events: Int16(POLLIN), revents: 0)
+        XCTAssertGreaterThan(Darwin.poll(&hostPfd, 1, 1_000), 0)
+        var recvBuf = [UInt8](repeating: 0, count: 256)
+        var hostSender = sockaddr_in()
+        var hostSenderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let hostRead = recvBuf.withUnsafeMutableBytes { raw in
+            withUnsafeMutablePointer(to: &hostSender) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    recvfrom(mockHostQuicFD, raw.baseAddress, raw.count, 0, $0, &hostSenderLen)
+                }
+            }
+        }
+        XCTAssertEqual(Data(recvBuf.prefix(max(0, hostRead))), pingPayload)
+
+        let pongPayload = Data("quic-server-hello-back-over-punched-udp".utf8)
+        let sentReply = pongPayload.withUnsafeBytes { raw in
+            withUnsafePointer(to: &hostSender) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(mockHostQuicFD, raw.baseAddress, raw.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        XCTAssertEqual(sentReply, pongPayload.count)
+
+        var clientPfd = pollfd(fd: mockClientQuicFD, events: Int16(POLLIN), revents: 0)
+        XCTAssertGreaterThan(Darwin.poll(&clientPfd, 1, 1_000), 0)
+        let clientRead = recvBuf.withUnsafeMutableBytes { raw in
+            recvfrom(mockClientQuicFD, raw.baseAddress, raw.count, 0, nil, nil)
+        }
+        XCTAssertEqual(Data(recvBuf.prefix(max(0, clientRead))), pongPayload)
+    }
+}

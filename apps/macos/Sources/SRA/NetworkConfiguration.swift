@@ -39,7 +39,8 @@ struct NetworkAddresses: Encodable {
          remembered: String? = nil, allowsLocalNetwork: Bool = true) {
         self.lan = allowsLocalNetwork ? lan : nil
         let candidates = (remembered.map { [$0] } ?? []) + (allowsFallback ? direct.filter { $0 != remembered } : [])
-        self.direct = allowsLocalNetwork ? candidates : candidates.filter { !Self.isPrivateEndpoint($0) }
+        let filtered = allowsLocalNetwork ? candidates : candidates.filter { !Self.isPrivateEndpoint($0) }
+        self.direct = Array(filtered.prefix(4))
         self.tailscale = tailscale
         self.discoveredTailscale = discoveredTailscale == tailscale ? nil : discoveredTailscale
         self.allowsFallback = allowsFallback

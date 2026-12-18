@@ -28,6 +28,8 @@ struct NetworkSettings: View {
     let role: DeviceRole
     @State private var address = ""
     @State private var relayID = ""
+    @State private var signalingURL = ""
+    @State private var signalingToken = ""
     @State private var portText = ""
     @State private var publicIPv6: [String] = []
     @State private var publicIPv4: String?
@@ -36,6 +38,9 @@ struct NetworkSettings: View {
     @State private var showError = false
 
     private var configuration: RelayConfiguration? { RelayConfiguration(address: address, id: relayID) }
+    private var signalingConfig: CloudflareSignalingConfiguration? {
+        CloudflareSignalingConfiguration(urlString: signalingURL, token: signalingToken)
+    }
     private var parsedPort: UInt16?? {
         let trimmed = portText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "0" { return .some(nil) }
@@ -55,6 +60,11 @@ struct NetworkSettings: View {
                     if let route = core.connectionRoute {
                         HStack(spacing: 6) {
                             Label(route.title, systemImage: route.icon)
+                            if route == .holePunch, let peerEndpoint = core.holePunchPeerEndpoint {
+                                Text("Direct · \(peerEndpoint)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.green)
+                            }
                             if route == .tailscale, let path = core.tailscalePath {
                                 switch path {
                                 case .probing:
@@ -168,6 +178,51 @@ struct NetworkSettings: View {
                 }
             }
 
+            Section("Cloudflare Hole-Punch Signaling") {
+                LabeledContent("Signaling Status") {
+                    if role.hosts {
+                        switch core.hostSignalingState {
+                        case .off:
+                            Text(core.cloudflareSignaling == nil ? "Not Configured" : "Idle")
+                                .foregroundStyle(.secondary)
+                        case .connecting:
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("Connecting…").foregroundStyle(.secondary)
+                            }
+                        case .connected:
+                            Text("Connected").foregroundStyle(.green)
+                        case .failed(let message):
+                            Text(message).foregroundStyle(.orange)
+                        }
+                    } else {
+                        Text(core.cloudflareSignaling == nil ? "Not Configured" : "Ready")
+                            .foregroundStyle(core.cloudflareSignaling == nil ? Color.secondary : Color.green)
+                    }
+                }
+                TextField("Worker URL", text: $signalingURL, prompt: Text(verbatim: "https://signal.example.com"))
+                SecureField("Access Token (Optional)", text: $signalingToken, prompt: Text("Leave blank if unset"))
+                Text("Coordinates serverless WebSocket NAT hole punching (Cloudflare Workers + Durable Objects) alongside Tailscale. Zero media traffic passes through Cloudflare.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    if core.cloudflareSignaling != nil {
+                        Button("Remove Signaling", role: .destructive) {
+                            core.applyCloudflareSignaling(nil)
+                            loadConfiguration()
+                        }
+                    }
+                    Spacer()
+                    Button("Save Signaling") {
+                        if let signalingConfig {
+                            core.applyCloudflareSignaling(signalingConfig)
+                            loadConfiguration()
+                        }
+                    }
+                    .disabled(signalingConfig == nil || signalingConfig == core.cloudflareSignaling)
+                }
+            }
+
             Section {
                 DisclosureGroup("Self-Hosted Relay (Optional)", isExpanded: $showRelay) {
                     LabeledContent("Relay Configuration") { Text(core.relay == nil ? "Not Configured" : "Saved") }
@@ -230,6 +285,8 @@ struct NetworkSettings: View {
     private func loadConfiguration() {
         address = core.relay?.address ?? ""
         relayID = core.relay?.id ?? ""
+        signalingURL = core.cloudflareSignaling?.urlString ?? ""
+        signalingToken = core.cloudflareSignaling?.token ?? ""
         portText = core.preferredHostPort.map(String.init) ?? ""
     }
 }
@@ -251,7 +308,7 @@ struct ManualMacConnection: View {
             return (endpoint != nil || addressIsBlank) && core.canPairAgain(to: reauthorize.id, directAddress: endpoint)
         }
         return peer != nil && peer != core.deviceID && core.connected == nil && core.connecting == nil
-            && !core.disconnecting && (endpoint != nil || (addressIsBlank && core.relay != nil))
+            && !core.disconnecting && (endpoint != nil || (addressIsBlank && (core.relay != nil || core.cloudflareSignaling != nil)))
     }
 
     var body: some View {
@@ -264,6 +321,8 @@ struct ManualMacConnection: View {
                     Group {
                         if reauthorize != nil {
                             Text("Enter the Host’s IPv4, [IPv6], or DDNS domain and UDP port, or leave blank to try a known route.")
+                        } else if core.cloudflareSignaling != nil {
+                            Text("Enter the Host’s Device ID. Leave Direct Address blank to hole-punch automatically via Cloudflare Signaling (or enter an IPv4, [IPv6], or DDNS address).")
                         } else {
                             Text("Find the device ID and UDP port on the Host in SRA › Settings › Network. Enter an IPv4, [IPv6], or DDNS domain with port.")
                         }
