@@ -129,6 +129,39 @@ struct NetworkSettings: View {
                             LabeledContent("Current UDP Port") {
                                 Text(String(port)).monospacedDigit()
                             }
+                            Toggle(
+                                "Auto Router Port Mapping (UPnP / NAT-PMP)",
+                                isOn: Binding(
+                                    get: { core.autoRouterPortMapping },
+                                    set: { core.setAutoRouterPortMapping($0) }
+                                )
+                            )
+                            LabeledContent("Router Port Mapping") {
+                                switch core.routerPortMappingState {
+                                case .idle:
+                                    Text("Off").foregroundStyle(.secondary)
+                                case .mapping:
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Mapping…").foregroundStyle(.secondary)
+                                    }
+                                case .mappedPublic(let endpoint, let proto):
+                                    HStack(spacing: 6) {
+                                        Text("\(endpoint) (\(proto))")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.green)
+                                            .textSelection(.enabled)
+                                        copyButton(endpoint)
+                                    }
+                                case .doubleNAT(let endpoint, let proto):
+                                    Text("Double NAT · \(endpoint) (\(proto))")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.orange)
+                                        .textSelection(.enabled)
+                                case .unavailable:
+                                    Text("Unavailable (UPnP / NAT-PMP Off)").foregroundStyle(.secondary)
+                                }
+                            }
                             ForEach(publicIPv6, id: \.self) { ip in
                                 let endpoint = "[\(ip)]:\(port)"
                                 LabeledContent(ip == publicIPv6.first ? "Public IPv6" : "") {

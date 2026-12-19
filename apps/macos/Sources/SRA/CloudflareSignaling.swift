@@ -551,7 +551,7 @@ final class SignalingUDPBridge: @unchecked Sendable {
 struct CloudflareHostPresence: Equatable, Sendable {
     let hostID: String
     let name: String
-    let ipv6: [String]
+    let directEndpoints: [String]
 }
 
 final class CloudflareHostSignalingDaemon: @unchecked Sendable {
@@ -562,20 +562,36 @@ final class CloudflareHostSignalingDaemon: @unchecked Sendable {
     private let onStateChange: @Sendable (CloudflareSignalingState) -> Void
     private let lock = NSLock()
     private var stopped = false
+    private var mappedPublicEndpoint: String?
     private var runTask: Task<Void, Never>?
     private var activeSocket: URLSessionWebSocketTask?
     private var bridges: [SignalingUDPBridge] = []
 
     init(config: CloudflareSignalingConfiguration, identity: SignalingIdentity,
          hostName: String, hostQuicPort: UInt16,
+         initialMappedEndpoint: String? = nil,
          onStateChange: @escaping @Sendable (CloudflareSignalingState) -> Void) {
         self.config = config
         self.identity = identity
         self.hostName = hostName
         self.hostQuicPort = hostQuicPort
+        self.mappedPublicEndpoint = initialMappedEndpoint.flatMap(NetworkAddresses.numericEndpoint)
         self.onStateChange = onStateChange
         self.runTask = Task.detached(priority: .utility) { [weak self] in
             await self?.runLoop()
+        }
+    }
+
+    func updateMappedPublicEndpoint(_ endpoint: String?) {
+        let normalized = endpoint.flatMap(NetworkAddresses.numericEndpoint)
+        let wsToNotify: URLSessionWebSocketTask? = lock.withLock {
+            guard !stopped, mappedPublicEndpoint != normalized else { return nil }
+            mappedPublicEndpoint = normalized
+            return activeSocket
+        }
+        guard let ws = wsToNotify, let announceText = buildAnnounceJSON() else { return }
+        Task.detached(priority: .utility) {
+            try? await ws.send(.string(announceText))
         }
     }
 
@@ -596,8 +612,31 @@ final class CloudflareHostSignalingDaemon: @unchecked Sendable {
 
     private var isStopped: Bool { lock.withLock { stopped } }
 
-    private func directIPv6Endpoints() -> [String] {
-        PublicAddressProbe.localGlobalIPv6Addresses().prefix(4).map { "[\($0)]:\(hostQuicPort)" }
+    private func directPublicEndpoints() -> [String] {
+        var out: [String] = []
+        if let mapped = lock.withLock({ mappedPublicEndpoint }) {
+            out.append(mapped)
+        }
+        for ip in PublicAddressProbe.localGlobalIPv6Addresses() {
+            let ep = "[\(ip)]:\(hostQuicPort)"
+            if !out.contains(ep) {
+                out.append(ep)
+            }
+            if out.count >= 4 { break }
+        }
+        return out
+    }
+
+    private func buildAnnounceJSON() -> String? {
+        let endpoints = directPublicEndpoints()
+        let announce: [String: Any] = [
+            "type": "announce",
+            "name": hostName,
+            "direct": endpoints,
+            "ipv6": endpoints,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: announce) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     private func runLoop() async {
@@ -634,13 +673,7 @@ final class CloudflareHostSignalingDaemon: @unchecked Sendable {
     }
 
     private func sendAnnounceAndServe(ws: URLSessionWebSocketTask) async -> Bool {
-        let announce: [String: Any] = [
-            "type": "announce",
-            "name": hostName,
-            "ipv6": directIPv6Endpoints(),
-        ]
-        guard let announceData = try? JSONSerialization.data(withJSONObject: announce),
-              let announceText = String(data: announceData, encoding: .utf8) else { return false }
+        guard let announceText = buildAnnounceJSON() else { return false }
         do {
             try await ws.send(.string(announceText))
         } catch {
@@ -690,7 +723,7 @@ final class CloudflareHostSignalingDaemon: @unchecked Sendable {
     private func handlePunchRequest(ws: URLSessionWebSocketTask, sessionID: String,
                                     tokenHex: String, token: Data, peerCandidates: [String]) {
         let hostPort = self.hostQuicPort
-        let ipv6 = directIPv6Endpoints()
+        let directEndpoints = directPublicEndpoints()
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self, !self.isStopped,
                   let (fd, localPort) = SignalingUDPPunch.bindUDPSocketIPv4() else { return }
@@ -700,7 +733,8 @@ final class CloudflareHostSignalingDaemon: @unchecked Sendable {
                 "session_id": sessionID,
                 "token": tokenHex,
                 "candidates": ourCandidates,
-                "ipv6": ipv6,
+                "direct": directEndpoints,
+                "ipv6": directEndpoints,
             ]
             if let data = try? JSONSerialization.data(withJSONObject: answer),
                let text = String(data: data, encoding: .utf8) {
@@ -734,6 +768,17 @@ final class CloudflareHostSignalingDaemon: @unchecked Sendable {
 }
 
 enum CloudflareClientSignaling {
+    fileprivate static func parseDirectEndpoints(from json: [String: Any]) -> [String] {
+        let raw = ((json["direct"] as? [String]) ?? []) + ((json["ipv6"] as? [String]) ?? [])
+        var out: [String] = []
+        for item in raw {
+            if let ep = NetworkAddresses.numericEndpoint(item), !out.contains(ep) {
+                out.append(ep)
+            }
+        }
+        return out
+    }
+
     static func checkPresence(config: CloudflareSignalingConfiguration,
                               hostID: String) async -> CloudflareHostPresence? {
         guard let normalizedHost = NetworkAddresses.deviceID(hostID),
@@ -748,13 +793,13 @@ enum CloudflareClientSignaling {
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               json["online"] as? Bool == true else { return nil }
         let name = (json["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let ipv6 = ((json["ipv6"] as? [String]) ?? []).compactMap(NetworkAddresses.numericEndpoint)
-        return CloudflareHostPresence(hostID: normalizedHost, name: name, ipv6: ipv6)
+        let directEndpoints = parseDirectEndpoints(from: json)
+        return CloudflareHostPresence(hostID: normalizedHost, name: name, directEndpoints: directEndpoints)
     }
 
     struct NegotiationResult: Sendable {
         let bridge: SignalingUDPBridge?
-        let directIPv6: [String]
+        let directEndpoints: [String]
     }
 
     static func negotiateHolePunch(config: CloudflareSignalingConfiguration,
@@ -765,7 +810,7 @@ enum CloudflareClientSignaling {
               let request = identity.signedRequest(url: wsURL, role: "client", hostID: normalizedHost,
                                                    token: config.token),
               let (fd, localPort) = SignalingUDPPunch.bindUDPSocketIPv4() else {
-            return NegotiationResult(bridge: nil, directIPv6: [])
+            return NegotiationResult(bridge: nil, directEndpoints: [])
         }
 
         return await Task.detached(priority: .userInitiated) {
@@ -785,16 +830,16 @@ enum CloudflareClientSignaling {
             guard let offerData = try? JSONSerialization.data(withJSONObject: offer),
                   let offerText = String(data: offerData, encoding: .utf8) else {
                 Darwin.close(fd)
-                return NegotiationResult(bridge: nil, directIPv6: [])
+                return NegotiationResult(bridge: nil, directEndpoints: [])
             }
 
-            let negotiated: (token: Data?, hostCandidates: [String], ipv6: [String]) = await withTaskGroup(
+            let negotiated: (token: Data?, hostCandidates: [String], direct: [String]) = await withTaskGroup(
                 of: (Data?, [String], [String])?.self
             ) { group in
                 group.addTask {
                     do {
                         try await ws.send(.string(offerText))
-                        var knownIPv6: [String] = []
+                        var knownDirect: [String] = []
                         while !Task.isCancelled {
                             let msg = try await ws.receive()
                             let text: String
@@ -806,15 +851,15 @@ enum CloudflareClientSignaling {
                             guard let json = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
                                   let type = json["type"] as? String else { continue }
                             if type == "offer_ack" {
-                                knownIPv6 = ((json["ipv6"] as? [String]) ?? []).compactMap(NetworkAddresses.numericEndpoint)
+                                knownDirect = parseDirectEndpoints(from: json)
                             } else if type == "punch_answer" {
-                                let ipv6 = ((json["ipv6"] as? [String]) ?? []).compactMap(NetworkAddresses.numericEndpoint)
-                                let mergedIPv6 = ipv6.isEmpty ? knownIPv6 : ipv6
+                                let direct = parseDirectEndpoints(from: json)
+                                let mergedDirect = direct.isEmpty ? knownDirect : direct
                                 let token = (json["token"] as? String).flatMap(SignalingUDPPunch.decodeHexToken)
                                 let peers = (json["candidates"] as? [String]) ?? []
-                                return (token, peers, mergedIPv6)
+                                return (token, peers, mergedDirect)
                             } else if type == "error" {
-                                return (nil, [], knownIPv6)
+                                return (nil, [], knownDirect)
                             }
                         }
                     } catch {}
@@ -836,9 +881,9 @@ enum CloudflareClientSignaling {
                                                             token: token, timeoutMs: 1_800),
                   let bridge = SignalingUDPBridge(punchedFD: fd, outcome: outcome, hostQuicPort: nil) else {
                 Darwin.close(fd)
-                return NegotiationResult(bridge: nil, directIPv6: negotiated.ipv6)
+                return NegotiationResult(bridge: nil, directEndpoints: negotiated.direct)
             }
-            return NegotiationResult(bridge: bridge, directIPv6: negotiated.ipv6)
+            return NegotiationResult(bridge: bridge, directEndpoints: negotiated.direct)
         }.value
     }
 }

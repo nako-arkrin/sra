@@ -5,7 +5,7 @@
 - **只做信令，不中转流量**：视频、音频、输入与剪贴板数据 100% 走双端打洞后的裸 UDP QUIC（端到端 Ed25519 TLS 1.3 证书钉扎加密），0 字节媒体流量经过 Cloudflare。
 - **免费版原生兼容 + 休眠零计费**：采用 `new_sqlite_classes` SQLite Durable Objects 与 **WebSocket Hibernation**（`acceptWebSocket` + `setWebSocketAutoResponse`），被控端在线待机期间 Durable Object 自动休眠，心跳在 Cloudflare 边缘直接响应，不消耗计算时长。
 - **防抢注与零信任验签**：纯原生 WebCrypto `Ed25519` 校验 `SHA-256(pubkey) == DeviceID`，任何人无法伪造或抢注你的 Host Device ID；可选配 `SIGNALING_TOKEN` 边缘访问口令。
-- **与 Tailscale 并存竞速**：启用后，SRA 会同时竞速 **局域网直连 / 原生公网 IPv6 直连 / Cloudflare UDP 双向打洞 / Tailscale**，谁最快用谁；极端对称型 NAT 打不通时仍自动无感回退到 Tailscale。
+- **可完全脱离 Tailscale 独立工作，也可并存竞速**：无需安装任何虚拟网卡即可异地直连与开机/重启自动重连；被控端自动启用 **NAT-PMP / PCP + UPnP IGD（含国内路由器 `WANPPPConnection`）自动端口映射**，连接时并行竞速 **局域网 / UPnP 映射公网 IPv4 / 原生公网 IPv6 / Cloudflare STUN 双向 UDP 打洞 / Tailscale（可选）**，谁最快用谁。
 
 ---
 

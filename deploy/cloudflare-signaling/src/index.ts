@@ -22,6 +22,7 @@ export interface HostPresenceStatus {
   online: boolean;
   host_id: string;
   name: string;
+  direct: string[];
   ipv6: string[];
   updated_at_ms: number;
 }
@@ -147,6 +148,19 @@ function sanitizeEndpoints(list: unknown): string[] {
   return out;
 }
 
+function mergeSanitizedEndpoints(...lists: unknown[]): string[] {
+  const out: string[] = [];
+  for (const list of lists) {
+    for (const item of sanitizeEndpoints(list)) {
+      if (!out.includes(item)) {
+        out.push(item);
+        if (out.length >= MAX_CANDIDATES) return out;
+      }
+    }
+  }
+  return out;
+}
+
 export class HostSignalingRoom extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -184,6 +198,7 @@ export class HostSignalingRoom extends DurableObject<Env> {
       online: hosts.length > 0,
       host_id: hostId,
       name: row?.host_name ?? "",
+      direct: hosts.length > 0 ? ipv6 : [],
       ipv6: hosts.length > 0 ? ipv6 : [],
       updated_at_ms: row?.updated_at_ms ?? 0,
     };
@@ -262,7 +277,7 @@ export class HostSignalingRoom extends DurableObject<Env> {
       if (type === "announce") {
         const name =
           typeof payload.name === "string" ? payload.name.trim().slice(0, 128) : "";
-        const ipv6 = sanitizeEndpoints(payload.ipv6);
+        const directEndpoints = mergeSanitizedEndpoints(payload.direct, payload.ipv6);
         this.ctx.storage.sql.exec(
           `INSERT INTO host_meta (id, host_name, direct_ipv6_json, updated_at_ms)
            VALUES (1, ?, ?, ?)
@@ -271,7 +286,7 @@ export class HostSignalingRoom extends DurableObject<Env> {
              direct_ipv6_json = excluded.direct_ipv6_json,
              updated_at_ms = excluded.updated_at_ms`,
           name,
-          JSON.stringify(ipv6),
+          JSON.stringify(directEndpoints),
           Date.now()
         );
         ws.send(JSON.stringify({ type: "announced" }));
@@ -281,14 +296,15 @@ export class HostSignalingRoom extends DurableObject<Env> {
         const token = typeof payload.token === "string" ? payload.token : "";
         if (!sessionId || !isHex(token, 32)) return;
         const candidates = sanitizeEndpoints(payload.candidates);
-        const ipv6 = sanitizeEndpoints(payload.ipv6);
+        const directEndpoints = mergeSanitizedEndpoints(payload.direct, payload.ipv6);
         const targets = this.ctx.getWebSockets(`session:${sessionId}`);
         const messageOut = JSON.stringify({
           type: "punch_answer",
           session_id: sessionId,
           token,
           candidates,
-          ipv6,
+          direct: directEndpoints,
+          ipv6: directEndpoints,
         });
         for (const clientWs of targets) {
           try {
@@ -326,6 +342,7 @@ export class HostSignalingRoom extends DurableObject<Env> {
             type: "offer_ack",
             session_id: attachment.sessionId,
             token,
+            direct: hostIPv6,
             ipv6: hostIPv6,
           })
         );

@@ -83,6 +83,84 @@ final class CloudflareSignalingTests: XCTestCase {
         ])
     }
 
+    func testTailscaleFreeAutomaticReconnectKeepsSignaledEndpointsWhileSuppressingStaleSavedDirect() throws {
+        let addresses = NetworkAddresses(
+            lan: nil,
+            direct: ["198.51.100.99:4242"],
+            signaledDirect: ["127.0.0.1:54321", "203.0.113.42:42420", "[2001:db8::8]:42420"],
+            tailscale: nil,
+            allowsFallback: false
+        )
+        XCTAssertTrue(addresses.hasPath(relay: nil))
+        XCTAssertEqual(addresses.direct, [
+            "127.0.0.1:54321",
+            "203.0.113.42:42420",
+            "[2001:db8::8]:42420",
+        ])
+        let encoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(try XCTUnwrap(addresses.json).utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(encoded["no_relay"] as? Bool, true)
+    }
+
+    func testUPnPIGDParserValidatesLANGatewaysPublicIPsAndPPPoEServices() throws {
+        XCTAssertTrue(UPnPIGDParser.isGloballyRoutableIPv4("203.0.113.42"))
+        XCTAssertTrue(UPnPIGDParser.isGloballyRoutableIPv4("114.114.114.114"))
+        XCTAssertFalse(UPnPIGDParser.isGloballyRoutableIPv4("192.168.1.1"))
+        XCTAssertFalse(UPnPIGDParser.isGloballyRoutableIPv4("10.0.0.5"))
+        XCTAssertFalse(UPnPIGDParser.isGloballyRoutableIPv4("172.20.10.1"))
+        XCTAssertFalse(UPnPIGDParser.isGloballyRoutableIPv4("100.64.12.34"))
+        XCTAssertFalse(UPnPIGDParser.isGloballyRoutableIPv4("127.0.0.1"))
+
+        let validSSDP = """
+        HTTP/1.1 200 OK\r
+        CACHE-CONTROL: max-age=120\r
+        LOCATION: http://192.168.31.1:1900/rootDesc.xml\r
+        ST: urn:schemas-upnp-org:service:WANPPPConnection:1\r\n\r\n
+        """
+        let location = try XCTUnwrap(UPnPIGDParser.parseSSDPLocation(validSSDP))
+        XCTAssertEqual(location.absoluteString, "http://192.168.31.1:1900/rootDesc.xml")
+
+        // Reject SSRF attempts to localhost or public hosts
+        XCTAssertNil(UPnPIGDParser.parseSSDPLocation("HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:8080/desc.xml\r\n"))
+        XCTAssertNil(UPnPIGDParser.parseSSDPLocation("HTTP/1.1 200 OK\r\nLOCATION: http://203.0.113.1:1900/desc.xml\r\n"))
+
+        let rootDesc = Data("""
+        <?xml version="1.0"?>
+        <root xmlns="urn:schemas-upnp-org:device-1-0">
+          <device>
+            <serviceList>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+                <controlURL>/ctl/IPConn</controlURL>
+              </service>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>
+                <controlURL>/ctl/PPPConn</controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>
+        """.utf8)
+        let services = UPnPIGDParser.parseIGDControlServices(xml: rootDesc, locationURL: location)
+        XCTAssertEqual(services.count, 2)
+        XCTAssertEqual(services[0].controlURL.absoluteString, "http://192.168.31.1:1900/ctl/IPConn")
+        XCTAssertEqual(services[1].serviceType, "urn:schemas-upnp-org:service:WANPPPConnection:1")
+        XCTAssertEqual(services[1].controlURL.absoluteString, "http://192.168.31.1:1900/ctl/PPPConn")
+
+        let soapResp = Data("""
+        <?xml version="1.0"?>
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+          <s:Body>
+            <u:GetExternalIPAddressResponse xmlns:u="urn:schemas-upnp-org:service:WANPPPConnection:1">
+              <NewExternalIPAddress>203.0.113.88</NewExternalIPAddress>
+            </u:GetExternalIPAddressResponse>
+          </s:Body>
+        </s:Envelope>
+        """.utf8)
+        XCTAssertEqual(UPnPIGDParser.parseSOAPExternalIP(xml: soapResp), "203.0.113.88")
+    }
+
     func testSimultaneousUDPHolePunchAndBidirectionalLoopbackBridge() async throws {
         let (clientPunchFD, clientPunchPort) = try XCTUnwrap(SignalingUDPPunch.bindUDPSocketIPv4(loopbackOnly: true))
         let (hostPunchFD, hostPunchPort) = try XCTUnwrap(SignalingUDPPunch.bindUDPSocketIPv4(loopbackOnly: true))

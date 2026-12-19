@@ -35,10 +35,21 @@ struct NetworkAddresses: Encodable {
         case noRelay = "no_relay"
     }
 
-    init(lan: String?, direct: [String], tailscale: String? = nil, discoveredTailscale: String? = nil, allowsFallback: Bool = true,
+    init(lan: String?, direct: [String], signaledDirect: [String] = [],
+         tailscale: String? = nil, discoveredTailscale: String? = nil, allowsFallback: Bool = true,
          remembered: String? = nil, allowsLocalNetwork: Bool = true) {
         self.lan = allowsLocalNetwork ? lan : nil
-        let candidates = (remembered.map { [$0] } ?? []) + (allowsFallback ? direct.filter { $0 != remembered } : [])
+        var automaticCandidates: [String] = []
+        for endpoint in signaledDirect where !automaticCandidates.contains(endpoint) {
+            automaticCandidates.append(endpoint)
+        }
+        if let remembered, !automaticCandidates.contains(remembered) {
+            automaticCandidates.append(remembered)
+        }
+        let fallbackCandidates = allowsFallback
+            ? direct.filter { !automaticCandidates.contains($0) }
+            : []
+        let candidates = automaticCandidates + fallbackCandidates
         let filtered = allowsLocalNetwork ? candidates : candidates.filter { !Self.isPrivateEndpoint($0) }
         self.direct = Array(filtered.prefix(4))
         self.tailscale = tailscale
