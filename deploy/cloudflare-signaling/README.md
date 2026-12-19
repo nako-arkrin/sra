@@ -56,4 +56,6 @@ curl https://signal.yourdomain.com/health
 
 1. 打开 **SRA › 设置 › 网络 (Network)**。
 2. 展开 **Cloudflare Hole-Punch Signaling**，填入部署好的地址（如 `https://signal.yourdomain.com`）以及可选的访问口令（若设置了 `SIGNALING_TOKEN`），点击 **Save Signaling**。
-3. 被控端（Host）状态显示 **Connected** 后，控制端（Client）即可直接通过 **Host Device ID**（无需填写 IP/端口）跨网打洞直连，已配对设备也会自动上线发现。
+3. 被控端（Host）状态显示 **Connected** 后：
+   - **零输入自动发现（推荐）**：同一 Worker 下的在线 Mac 会自动出现在控制端左侧列表与主界面中，直接点击 **`Pair`** 并在双端核对 6 位动态验证码即可完成配对，**无需复制粘贴 64 位 Device ID**。
+   - **8 位短配对码连接**：也可以在右上角 **`Connect to Mac…`** 中一键选择在线主机，或仅输入被控端的 **8 位短配对码**（如 `A1B2-C3D4`）直接跨网打洞直连。

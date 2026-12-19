@@ -797,6 +797,54 @@ enum CloudflareClientSignaling {
         return CloudflareHostPresence(hostID: normalizedHost, name: name, directEndpoints: directEndpoints)
     }
 
+    static func discoverOnlineHosts(config: CloudflareSignalingConfiguration,
+                                    identity: SignalingIdentity,
+                                    fallbackHostIDs: [String],
+                                    ownDeviceID: String?) async -> [String: CloudflareHostPresence] {
+        let normalizedOwn = ownDeviceID.flatMap(NetworkAddresses.deviceID)
+        if let url = config.httpURL(path: "/v1/hosts"),
+           var request = identity.signedRequest(url: url, role: "client", hostID: "directory",
+                                                token: config.token) {
+            request.timeoutInterval = 2.5
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse {
+                if http.statusCode == 200,
+                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   let list = json["hosts"] as? [[String: Any]] {
+                    var online: [String: CloudflareHostPresence] = [:]
+                    for entry in list {
+                        guard entry["online"] as? Bool != false,
+                              let rawID = entry["host_id"] as? String,
+                              let hostID = NetworkAddresses.deviceID(rawID),
+                              hostID != normalizedOwn else { continue }
+                        let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let directEndpoints = parseDirectEndpoints(from: entry)
+                        online[hostID] = CloudflareHostPresence(hostID: hostID, name: name,
+                                                                directEndpoints: directEndpoints)
+                    }
+                    return online
+                }
+                if http.statusCode != 404 {
+                    return [:]
+                }
+            }
+        }
+
+        // Backward-compatible fallback for older Workers without /v1/hosts
+        var online: [String: CloudflareHostPresence] = [:]
+        await withTaskGroup(of: CloudflareHostPresence?.self) { group in
+            for hostID in fallbackHostIDs where hostID != normalizedOwn {
+                group.addTask {
+                    await checkPresence(config: config, hostID: hostID)
+                }
+            }
+            for await item in group {
+                if let item { online[item.hostID] = item }
+            }
+        }
+        return online
+    }
+
     struct NegotiationResult: Sendable {
         let bridge: SignalingUDPBridge?
         let directEndpoints: [String]

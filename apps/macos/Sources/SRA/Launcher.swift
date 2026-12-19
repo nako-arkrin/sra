@@ -121,6 +121,25 @@ struct Launcher: View {
             if role.hosts {
                 Section("Sharing Status") {
                     LabeledContent("Status") { Text(sharingPaused ? "Sharing Stopped" : core.hosting ? "Sharing service running" : "Offline") }
+                    if let id = core.deviceID, let shortCode = NetworkAddresses.shortPairingCode(for: id) {
+                        LabeledContent("Short Pairing Code") {
+                            Text(shortCode).font(.body.monospaced().bold()).textSelection(.enabled)
+                        }
+                    }
+                    if core.cloudflareSignaling != nil {
+                        LabeledContent("Cloudflare Signaling") {
+                            switch core.hostSignalingState {
+                            case .connected:
+                                Text("Connected").foregroundStyle(.green)
+                            case .connecting:
+                                Text("Connecting…").foregroundStyle(.secondary)
+                            case .failed(let message):
+                                Text(message).foregroundStyle(.orange)
+                            case .off:
+                                Text("Idle").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                     LabeledContent("Share") { Text(model.sharing.title) }
                     LabeledContent("Shared Apps") {
                         Text(model.installed.filter { model.policy.shares($0.id) }.count, format: .number)
@@ -317,10 +336,10 @@ struct Launcher: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
-                } else if permissions.network == .blocked && core.library.isEmpty {
+                } else if permissions.network == .blocked && core.cloudflareSignaling == nil && core.library.isEmpty {
                     discoveryState("Local Network Access Is Blocked", icon: "network.slash",
                                    detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
-                } else if permissions.network == .blocked && core.connected == nil && core.connecting == nil {
+                } else if permissions.network == .blocked && core.cloudflareSignaling == nil && core.connected == nil && core.connecting == nil {
                     discoveryState("Local Network Access Is Blocked", icon: "network.slash",
                                    detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
                 } else if apps.isEmpty {
@@ -337,8 +356,25 @@ struct Launcher: View {
                         discoveryState("No Macs found", icon: "desktopcomputer",
                                        detail: "Make sure the other Mac is sharing. To connect across networks, choose Connect to Mac in the toolbar.")
                     } else if core.paired.isEmpty {
-                        empty("Choose a Mac", icon: "desktopcomputer",
-                              detail: "Pair with a nearby Mac to add its shared apps.")
+                        ContentUnavailableView {
+                            Label("Available Macs Found", systemImage: "desktopcomputer")
+                                .accessibilityAddTraits(.isHeader)
+                        } description: {
+                            Text("Choose a Mac below to compare the six-digit verification code and pair.")
+                        } actions: {
+                            VStack(spacing: 8) {
+                                ForEach(unpairedDevices) { device in
+                                    Button("Pair with \(device.name)") {
+                                        selection = device.id
+                                        core.connectManually(to: device, allowsLocalNetwork: permissions.network != .blocked)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(!canConnect)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: 430)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         empty("No Shared Applications", icon: "macwindow.on.rectangle",
                               detail: "No apps are available from the paired Macs in this view.")

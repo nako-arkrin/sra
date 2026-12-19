@@ -247,7 +247,7 @@ final class CoreSession: ObservableObject {
     @Published private(set) var hostSignalingState: CloudflareSignalingState = .off
     @Published private(set) var holePunchPeerEndpoint: String?
     private var hostSignalingDaemon: CloudflareHostSignalingDaemon?
-    private var cloudflarePresenceHosts: [String: CloudflareHostPresence] = [:]
+    @Published private(set) var cloudflarePresenceHosts: [String: CloudflareHostPresence] = [:]
     private var cloudflarePresenceTask: Task<Void, Never>?
     private var pendingSignalingBridge: SignalingUDPBridge?
     private var activeSignalingBridge: SignalingUDPBridge?
@@ -757,6 +757,86 @@ final class CoreSession: ObservableObject {
     func connectManually(to id: String, directAddress: String?) {
         connectManually(to: devices.first { $0.id == id } ?? RemoteDevice(id: id, name: displayName(id)),
                         directAddress: directAddress)
+    }
+
+    static func matchShortPairingPrefix(_ prefix: String, in candidateIDs: Set<String>,
+                                        excluding ownID: String?) -> Result<String, ShortCodeMatchError> {
+        let matches = candidateIDs.filter { $0 != ownID && $0.hasPrefix(prefix) }.sorted()
+        if matches.count == 1, let match = matches.first {
+            return .success(match)
+        }
+        return .failure(matches.isEmpty ? .notFound : .ambiguous)
+    }
+
+    enum ShortCodeMatchError: Error, Equatable {
+        case notFound
+        case ambiguous
+    }
+
+    func connectManuallyByIdentifier(_ rawIdentifier: String, directAddress: String?) {
+        if let fullID = NetworkAddresses.deviceID(rawIdentifier) {
+            connectManually(to: fullID, directAddress: directAddress)
+            return
+        }
+        guard let prefix = NetworkAddresses.shortPairingPrefix(rawIdentifier),
+              let config = cloudflareSignaling,
+              let seed = trust?.seed,
+              let identity = SignalingIdentity(seed: seed) else {
+            error = CoreError.failed.localizedDescription
+            return
+        }
+        guard connected == nil, connecting == nil, !disconnecting else {
+            error = String(localized: "Disconnect from the current Mac before connecting to another.")
+            return
+        }
+
+        let knownCandidates = Set(cloudflarePresenceHosts.keys)
+            .union(devices.map(\.id))
+            .union(paired.map(\.id))
+        switch Self.matchShortPairingPrefix(prefix, in: knownCandidates, excluding: deviceID) {
+        case .success(let matchedID):
+            connectManually(to: matchedID, directAddress: directAddress)
+            return
+        case .failure(.ambiguous):
+            error = String(localized: "Multiple Macs matched that short code. Enter more characters or choose the Mac from the list.")
+            return
+        case .failure(.notFound):
+            break
+        }
+
+        let currentGeneration = generation
+        let fallbackIDs = paired.map(\.id)
+        let ownID = deviceID
+        Task { [weak self] in
+            let online = await CloudflareClientSignaling.discoverOnlineHosts(
+                config: config,
+                identity: identity,
+                fallbackHostIDs: fallbackIDs,
+                ownDeviceID: ownID
+            )
+            await MainActor.run {
+                guard let self, self.generation == currentGeneration,
+                      self.connected == nil, self.connecting == nil, !self.disconnecting else { return }
+                for item in online.values where !item.name.isEmpty && self.names[item.hostID] != item.name {
+                    self.names[item.hostID] = item.name
+                }
+                if self.cloudflarePresenceHosts != online {
+                    self.cloudflarePresenceHosts = online
+                    self.publishDiscoveredHosts()
+                }
+                let refreshedCandidates = Set(online.keys)
+                    .union(self.devices.map(\.id))
+                    .union(self.paired.map(\.id))
+                switch Self.matchShortPairingPrefix(prefix, in: refreshedCandidates, excluding: self.deviceID) {
+                case .success(let matchedID):
+                    self.connectManually(to: matchedID, directAddress: directAddress)
+                case .failure(.ambiguous):
+                    self.error = String(localized: "Multiple Macs matched that short code. Enter more characters or choose the Mac from the list.")
+                case .failure(.notFound):
+                    self.error = String(localized: "No online Mac matched that short pairing code on the Signaling Worker.")
+                }
+            }
+        }
     }
 
     func disconnect() {
@@ -2056,34 +2136,24 @@ final class CoreSession: ObservableObject {
 
     private func refreshCloudflarePresence() {
         guard cloudflarePresenceTask == nil else { return }
-        guard let config = cloudflareSignaling, role?.connects == true else {
+        guard let config = cloudflareSignaling, role?.connects == true,
+              let seed = trust?.seed, let identity = SignalingIdentity(seed: seed) else {
             if !cloudflarePresenceHosts.isEmpty {
                 cloudflarePresenceHosts = [:]
                 publishDiscoveredHosts()
             }
             return
         }
-        let targets = paired.map(\.id)
-        guard !targets.isEmpty else {
-            if !cloudflarePresenceHosts.isEmpty {
-                cloudflarePresenceHosts = [:]
-                publishDiscoveredHosts()
-            }
-            return
-        }
+        let fallbackTargets = paired.map(\.id)
+        let ownID = deviceID
         let currentGeneration = generation
         cloudflarePresenceTask = Task { [weak self] in
-            var online: [String: CloudflareHostPresence] = [:]
-            await withTaskGroup(of: CloudflareHostPresence?.self) { group in
-                for hostID in targets {
-                    group.addTask {
-                        await CloudflareClientSignaling.checkPresence(config: config, hostID: hostID)
-                    }
-                }
-                for await item in group {
-                    if let item { online[item.hostID] = item }
-                }
-            }
+            let online = await CloudflareClientSignaling.discoverOnlineHosts(
+                config: config,
+                identity: identity,
+                fallbackHostIDs: fallbackTargets,
+                ownDeviceID: ownID
+            )
             await MainActor.run {
                 guard let self, self.generation == currentGeneration else { return }
                 self.cloudflarePresenceTask = nil

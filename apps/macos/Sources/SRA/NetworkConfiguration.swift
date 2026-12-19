@@ -174,6 +174,23 @@ struct NetworkAddresses: Encodable {
         }) else { return nil }
         return value.lowercased()
     }
+
+    static func shortPairingCode(for id: String) -> String? {
+        guard let normalized = deviceID(id) else { return nil }
+        let upper = normalized.prefix(8).uppercased()
+        return "\(upper.prefix(4))-\(upper.suffix(4))"
+    }
+
+    static func shortPairingPrefix(_ input: String) -> String? {
+        let cleaned = input
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        guard (6...63).contains(cleaned.utf8.count), cleaned.utf8.allSatisfy({
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }) else { return nil }
+        return cleaned.lowercased()
+    }
 }
 
 struct RelayConfiguration: Equatable {

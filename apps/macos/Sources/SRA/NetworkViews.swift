@@ -103,6 +103,16 @@ struct NetworkSettings: View {
 
             if let id = core.deviceID {
                 Section("This Mac") {
+                    if let shortCode = NetworkAddresses.shortPairingCode(for: id) {
+                        LabeledContent("Short Pairing Code") {
+                            HStack(spacing: 6) {
+                                Text(shortCode)
+                                    .font(.body.monospaced().bold())
+                                    .textSelection(.enabled)
+                                copyButton(shortCode)
+                            }
+                        }
+                    }
                     LabeledContent("Device ID") {
                         HStack(spacing: 6) {
                             Text(id)
@@ -332,30 +342,72 @@ struct ManualMacConnection: View {
     let reauthorize: RemoteDevice?
 
     private var peer: String? { NetworkAddresses.deviceID(deviceID) }
+    private var shortPrefix: String? { core.cloudflareSignaling != nil ? NetworkAddresses.shortPairingPrefix(deviceID) : nil }
     private var endpoint: String? { NetworkAddresses.directEndpoint(address) }
     private var title: LocalizedStringKey { reauthorize == nil ? "Connect to a Mac" : "Pair Again" }
     private var action: LocalizedStringKey { reauthorize == nil ? "Connect" : "Pair Again" }
     private var addressIsBlank: Bool { address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var onlineWorkerHosts: [RemoteDevice] {
+        guard reauthorize == nil, core.cloudflareSignaling != nil else { return [] }
+        return core.cloudflarePresenceHosts.values
+            .filter { $0.hostID != core.deviceID }
+            .map { RemoteDevice(id: $0.hostID, name: $0.name.isEmpty ? core.displayName($0.hostID) : $0.name) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
     private var ready: Bool {
         if let reauthorize {
             return (endpoint != nil || addressIsBlank) && core.canPairAgain(to: reauthorize.id, directAddress: endpoint)
         }
-        return peer != nil && peer != core.deviceID && core.connected == nil && core.connecting == nil
-            && !core.disconnecting && (endpoint != nil || (addressIsBlank && (core.relay != nil || core.cloudflareSignaling != nil)))
+        guard core.connected == nil, core.connecting == nil, !core.disconnecting else { return false }
+        if let peer, peer != core.deviceID {
+            return endpoint != nil || (addressIsBlank && (core.relay != nil || core.cloudflareSignaling != nil))
+        }
+        if shortPrefix != nil, addressIsBlank {
+            return true
+        }
+        return false
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Form {
+                if !onlineWorkerHosts.isEmpty {
+                    Section("Online on Signaling Worker") {
+                        ForEach(onlineWorkerHosts) { host in
+                            let isPaired = core.paired.contains { $0.id == host.id }
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(host.name).font(.body.weight(.medium))
+                                    if let code = NetworkAddresses.shortPairingCode(for: host.id) {
+                                        Text(code).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Button(isPaired ? "Connect" : "Pair") {
+                                    dismiss()
+                                    core.connectManually(to: host)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
                 Section {
-                    TextField("Host Device ID", text: $deviceID, prompt: Text("64 hexadecimal characters"))
-                        .disabled(reauthorize != nil)
+                    TextField(
+                        core.cloudflareSignaling != nil && reauthorize == nil ? "Short Code or Device ID" : "Host Device ID",
+                        text: $deviceID,
+                        prompt: Text(core.cloudflareSignaling != nil && reauthorize == nil
+                                     ? "A1B2-C3D4 or 64 hexadecimal characters"
+                                     : "64 hexadecimal characters")
+                    )
+                    .disabled(reauthorize != nil)
                     TextField("Direct Address", text: $address, prompt: Text(verbatim: "home.example.com:4242"))
                     Group {
                         if reauthorize != nil {
                             Text("Enter the Host’s IPv4, [IPv6], or DDNS domain and UDP port, or leave blank to try a known route.")
                         } else if core.cloudflareSignaling != nil {
-                            Text("Enter the Host’s Device ID. Leave Direct Address blank to hole-punch automatically via Cloudflare Signaling (or enter an IPv4, [IPv6], or DDNS address).")
+                            Text("Pick an online Mac above, or enter its 8-character Short Pairing Code (from Host Settings › Network) and leave Direct Address blank.")
                         } else {
                             Text("Find the device ID and UDP port on the Host in SRA › Settings › Network. Enter an IPv4, [IPv6], or DDNS domain with port.")
                         }
@@ -371,12 +423,12 @@ struct ManualMacConnection: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(action) {
-                    guard ready, let peer else { return }
+                    guard ready else { return }
                     dismiss()
                     if let reauthorize {
                         core.pairAgain(to: reauthorize, directAddress: endpoint)
                     } else {
-                        core.connectManually(to: peer, directAddress: endpoint)
+                        core.connectManuallyByIdentifier(deviceID, directAddress: endpoint)
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -385,6 +437,6 @@ struct ManualMacConnection: View {
             }
             .padding()
         }
-        .frame(width: 495, height: 270)
+        .frame(width: 495, height: onlineWorkerHosts.isEmpty ? 280 : 380)
     }
 }

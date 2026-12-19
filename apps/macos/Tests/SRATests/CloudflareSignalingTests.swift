@@ -161,6 +161,37 @@ final class CloudflareSignalingTests: XCTestCase {
         XCTAssertEqual(UPnPIGDParser.parseSOAPExternalIP(xml: soapResp), "203.0.113.88")
     }
 
+    @MainActor
+    func testShortPairingCodeFormattingAndPrefixResolution() {
+        let hostA = "8f3a19c0" + String(repeating: "1", count: 56)
+        let hostB = "8f3a19d9" + String(repeating: "2", count: 56)
+        let ownID = "8f3a19c0" + String(repeating: "9", count: 56)
+
+        XCTAssertEqual(NetworkAddresses.shortPairingCode(for: hostA), "8F3A-19C0")
+        XCTAssertNil(NetworkAddresses.shortPairingCode(for: "not-a-device-id"))
+
+        XCTAssertEqual(NetworkAddresses.shortPairingPrefix(" 8F3A-19C0 "), "8f3a19c0")
+        XCTAssertEqual(NetworkAddresses.shortPairingPrefix("8f3a19"), "8f3a19")
+        XCTAssertNil(NetworkAddresses.shortPairingPrefix("8f3a1")) // < 6 chars rejected
+        XCTAssertNil(NetworkAddresses.shortPairingPrefix(hostA)) // 64 chars handled by deviceID()
+
+        let candidates: Set<String> = [hostA, hostB, ownID]
+        // Excludes ownID so 8f3a19c0 uniquely resolves to hostA
+        XCTAssertEqual(
+            CoreSession.matchShortPairingPrefix("8f3a19c0", in: candidates, excluding: ownID),
+            .success(hostA)
+        )
+        // Shared 6-char prefix between hostA and hostB reports ambiguous
+        XCTAssertEqual(
+            CoreSession.matchShortPairingPrefix("8f3a19", in: candidates, excluding: ownID),
+            .failure(.ambiguous)
+        )
+        XCTAssertEqual(
+            CoreSession.matchShortPairingPrefix("deadbeef", in: candidates, excluding: ownID),
+            .failure(.notFound)
+        )
+    }
+
     func testSimultaneousUDPHolePunchAndBidirectionalLoopbackBridge() async throws {
         let (clientPunchFD, clientPunchPort) = try XCTUnwrap(SignalingUDPPunch.bindUDPSocketIPv4(loopbackOnly: true))
         let (hostPunchFD, hostPunchPort) = try XCTUnwrap(SignalingUDPPunch.bindUDPSocketIPv4(loopbackOnly: true))

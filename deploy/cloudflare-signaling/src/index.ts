@@ -18,14 +18,25 @@ interface HostMetaRow {
   updated_at_ms: number;
 }
 
+interface DirectoryHostRow {
+  [key: string]: SqlStorageValue;
+  host_id: string;
+  host_name: string;
+  updated_at_ms: number;
+}
+
 export interface HostPresenceStatus {
   online: boolean;
   host_id: string;
+  short_code: string;
   name: string;
   direct: string[];
   ipv6: string[];
   updated_at_ms: number;
 }
+
+const DIRECTORY_ROOM_NAME = "__directory__";
+const DIRECTORY_STALE_MS = 48 * 60 * 60 * 1000;
 
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const MAX_WS_MESSAGE_BYTES = 8192;
@@ -173,6 +184,13 @@ export class HostSignalingRoom extends DurableObject<Env> {
           updated_at_ms INTEGER NOT NULL DEFAULT 0
         )
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS directory_hosts (
+          host_id TEXT PRIMARY KEY,
+          host_name TEXT NOT NULL DEFAULT '',
+          updated_at_ms INTEGER NOT NULL DEFAULT 0
+        )
+      `);
     });
     // Respond to keepalive pings at the edge without waking the hibernated Durable Object.
     this.ctx.setWebSocketAutoResponse(
@@ -197,11 +215,47 @@ export class HostSignalingRoom extends DurableObject<Env> {
     return {
       online: hosts.length > 0,
       host_id: hostId,
+      short_code: hostId.slice(0, 8).toUpperCase(),
       name: row?.host_name ?? "",
       direct: hosts.length > 0 ? ipv6 : [],
       ipv6: hosts.length > 0 ? ipv6 : [],
       updated_at_ms: row?.updated_at_ms ?? 0,
     };
+  }
+
+  async registerDirectoryHost(hostId: string, name: string): Promise<void> {
+    if (!isHex(hostId, 64)) return;
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO directory_hosts (host_id, host_name, updated_at_ms)
+       VALUES (?, ?, ?)
+       ON CONFLICT(host_id) DO UPDATE SET
+         host_name = excluded.host_name,
+         updated_at_ms = excluded.updated_at_ms`,
+      hostId,
+      name.slice(0, 128),
+      now
+    );
+    this.ctx.storage.sql.exec(
+      "DELETE FROM directory_hosts WHERE updated_at_ms < ?",
+      now - DIRECTORY_STALE_MS
+    );
+  }
+
+  async unregisterDirectoryHost(hostId: string): Promise<void> {
+    if (!isHex(hostId, 64)) return;
+    this.ctx.storage.sql.exec("DELETE FROM directory_hosts WHERE host_id = ?", hostId);
+  }
+
+  async listDirectoryHostIds(): Promise<string[]> {
+    const cutoff = Date.now() - DIRECTORY_STALE_MS;
+    this.ctx.storage.sql.exec("DELETE FROM directory_hosts WHERE updated_at_ms < ?", cutoff);
+    const rows = this.ctx.storage.sql
+      .exec<DirectoryHostRow>(
+        "SELECT host_id, host_name, updated_at_ms FROM directory_hosts ORDER BY updated_at_ms DESC LIMIT 32"
+      )
+      .toArray();
+    return rows.map((row) => row.host_id).filter((id) => isHex(id, 64));
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -290,6 +344,14 @@ export class HostSignalingRoom extends DurableObject<Env> {
           Date.now()
         );
         ws.send(JSON.stringify({ type: "announced" }));
+        try {
+          await this.env.HOST_ROOMS.getByName(DIRECTORY_ROOM_NAME).registerDirectoryHost(
+            attachment.deviceId,
+            name
+          );
+        } catch {
+          // Directory indexing is best-effort
+        }
       } else if (type === "punch_answer") {
         const sessionId =
           typeof payload.session_id === "string" ? payload.session_id : "";
@@ -365,18 +427,38 @@ export class HostSignalingRoom extends DurableObject<Env> {
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    const attachment = ws.deserializeAttachment() as SocketAttachment | null;
     try {
       ws.close(code, reason);
     } catch {
       // Already closed
     }
+    if (attachment?.role === "host" && this.ctx.getWebSockets("host").length === 0) {
+      try {
+        await this.env.HOST_ROOMS.getByName(DIRECTORY_ROOM_NAME).unregisterDirectoryHost(
+          attachment.deviceId
+        );
+      } catch {
+        // Ignore directory cleanup errors
+      }
+    }
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
+    const attachment = ws.deserializeAttachment() as SocketAttachment | null;
     try {
       ws.close(1011, "websocket error");
     } catch {
       // Ignore
+    }
+    if (attachment?.role === "host" && this.ctx.getWebSockets("host").length === 0) {
+      try {
+        await this.env.HOST_ROOMS.getByName(DIRECTORY_ROOM_NAME).unregisterDirectoryHost(
+          attachment.deviceId
+        );
+      } catch {
+        // Ignore directory cleanup errors
+      }
     }
   }
 
@@ -390,7 +472,7 @@ export class HostSignalingRoom extends DurableObject<Env> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -405,6 +487,34 @@ export default {
 
     if (!(await verifyBearerToken(request, env))) {
       return jsonResponse({ error: "unauthorized" }, 401);
+    }
+
+    if (url.pathname === "/v1/hosts" && request.method === "GET") {
+      const verifiedClient = await verifySignedIdentity(request, "client", "directory");
+      if (!verifiedClient) {
+        return jsonResponse({ error: "invalid_signature" }, 401);
+      }
+      const directoryStub = env.HOST_ROOMS.getByName(DIRECTORY_ROOM_NAME);
+      const hostIds = await directoryStub.listDirectoryHostIds();
+      const statuses = await Promise.all(
+        hostIds.map(async (hostId) => {
+          try {
+            return await env.HOST_ROOMS.getByName(hostId).getStatus(hostId);
+          } catch {
+            return null;
+          }
+        })
+      );
+      const onlineHosts: HostPresenceStatus[] = [];
+      for (const status of statuses) {
+        if (!status) continue;
+        if (status.online) {
+          onlineHosts.push(status);
+        } else {
+          ctx.waitUntil(directoryStub.unregisterDirectoryHost(status.host_id));
+        }
+      }
+      return jsonResponse({ hosts: onlineHosts });
     }
 
     const presenceMatch = /^\/v1\/presence\/([0-9a-f]{64})$/.exec(url.pathname);
