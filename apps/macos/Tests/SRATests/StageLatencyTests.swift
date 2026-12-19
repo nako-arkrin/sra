@@ -37,8 +37,18 @@ final class StageLatencyTests: XCTestCase {
         XCTAssertNil(latency.slowestProcessingStage)
     }
 
+    func testPassthroughDoesNotClaimZeroDecodeTime() throws {
+        var latency = try decode(#"{"rtt_us":4000,"decode_us":null,"send_queue_us":8500}"#)
+        latency.clientQueueUs = 1500
+        XCTAssertEqual(latency.label(.decode), "Decode —")
+        XCTAssertEqual(latency.milliseconds(.sendQueue), 8.5)
+        XCTAssertEqual(latency.milliseconds(.clientQueue), 1.5)
+        let roundTrip = try JSONDecoder().decode(StageLatency.self, from: JSONEncoder().encode(latency))
+        XCTAssertEqual(roundTrip, latency)
+    }
+
     func testInvalidTimingPayloadsAreRejected() {
-        XCTAssertThrowsError(try decode(#"{"rtt_us":1000}"#))
+        XCTAssertThrowsError(try decode(#"{"decode_us":1000}"#))
         XCTAssertThrowsError(try decode(#"{"capture_us":-1,"rtt_us":1000,"decode_us":2000}"#))
     }
 

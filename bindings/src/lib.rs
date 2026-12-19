@@ -81,7 +81,7 @@ pub struct SraHandle {
     trust: Trust,
     callbacks: Callbacks,
     audio: Mutex<SraAudioCallback>,
-    video: Mutex<SraVideoCallback>,
+    video: Mutex<VideoDelivery>,
     host: Mutex<Option<HostService>>,
     host_release: Mutex<Option<mpsc::Receiver<()>>>,
     next_host: AtomicU64,
@@ -106,13 +106,19 @@ impl Drop for HostService {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct VideoDelivery {
+    callback: SraVideoCallback,
+    owned: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Callbacks {
     context: usize,
     event: SraEventCallback,
     frame: SraFrameCallback,
     audio: SraAudioCallback,
-    video: SraVideoCallback,
+    video: VideoDelivery,
 }
 
 impl Callbacks {
@@ -155,26 +161,33 @@ impl Callbacks {
         }
     }
 
-    fn video(
-        self,
-        window: u64,
-        width: u32,
-        height: u32,
-        codec: u8,
-        keyframe: bool,
-        data: &[u8],
-    ) {
-        if let Some(callback) = self.video {
-            callback(
-                self.context as *mut c_void,
-                window,
-                width,
-                height,
-                codec,
-                keyframe,
-                data.as_ptr(),
-                data.len(),
-            );
+    fn video(self, window: u64, width: u32, height: u32, codec: u8, keyframe: bool, data: Vec<u8>) {
+        if let Some(callback) = self.video.callback {
+            let len = data.len();
+            if self.video.owned {
+                let ptr = Box::into_raw(data.into_boxed_slice()).cast::<u8>();
+                callback(
+                    self.context as *mut c_void,
+                    window,
+                    width,
+                    height,
+                    codec,
+                    keyframe,
+                    ptr,
+                    len,
+                );
+            } else {
+                callback(
+                    self.context as *mut c_void,
+                    window,
+                    width,
+                    height,
+                    codec,
+                    keyframe,
+                    data.as_ptr(),
+                    len,
+                );
+            }
         }
     }
 }
@@ -360,7 +373,7 @@ unsafe fn create_node(
             event,
             frame,
             audio: None,
-            video: None,
+            video: VideoDelivery::default(),
             context: context as usize,
         },
         audio: Mutex::default(),
@@ -394,7 +407,39 @@ pub unsafe extern "C" fn sra_set_audio_callback(handle: *const SraHandle, audio:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sra_set_video_callback(handle: *const SraHandle, video: SraVideoCallback) {
     if let Some(handle) = unsafe { handle.as_ref() } {
-        *handle.video.lock().unwrap() = video;
+        *handle.video.lock().unwrap() = VideoDelivery {
+            callback: video,
+            owned: false,
+        };
+    }
+}
+
+/// Transfer each compressed frame to the callback for future connections.
+/// The allocation remains valid independently of the connection and handle.
+///
+/// # Safety
+/// Handle must be live. Release each buffer exactly once with sra_release_video.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_set_owned_video_callback(
+    handle: *const SraHandle,
+    video: SraVideoCallback,
+) {
+    if let Some(handle) = unsafe { handle.as_ref() } {
+        *handle.video.lock().unwrap() = VideoDelivery {
+            callback: video,
+            owned: true,
+        };
+    }
+}
+
+/// # Safety
+/// Pass only the original pointer and length from an owned callback, once,
+/// after the last reader has finished. Never pass borrowed callback data.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_release_video(data: *const u8, length: usize) {
+    if !data.is_null() {
+        let slice = std::ptr::slice_from_raw_parts_mut(data.cast_mut(), length);
+        drop(unsafe { Box::from_raw(slice) });
     }
 }
 
@@ -576,6 +621,30 @@ pub unsafe extern "C" fn sra_start_host(
         released: Some(released),
     });
     0
+}
+
+/// # Safety
+/// Handle must be live. The platform must still stop existing captures on revocation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_set_host_audio_allowed(handle: *const SraHandle, allowed: bool) {
+    if let Some(handle) = unsafe { handle.as_ref() }
+        && let Some(service) = handle.host.lock().unwrap().as_ref()
+    {
+        service.host.set_audio_allowed(allowed);
+    }
+}
+
+/// Wake the current capture loop. No frame or window data crosses this call.
+///
+/// # Safety
+/// Handle must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_notify_frame_ready(handle: *const SraHandle) {
+    if let Some(handle) = unsafe { handle.as_ref() }
+        && let Some(service) = handle.host.lock().unwrap().as_ref()
+    {
+        service.host.notify_frame_ready();
+    }
 }
 
 /// Stop the listener and its incoming sessions without disconnecting the outgoing client.
@@ -1256,5 +1325,45 @@ pub unsafe extern "C" fn sra_client_send(
         0
     } else {
         -1
+    }
+}
+
+#[cfg(test)]
+mod video_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn owned_frame_outlives_callback() {
+        extern "C" fn save(
+            ctx: *mut c_void,
+            _: u64,
+            _: u32,
+            _: u32,
+            _: u8,
+            _: bool,
+            data: *const u8,
+            len: usize,
+        ) {
+            unsafe { *ctx.cast::<(*const u8, usize)>() = (data, len) };
+        }
+        let mut saved: (*const u8, usize) = (std::ptr::null(), 0);
+        let callbacks = Callbacks {
+            context: std::ptr::from_mut(&mut saved) as usize,
+            event: None,
+            audio: None,
+            frame: None,
+            video: VideoDelivery {
+                callback: Some(save),
+                owned: true,
+            },
+        };
+        let data = vec![7u8; 1024];
+        let ptr = data.as_ptr();
+        callbacks.video(1, 16, 16, 1, true, data);
+        assert_eq!(saved, (ptr, 1024));
+        unsafe {
+            assert_eq!(*saved.0.add(1023), 7);
+            sra_release_video(saved.0, saved.1);
+        }
     }
 }

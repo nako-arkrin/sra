@@ -11,6 +11,9 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 const PROBE: Duration = Duration::from_millis(750);
+// Bound only the transport handshake. User approval and established sessions
+// have separate deadlines; never wait the full QUIC idle timeout on a dead address.
+const DIRECT_TIMEOUT: Duration = Duration::from_secs(6);
 const CLOSE_DRAIN: Duration = Duration::from_millis(750);
 pub(crate) const MAX_DIRECT_ADDRESSES: usize = 4;
 
@@ -96,7 +99,9 @@ pub(crate) async fn connect(
             .context("direct connection timed out")
             .and_then(std::convert::identity)
     } else {
-        direct.await
+        tokio::time::timeout(DIRECT_TIMEOUT, direct)
+            .await
+            .context("direct connection timed out")?
     };
     let direct_error = match direct_result {
         Ok(path) => return Ok(path),

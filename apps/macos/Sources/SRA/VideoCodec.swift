@@ -55,6 +55,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
         let height: Int
         let codec: UInt8
         var frameIndex: Int64 = 0
+        var lastRequestedBitrate: Int?
 
         init(session: VTCompressionSession, width: Int, height: Int, codec: UInt8) {
             self.session = session
@@ -330,7 +331,8 @@ final class VideoToolboxCodec: @unchecked Sendable {
         width: Int,
         height: Int,
         forceKeyframe: Bool,
-        preferHEVC: Bool = true
+        preferHEVC: Bool = true,
+        bitratePercent: Int = 100
     ) -> (codec: UInt8, keyframe: Bool, data: Data, encodeUs: UInt32)? {
         guard width >= 2, height >= 2, width <= Self.maxWidth, height <= Self.maxHeight else {
             return nil
@@ -352,6 +354,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
             needKeyframe = true
         }
 
+        Self.applyBitrate(to: state, percent: bitratePercent)
         let start = CFAbsoluteTimeGetCurrent()
         let pts = CMTime(value: state.frameIndex, timescale: 60)
         let duration = CMTime(value: 1, timescale: 60)
@@ -436,14 +439,28 @@ final class VideoToolboxCodec: @unchecked Sendable {
             key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
             value: NSNumber(value: 120)
         )
-        let bitrate = max(4_000_000, min(25_000_000, width * height * (useHEVC ? 6 : 8)))
-        VTSessionSetProperty(
-            session,
-            key: kVTCompressionPropertyKey_AverageBitRate,
-            value: NSNumber(value: bitrate)
-        )
+        let state = EncoderState(session: session, width: width, height: height, codec: codecTag)
+        Self.applyBitrate(to: state, percent: 100)
         VTCompressionSessionPrepareToEncodeFrames(session)
-        return EncoderState(session: session, width: width, height: height, codec: codecTag)
+        return state
+    }
+
+    static func targetBitrate(width: Int, height: Int, hevc: Bool, percent: Int) -> Int {
+        let normal = max(4_000_000, min(25_000_000, width * height * (hevc ? 6 : 8)))
+        return max(1_000_000, normal * min(100, max(10, percent)) / 100)
+    }
+
+    private static func applyBitrate(to state: EncoderState, percent: Int) {
+        let bitrate = targetBitrate(width: state.width, height: state.height,
+                                    hevc: state.codec == codecHEVC, percent: percent)
+        guard state.lastRequestedBitrate != bitrate else { return }
+        // Keep the reference chain intact even when a codec rejects live changes.
+        let status = VTSessionSetProperty(state.session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                          value: NSNumber(value: bitrate))
+        state.lastRequestedBitrate = bitrate
+        if status != noErr {
+            StageDiagnostics.record(.host, .bitrateRejected, code: Int(status))
+        }
     }
 
     private static func makeDecoder(format: CMVideoFormatDescription) -> VTDecompressionSession? {

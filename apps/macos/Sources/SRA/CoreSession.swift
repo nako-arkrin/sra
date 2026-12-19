@@ -2,6 +2,7 @@ import AppKit
 import CSRA
 import Foundation
 import OSLog
+import Network
 
 struct PairingPrompt: Identifiable {
     static let lifetime: Duration = .seconds(30)
@@ -198,6 +199,7 @@ final class CoreSession: ObservableObject {
     @Published var shareAppAudio: Bool {
         didSet {
             defaults.set(shareAppAudio, forKey: "shareAppAudio")
+            if let handle { sra_set_host_audio_allowed(handle, shareAppAudio) }
             if !shareAppAudio { hostBackend?.stopAudio() }
         }
     }
@@ -296,7 +298,9 @@ final class CoreSession: ObservableObject {
     private var catalogRefresh: [String: ContinuousClock.Instant] = [:]
     private var role: DeviceRole?
     private var screenObserver: NSObjectProtocol?
-    private var timer: Task<Void, Never>?
+    private var pairingExpiry: Task<Void, Never>?
+    private var presenceMonitor: NWPathMonitor?
+    private var presenceFallback: Task<Void, Never>?
     @Published private var promptQueue: [PairingPrompt] = []
     private var approvedHostPeers: [String: ContinuousClock.Instant] = [:]
 
@@ -364,6 +368,10 @@ final class CoreSession: ObservableObject {
                         let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
                         do {
                             try owner.trust.savePeers(Data(bytes: bytes, count: Int(count)))
+                            DispatchQueue.main.async {
+                                guard let session = owner.session, session.generation == owner.generation else { return }
+                                session.pollTrust()
+                            }
                             return 0
                         } catch {
                             return -1
@@ -372,13 +380,13 @@ final class CoreSession: ObservableObject {
                         guard let context, let json, count <= Int.max else { return }
                         let contextObject = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
                         let data = Data(bytes: json, count: Int(count))
-                        if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                           message["event"] as? String == "reconnecting" ||
+                        guard let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                        if message["event"] as? String == "reconnecting" ||
                            (message["data"] as? [String: Any])?["WindowCreate"] != nil {
                             contextObject.separateFrames()
                         }
                         DispatchQueue.main.async {
-                            contextObject.session?.event(data, generation: contextObject.generation)
+                            contextObject.session?.event(message, generation: contextObject.generation)
                         }
                     }, Self.experimentalRemoteWindows ? { context, window, width, height, rgba, count in
                         guard let context, let rgba, width > 0, height > 0, width <= 4096, height <= 2160,
@@ -411,15 +419,24 @@ final class CoreSession: ObservableObject {
                 deviceID = id.map { String(format: "%02x", $0) }.joined()
             }
             if Self.experimentalRemoteWindows {
-                sra_set_video_callback(handle) { context, window, width, height, codec, keyframe, data, count in
-                    guard let context, let data, width > 0, height > 0, width <= 4096, height <= 2160,
-                          count > 0, count <= UInt(4096 * 2160 * 4) else { return }
+                sra_set_owned_video_callback(handle) { context, window, width, height, codec, keyframe, data, count in
+                    guard let data else { return }
+                    guard let context, width > 0, height > 0, width <= 4096, height <= 2160,
+                          count > 0, count <= UInt(4096 * 2160 * 4) else {
+                        sra_release_video(data, count)
+                        return
+                    }
                     let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
-                    let payload = Data(bytes: data, count: Int(count))
+                    let receivedNs = DispatchTime.now().uptimeNanoseconds
+                    // The proxy writer may outlive the session. The final Data owner releases Rust memory.
+                    let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: data), count: Int(count),
+                                       deallocator: .custom { pointer, length in
+                        sra_release_video(pointer.assumingMemoryBound(to: UInt8.self), UInt(length))
+                    })
                     DispatchQueue.main.async {
                         guard let session = owner.session, session.generation == owner.generation else { return }
                         session.displayRemoteVideo(payload, window: window, width: Int(width), height: Int(height),
-                                                   codec: codec, keyframe: keyframe)
+                                                   codec: codec, keyframe: keyframe, receivedNs: receivedNs)
                     }
                 }
                 sra_set_audio_callback(handle) { context, instance, pcm, count in
@@ -456,7 +473,7 @@ final class CoreSession: ObservableObject {
                           bodySize <= VideoToolboxCodec.maxDecodeRequestBytes else { return -1 }
                     let eventContext = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
                     let operation = String(decoding: UnsafeBufferPointer(start: op, count: Int(opSize)), as: UTF8.self)
-                    let request = Data(bytes: body, count: Int(bodySize))
+                    let request = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: body), count: Int(bodySize), deallocator: .none)
                     guard let bytes = eventContext.videoCodec.handleRequest(operation, body: request) else { return -1 }
                     if bytes.isEmpty { return 0 }
                     guard let reply else { return -1 }
@@ -469,24 +486,15 @@ final class CoreSession: ObservableObject {
             if role?.hosts == true { startHost(handle, context: context) }
             if connects { _ = sra_discover(handle, 1_500) }
             if screenObserver == nil {
-            screenObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didChangeScreenParametersNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, Self.experimentalRemoteWindows, self.connected != nil, !self.reconnecting else { return }
-                    self.sendClientDisplayMetrics()
-                }
-            }
-        }
-        timer = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(300))
-                    guard !Task.isCancelled, let self else { return }
-                    self.expirePairingPrompts()
-                    self.pollTrust()
-                    if self.hostPort != nil { self.syncTailscalePresenceResponder() }
+                screenObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didChangeScreenParametersNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, Self.experimentalRemoteWindows, self.connected != nil, !self.reconnecting else { return }
+                        self.sendClientDisplayMetrics()
+                    }
                 }
             }
         } catch {
@@ -504,6 +512,13 @@ final class CoreSession: ObservableObject {
             guard let self, self.generation == generation, let handle = self.handle else { return false }
             return sra_peer_is_trusted_for(handle, peer, true)
         })
+        hostBackend?.frameReady = { [weak self] in
+            // Resolve the live handle on the main actor, never retain a raw pointer on the capture queue.
+            DispatchQueue.main.async {
+                guard let self, self.generation == generation, let handle = self.handle else { return }
+                sra_notify_frame_ready(handle)
+            }
+        }
         let platform: SraPlatformCallback = { context, op, opSize, body, bodySize, reply, replyContext in
             guard let context, let op, let body, opSize <= 128,
                   !Thread.isMainThread else { return -1 }
@@ -523,7 +538,7 @@ final class CoreSession: ObservableObject {
             if operation == "video_encode" || operation == "video_reset" {
                 let maxSize = operation == "video_encode" ? VideoToolboxCodec.maxEncodeRequestBytes : 64 * 1024
                 guard bodySize <= maxSize else { return -1 }
-                let request = Data(bytes: body, count: Int(bodySize))
+                let request = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: body), count: Int(bodySize), deallocator: .none)
                 guard let bytes = eventContext.videoCodec.handleRequest(operation, body: request) else { return -1 }
                 if bytes.isEmpty { return 0 }
                 guard let reply else { return -1 }
@@ -533,6 +548,14 @@ final class CoreSession: ObservableObject {
             }
             guard bodySize <= 64 * 1024 else { return -1 }
             let request = Data(bytes: body, count: Int(bodySize))
+            // Diagnostic events have no response payload. Never block the QUIC loop on logging.
+            if operation == "window_stage" {
+                Task { @MainActor in
+                    guard let session = eventContext.session, session.generation == eventContext.generation else { return }
+                    _ = await session.hostBackend?.request(operation, body: request)
+                }
+                return 0
+            }
             let response = PlatformResponse()
             Task { @MainActor in
                 if let session = eventContext.session, session.generation == eventContext.generation {
@@ -556,15 +579,17 @@ final class CoreSession: ObservableObject {
             error = CoreError.failed.localizedDescription
             return
         }
+        sra_set_host_audio_allowed(handle, shareAppAudio)
         updateHostPolicies()
     }
 
     private func stopHost(_ handle: OpaquePointer) {
-        presenceSharing.stop()
+        stopPresenceMonitor()
         stopRouterPortMapper()
         stopHostSignalingDaemon()
         if let token = prompt?.hostToken { _ = sra_pair_approve(handle, token, false) }
         for token in promptQueue.compactMap(\.hostToken) { _ = sra_pair_approve(handle, token, false) }
+        pairingExpiry?.cancel()
         promptQueue.removeAll { $0.host }
         if prompt?.host == true { prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst() }
         _ = sra_stop_host(handle)
@@ -905,6 +930,19 @@ final class CoreSession: ObservableObject {
     private func clearPairingPrompt(_ id: PairingPrompt.ID) {
         promptQueue.removeAll { $0.id == id }
         if prompt?.id == id { prompt = promptQueue.isEmpty ? nil : promptQueue.removeFirst() }
+        schedulePairingExpiry()
+    }
+
+    private func schedulePairingExpiry() {
+        pairingExpiry?.cancel()
+        let requests = [prompt].compactMap { $0 } + promptQueue
+        guard let deadline = requests.filter({ $0.host }).map(\.deadline).min() else { return }
+        pairingExpiry = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.expirePairingPrompts()
+        }
     }
 
     private func expirePairingPrompts() {
@@ -1433,19 +1471,19 @@ final class CoreSession: ObservableObject {
         }
     }
 
-    private func displayRemoteVideo(_ data: Data, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool) {
+    private func displayRemoteVideo(_ data: Data, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         guard connected != nil, !disconnecting, reconnectSnapshot?.missing.contains(window) != true else { return }
         if let app = remoteWindows[window] {
             if launchWatch.end(window: window) { recordFirstFrame(window) }
             proxies[app]?.proxy.channel.displayVideo(data, id: window, width: width, height: height,
-                                                     codec: codec, keyframe: keyframe)
+                                                     codec: codec, keyframe: keyframe, receivedNs: receivedNs)
         } else if pendingWindows[window] != nil {
             openPendingWindow(window)
             if let app = remoteWindows[window] {
                 if launchWatch.end(window: window) { recordFirstFrame(window) }
                 proxies[app]?.proxy.channel.displayVideo(data, id: window, width: width, height: height,
-                                                         codec: codec, keyframe: keyframe)
+                                                         codec: codec, keyframe: keyframe, receivedNs: receivedNs)
             }
         }
         #endif
@@ -2110,6 +2148,38 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    private func startPresenceMonitor() {
+        stopPresenceMonitor()
+        guard hostPort != nil else { return }
+        syncTailscalePresenceResponder()
+        let monitor = NWPathMonitor()
+        presenceMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] _ in
+            DispatchQueue.main.async {
+                guard let self, let monitor, self.presenceMonitor === monitor else { return }
+                self.syncTailscalePresenceResponder()
+            }
+        }
+        monitor.start(queue: .global(qos: .utility))
+        // A utun address or occupied discovery port can change without a default path change.
+        presenceFallback = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(15), tolerance: .seconds(2)) }
+                catch { return }
+                guard let self, !Task.isCancelled, self.hostPort != nil else { return }
+                self.syncTailscalePresenceResponder()
+            }
+        }
+    }
+
+    private func stopPresenceMonitor() {
+        presenceMonitor?.cancel()
+        presenceMonitor = nil
+        presenceFallback?.cancel()
+        presenceFallback = nil
+        presenceSharing.stop()
+    }
+
     private func syncTailscalePresenceResponder() {
         let id = deviceID
         let name = self.name
@@ -2234,9 +2304,8 @@ final class CoreSession: ObservableObject {
         }
     }
 
-    private func event(_ raw: Data, generation: UUID) {
+    private func event(_ envelope: [String: Any], generation: UUID) {
         guard generation == self.generation, let handle,
-              let envelope = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
               let kind = envelope["event"] as? String else { return }
         let payload = envelope["data"] as? [String: Any] ?? [:]
         if let hostGeneration = (payload["host_generation"] as? NSNumber)?.uint64Value,
@@ -2247,7 +2316,7 @@ final class CoreSession: ObservableObject {
             hosting = true
             hostPort = (payload["port"] as? NSNumber)?.uint16Value
             if let hostPort { defaults.set(Int(hostPort), forKey: "lastHostUDPPort") }
-            syncTailscalePresenceResponder()
+            startPresenceMonitor()
             syncRouterPortMapper()
             syncHostSignalingDaemon()
         case "host_peer":
@@ -2310,6 +2379,7 @@ final class CoreSession: ObservableObject {
             let request = PairingPrompt(id: id, peer: peer, device: displayName(peer), code: code,
                                         deadline: .now.advanced(by: PairingPrompt.lifetime))
             if prompt == nil { prompt = request } else { promptQueue.append(request) }
+            if request.host { schedulePairingExpiry() }
         case "pairing_closed":
             guard let token = (payload["token"] as? NSNumber)?.uint64Value else { return }
             clearPairingPrompt(.host(token))
@@ -2426,8 +2496,11 @@ final class CoreSession: ObservableObject {
         case "latency":
             guard connected != nil, !disconnecting,
                   let id = payload["window"] as? UInt64,
-                  let data = try? JSONSerialization.data(withJSONObject: payload),
-                  let latency = try? JSONDecoder().decode(StageLatency.self, from: data) else { return }
+                  let rtt = payload["rtt_us"] as? UInt32 else { return }
+            let latency = StageLatency(captureUs: payload["capture_us"] as? UInt32,
+                                       encodeUs: payload["encode_us"] as? UInt32, rttUs: rtt,
+                                       decodeUs: payload["decode_us"] as? UInt32,
+                                       sendQueueUs: payload["send_queue_us"] as? UInt32)
             let now = ContinuousClock.now
             if stageLatency != latency, summaryLatencyThrottle.allowsUpdate(at: now) {
                 stageLatency = latency
@@ -2624,12 +2697,12 @@ final class CoreSession: ObservableObject {
     }
 
     private func stop() {
-        timer?.cancel()
+        pairingExpiry?.cancel()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
             self.screenObserver = nil
         }
-        presenceSharing.stop()
+        stopPresenceMonitor()
         stopRouterPortMapper()
         stopHostSignalingDaemon()
         closeSignalingBridges()

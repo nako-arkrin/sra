@@ -16,6 +16,7 @@ enum StageDiagnostics {
         case windowEnumerationError = "window_enumeration_error", windowCandidate = "window_candidate"
         case windowCreate = "window_create", windowCreateSent = "window_create_sent"
         case windowPolicyRejected = "window_session_policy_rejected", windowClosed = "window_closed"
+        case bitrateRejected = "bitrate_rejected"
         case streamStarted = "scstream_start_ok", streamError = "scstream_failed", streamStopped = "scstream_stopped"
         case streamFallback = "scstream_fallback", screenshotError = "fallback_screenshot_error"
         case firstFrameSent = "first_frame_sent", firstFrameDecoded = "first_frame_decoded"

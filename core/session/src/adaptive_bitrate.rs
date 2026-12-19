@@ -1,0 +1,93 @@
+use std::time::Duration;
+
+/// Session-wide percentage of each encoder's normal resolution-based target.
+/// BBR still owns transport pacing. Adjust only during sustained traffic.
+pub(crate) struct AdaptiveBitrate {
+    previous: quinn::PathStats,
+    percent: u8,
+    congested: bool,
+    healthy: u8,
+}
+
+impl AdaptiveBitrate {
+    pub fn new(previous: quinn::PathStats) -> Self {
+        Self {
+            previous,
+            percent: 100,
+            congested: false,
+            healthy: 0,
+        }
+    }
+
+    pub fn percent(&self) -> u8 {
+        self.percent
+    }
+
+    /// Sample at 500 ms intervals. A long baseline RTT alone is not congestion.
+    pub fn sample(&mut self, path: quinn::PathStats, blocked: Duration) {
+        let sent = path.sent_packets.saturating_sub(self.previous.sent_packets);
+        let lost = path.lost_packets.saturating_sub(self.previous.lost_packets);
+        self.previous = path;
+        let delay = path.rtt.saturating_sub(path.min_rtt).as_millis();
+        let loss = if sent >= 100 {
+            lost.saturating_mul(100) / sent
+        } else {
+            0
+        };
+        let busy = sent >= 32;
+        let severe = blocked >= Duration::from_millis(100) || (busy && delay >= 100) || loss >= 5;
+        let pressure = blocked >= Duration::from_millis(35) || (busy && delay >= 25) || loss >= 1;
+        if severe || (pressure && self.congested) {
+            let retain = if severe { 60 } else { 80 };
+            self.percent = ((u16::from(self.percent) * retain / 100) as u8).max(10);
+            self.healthy = 0;
+            self.congested = false;
+        } else if !pressure && busy && delay < 15 && lost == 0 {
+            self.congested = false;
+            self.healthy += 1;
+            if self.healthy >= 4 {
+                self.percent = (self.percent + 5).min(100);
+                self.healthy = 2;
+            }
+        } else {
+            self.congested = pressure;
+            self.healthy = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_idle_and_transient_spikes_then_recovers_under_load() {
+        let mut path = quinn::PathStats::default();
+        path.min_rtt = Duration::from_millis(140);
+        path.rtt = Duration::from_millis(178);
+        let mut rate = AdaptiveBitrate::new(path);
+        for _ in 0..5 {
+            rate.sample(path, Duration::ZERO);
+        }
+        path.sent_packets += 200;
+        rate.sample(path, Duration::ZERO);
+        assert_eq!(rate.percent(), 100);
+        path.sent_packets += 200;
+        rate.sample(path, Duration::ZERO);
+        assert_eq!(rate.percent(), 80);
+        path.rtt = path.min_rtt;
+        for _ in 0..4 {
+            path.sent_packets += 200;
+            rate.sample(path, Duration::ZERO);
+        }
+        assert_eq!(rate.percent(), 85);
+        path.sent_packets += 200;
+        path.lost_packets += 12;
+        rate.sample(path, Duration::ZERO);
+        assert_eq!(rate.percent(), 51);
+        for _ in 0..10 {
+            rate.sample(path, Duration::from_millis(110));
+        }
+        assert_eq!(rate.percent(), 10);
+    }
+}

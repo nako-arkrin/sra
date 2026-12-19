@@ -202,6 +202,7 @@ final class MacHostBackend {
     private var adoptedWindows: [CGWindowID: (app: InstalledApp, instance: UInt64)] = [:]
     private let windowCaptures = WindowCapturePool()
     private let videoCodec = VideoToolboxCodec()
+    var frameReady: @Sendable () -> Void = {}
     private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date, bounds: CGRect)?
     private var inputWindow: AXUIElement?
     private var inputFocusConfirmedAt: CFAbsoluteTime = 0
@@ -1194,8 +1195,10 @@ final class MacHostBackend {
                                      opaque: !isCustomPopover, useVideo: useZeroCopyVideo,
                                      stripOpaqueCorners: isNativeMenuPopover)
         let codec = self.videoCodec
-        let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh, makeSource: {
-            ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useZeroCopyVideo ? codec : nil)
+        let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh,
+                                               bitratePercent: request.bitratePercent, makeSource: {
+            ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useZeroCopyVideo ? codec : nil,
+                                     frameReady: self.frameReady)
         }, screenshot: {
             do {
                 let screenshotSize = WindowCaptureSize(width: size.width, height: size.height,

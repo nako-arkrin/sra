@@ -105,6 +105,7 @@ pub trait WindowCapture: Send + Sync {
         window: u64,
         refresh: bool,
         _allow_video: bool,
+        _bitrate_percent: u8,
     ) -> Result<CaptureUpdate> {
         self.capture_update(window, refresh)
     }

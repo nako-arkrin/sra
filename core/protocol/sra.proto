@@ -88,6 +88,8 @@ message FrameUpdate {
   VideoFrame video = 9;
   optional uint32 capture_us = 10;
   optional uint32 encode_us = 11;
+  // Completed frame waiting for the graphics writer, before QUIC writes.
+  optional uint32 send_queue_us = 12;
 }
 message Stream { WindowId window = 1; StreamId stream = 2; }
 message InputEvent {

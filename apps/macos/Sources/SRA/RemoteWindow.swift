@@ -498,6 +498,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
     func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
 
+    var videoQueueUs: UInt32?
     var stageLatency: StageLatency? { canvas.stageLatency }
     func updateLatency(_ latency: StageLatency?) {
         guard !isFloatingChild else { return }
@@ -1231,7 +1232,8 @@ final class StageLatencyHUD: NSVisualEffectView {
             label.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
             label.lineBreakMode = .byTruncatingTail
         }
-        let grid = NSGridView(views: [[labels[0], labels[1]], [labels[2], labels[3]]])
+        let grid = NSGridView(views: [[labels[0], labels[1]], [labels[2], labels[3]],
+                                      [labels[4], labels[5]]])
         grid.rowSpacing = 2
         grid.columnSpacing = 8
         grid.translatesAutoresizingMaskIntoConstraints = false

@@ -760,19 +760,19 @@ impl Node {
         rtt_us: u32,
     ) -> Result<()> {
         let window_id = frame.window.unwrap().value;
-        if self.callbacks.video.is_some()
+        if self.callbacks.video.callback.is_some()
             && let Some(status) = decoder.accept_passthrough_video(&frame)?
         {
             match status {
                 FrameStatus::Applied => {
-                    if let Some(video) = &frame.video {
+                    if let Some(video) = frame.video {
                         self.callbacks.video(
                             window_id,
                             frame.width,
                             frame.height,
                             video.codec as u8,
                             video.keyframe,
-                            &video.data,
+                            video.data,
                         );
                     }
                     self.callbacks.event(
@@ -782,7 +782,8 @@ impl Node {
                             "capture_us": frame.capture_us,
                             "encode_us": frame.encode_us,
                             "rtt_us": rtt_us,
-                            "decode_us": 0,
+                            "decode_us": null,
+                            "send_queue_us": frame.send_queue_us,
                         }),
                     );
                 }
@@ -815,6 +816,7 @@ impl Node {
                         "encode_us": frame.encode_us,
                         "rtt_us": rtt_us,
                         "decode_us": decode_us,
+                        "send_queue_us": frame.send_queue_us,
                     }),
                 );
             }

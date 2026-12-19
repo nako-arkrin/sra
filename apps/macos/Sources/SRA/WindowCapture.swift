@@ -7,11 +7,13 @@ struct WindowCaptureRequest: Decodable {
     let window: UInt64
     let refresh: Bool
     let allowVideo: Bool
+    let bitratePercent: Int
     let legacy: Bool
 
     private enum CodingKeys: String, CodingKey {
         case window, refresh
         case allowVideo = "allow_video"
+        case bitratePercent = "bitrate_percent"
     }
 
     init(from decoder: Decoder) throws {
@@ -19,12 +21,14 @@ struct WindowCaptureRequest: Decodable {
             self.window = window
             refresh = true
             allowVideo = false
+            bitratePercent = 100
             legacy = true
         } else {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             window = try values.decode(UInt64.self, forKey: .window)
             refresh = try values.decode(Bool.self, forKey: .refresh)
             allowVideo = try values.decodeIfPresent(Bool.self, forKey: .allowVideo) ?? false
+            bitratePercent = try values.decodeIfPresent(Int.self, forKey: .bitratePercent) ?? 100
             legacy = false
         }
     }
@@ -100,7 +104,8 @@ struct WindowCaptureSize: Equatable {
             ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             : kCVPixelFormatType_32BGRA
         config.minimumFrameInterval = CMTime(value: 16, timescale: 1_000)
-        config.queueDepth = useVideo ? 2 : 3
+        // One buffer may be encoding while the next is retained for the next pull.
+        config.queueDepth = 3
         config.scalesToFit = true
         return config
     }
@@ -190,7 +195,7 @@ protocol WindowFrameSource: AnyObject {
     func resize(to size: WindowCaptureSize) async throws
     func updateFilter(_ filter: SCContentFilter) async throws
     func stop() async
-    func frame(refresh: Bool) -> WindowCaptureFrame
+    func frame(refresh: Bool, bitratePercent: Int) async -> WindowCaptureFrame
 }
 
 extension WindowFrameSource {
@@ -201,7 +206,7 @@ extension WindowFrameSource {
 final class WindowCapturePool {
     private var captures: [UInt64: WindowCapture] = [:]
 
-    func frame(window: UInt64, size: WindowCaptureSize, refresh: Bool,
+    func frame(window: UInt64, size: WindowCaptureSize, refresh: Bool, bitratePercent: Int = 100,
                makeSource: () -> any WindowFrameSource, screenshot: () async -> Data?) async -> WindowCaptureFrame {
         let capture: WindowCapture
         if let existing = captures[window] {
@@ -210,7 +215,7 @@ final class WindowCapturePool {
             capture = WindowCapture(source: makeSource(), size: size, window: window)
             captures[window] = capture
         }
-        let frame = await capture.frame(size: size, refresh: refresh, screenshot: screenshot)
+        let frame = await capture.frame(size: size, refresh: refresh, bitratePercent: bitratePercent, screenshot: screenshot)
         return captures[window] === capture ? frame : .unavailable
     }
 
@@ -245,7 +250,7 @@ private final class WindowCapture {
         self.window = window
     }
 
-    func frame(size: WindowCaptureSize, refresh: Bool, screenshot: () async -> Data?) async -> WindowCaptureFrame {
+    func frame(size: WindowCaptureSize, refresh: Bool, bitratePercent: Int, screenshot: () async -> Data?) async -> WindowCaptureFrame {
         guard !stopped else { return .unavailable }
         if !fallback {
             if transition != nil { return .unchanged }
@@ -274,7 +279,8 @@ private final class WindowCapture {
                 }
                 return .unchanged
             }
-            let frame = source.frame(refresh: refresh)
+            let frame = await source.frame(refresh: refresh, bitratePercent: bitratePercent)
+            guard !stopped else { return .unavailable }
             if frame != .failed { return frame }
             StageDiagnostics.record(.host, .streamFallback, .unavailable, window: self.window)
             fallback = true
@@ -312,9 +318,10 @@ final class ScreenCaptureFrameSource: WindowFrameSource {
     private let output: WindowStreamOutput
     private var stream: SCStream?
 
-    init(filter: SCContentFilter, window: UInt64, videoCodec: VideoToolboxCodec? = nil) {
+    init(filter: SCContentFilter, window: UInt64, videoCodec: VideoToolboxCodec? = nil,
+         frameReady: @escaping @Sendable () -> Void = {}) {
         self.filter = filter
-        output = WindowStreamOutput(window: window, videoCodec: videoCodec)
+        output = WindowStreamOutput(window: window, videoCodec: videoCodec, frameReady: frameReady)
     }
 
     func start(size: WindowCaptureSize) async throws {
@@ -343,7 +350,9 @@ final class ScreenCaptureFrameSource: WindowFrameSource {
         try? await stream.stopCapture()
     }
 
-    func frame(refresh: Bool) -> WindowCaptureFrame { output.frame(refresh: refresh) }
+    func frame(refresh: Bool, bitratePercent: Int) async -> WindowCaptureFrame {
+        await output.readFrame(refresh: refresh, bitratePercent: bitratePercent)
+    }
 }
 
 final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
@@ -353,16 +362,18 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private var size: WindowCaptureSize?
     private var latest: Data?
     private var fresh = false
-    private var encodedQueue: [(keyframe: Bool, payload: Data)] = []
-    private var lastEncodedKeyframe: Data?
+    private let frameReady: @Sendable () -> Void
+    private var generation: UInt64 = 0
     private var latestPixelBuffer: CVPixelBuffer?
     private var forceNextKeyframe = true
     private var failed = false
     private var waitingSince: ContinuousClock.Instant?
 
-    init(window: UInt64? = nil, videoCodec: VideoToolboxCodec? = nil) {
+    init(window: UInt64? = nil, videoCodec: VideoToolboxCodec? = nil,
+         frameReady: @escaping @Sendable () -> Void = {}) {
         self.window = window
         self.videoCodec = videoCodec
+        self.frameReady = frameReady
     }
 
     func expect(_ size: WindowCaptureSize) {
@@ -370,8 +381,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             self.size = size
             latest = nil
             fresh = false
-            encodedQueue.removeAll()
-            lastEncodedKeyframe = nil
+            generation &+= 1
             latestPixelBuffer = nil
             forceNextKeyframe = true
             waitingSince = .now
@@ -384,8 +394,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             size = nil
             latest = nil
             fresh = false
-            encodedQueue.removeAll()
-            lastEncodedKeyframe = nil
+            generation &+= 1
             latestPixelBuffer = nil
             forceNextKeyframe = true
             waitingSince = nil
@@ -393,54 +402,56 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         if let win { videoCodec?.resetEncoder(window: win) }
     }
 
-    func frame(refresh: Bool) -> WindowCaptureFrame {
-        let (isVideo, state): (Bool, (failed: Bool, timedOut: Bool, queued: Data?, keyframe: Data?, pixel: CVPixelBuffer?, size: WindowCaptureSize?)) = lock.withLock {
-            let timedOut = waitingSince.map { $0.duration(to: .now) >= .seconds(2) } == true
-            if size?.useVideo == true && videoCodec != nil {
-                if failed || timedOut { return (true, (failed, timedOut, nil, nil, nil, size)) }
-                if refresh {
-                    if let keyIdx = encodedQueue.lastIndex(where: \.keyframe) {
-                        let packet = encodedQueue[keyIdx].payload
-                        encodedQueue.removeFirst(keyIdx + 1)
-                        return (true, (false, false, packet, nil, nil, size))
-                    }
-                    encodedQueue.removeAll()
-                    forceNextKeyframe = true
-                    return (true, (false, false, nil, lastEncodedKeyframe, latestPixelBuffer, size))
-                }
-                if !encodedQueue.isEmpty {
-                    let packet = encodedQueue.removeFirst().payload
-                    return (true, (false, false, packet, nil, nil, size))
-                }
-                return (true, (false, false, nil, nil, nil, size))
-            }
-            return (false, (failed, timedOut, nil, nil, nil, size))
+    // Run synchronous VideoToolbox work away from the main actor. The session
+    // has a single pull in flight and reserves graphics capacity before pulling.
+    func readFrame(refresh: Bool, bitratePercent: Int) async -> WindowCaptureFrame {
+        frame(refresh: refresh, bitratePercent: bitratePercent)
+    }
+
+    func frame(refresh: Bool, bitratePercent: Int = 100) -> WindowCaptureFrame {
+        lock.lock()
+        if failed || waitingSince.map({ $0.duration(to: .now) >= .seconds(2) }) == true {
+            lock.unlock()
+            return .failed
         }
-        if isVideo {
-            if state.failed || state.timedOut { return .failed }
-            if let queued = state.queued { return .frame(queued) }
-            if refresh, let win = window, let codec = videoCodec,
-               let pixel = state.pixel, let sz = state.size,
-               let encoded = codec.encodePixelBuffer(window: win, pixelBuffer: pixel,
-                                                     width: sz.width, height: sz.height,
-                                                     forceKeyframe: true) {
-                let packet = Self.packEncodedVideo(encoded, width: sz.width, height: sz.height)
-                lock.withLock {
-                    forceNextKeyframe = false
-                    lastEncodedKeyframe = packet
-                    waitingSince = nil
-                }
-                return .frame(packet)
-            }
-            if refresh, let keyframe = state.keyframe { return .frame(keyframe) }
+        guard fresh || refresh else {
+            lock.unlock()
             return .unchanged
         }
-        return lock.withLock {
-            if failed || waitingSince.map({ $0.duration(to: .now) >= .seconds(2) }) == true { return .failed }
-            guard let latest, fresh || refresh else { return .unchanged }
-            fresh = false
-            return .frame(latest)
+        fresh = false
+        guard let size, size.useVideo, let window, let videoCodec, let pixel = latestPixelBuffer else {
+            let bytes = latest
+            lock.unlock()
+            return bytes.map(WindowCaptureFrame.frame) ?? .unchanged
         }
+        let epoch = generation
+        let force = refresh || forceNextKeyframe
+        lock.unlock()
+
+        let encoded = videoCodec.encodePixelBuffer(window: window, pixelBuffer: pixel,
+                                                  width: size.width, height: size.height,
+                                                  forceKeyframe: force, bitratePercent: bitratePercent)
+        return lock.withLock {
+            guard generation == epoch, !failed else { return .unchanged }
+            guard let encoded, !force || encoded.keyframe else { return .failed }
+            forceNextKeyframe = false
+            return .frame(Self.packEncodedVideo(encoded, width: size.width, height: size.height))
+        }
+    }
+
+    // Coalesce BEFORE encoding. Discarding already encoded deltas would break
+    // the decoder reference chain and force large keyframes during congestion.
+    func receiveVideo(_ pixel: CVPixelBuffer) {
+        let notify = lock.withLock {
+            guard !failed, let size, size.useVideo, videoCodec != nil, window != nil,
+                  size.width == CVPixelBufferGetWidth(pixel),
+                  size.height == CVPixelBufferGetHeight(pixel) else { return false }
+            latestPixelBuffer = pixel
+            waitingSince = nil
+            defer { fresh = true }
+            return !fresh
+        }
+        if notify { frameReady() }
     }
 
     private static func packEncodedVideo(
@@ -466,12 +477,15 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         guard status == .complete,
               lock.withLock({ self.size?.width == size.width && self.size?.height == size.height && !failed }),
               let data = pixels() else { return }
-        lock.withLock {
-            guard self.size?.width == size.width && self.size?.height == size.height, !failed else { return }
+        let notify = lock.withLock {
+            guard self.size?.width == size.width && self.size?.height == size.height,
+                  self.size?.useVideo == false, !failed else { return false }
             latest = data
-            fresh = true
             waitingSince = nil
+            defer { fresh = true }
+            return !fresh
         }
+        if notify { frameReady() }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
@@ -493,35 +507,8 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         guard status == .complete else { return }
         let bufWidth = CVPixelBufferGetWidth(buffer)
         let bufHeight = CVPixelBufferGetHeight(buffer)
-        let videoTarget: (win: UInt64, codec: VideoToolboxCodec, forceKey: Bool)? = lock.withLock {
-            guard !failed, let expected = self.size, expected.useVideo,
-                  expected.width == bufWidth, expected.height == bufHeight,
-                  let win = self.window, let codec = self.videoCodec else { return nil }
-            let forceKey = self.forceNextKeyframe || self.encodedQueue.count >= 6
-            if self.encodedQueue.count >= 6 { self.encodedQueue.removeAll() }
-            self.latestPixelBuffer = buffer
-            return (win, codec, forceKey)
-        }
-        if let target = videoTarget {
-            guard let encoded = target.codec.encodePixelBuffer(
-                window: target.win,
-                pixelBuffer: buffer,
-                width: bufWidth,
-                height: bufHeight,
-                forceKeyframe: target.forceKey
-            ) else { return }
-            let packet = Self.packEncodedVideo(encoded, width: bufWidth, height: bufHeight)
-            lock.withLock {
-                guard !failed, self.size?.width == bufWidth, self.size?.height == bufHeight,
-                      self.size?.useVideo == true else { return }
-                if encoded.keyframe {
-                    encodedQueue.removeAll()
-                    lastEncodedKeyframe = packet
-                    forceNextKeyframe = false
-                }
-                encodedQueue.append((keyframe: encoded.keyframe, payload: packet))
-                waitingSince = nil
-            }
+        if CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            receiveVideo(buffer)
             return
         }
         let stripCorners = lock.withLock { self.size?.stripOpaqueCorners == true }

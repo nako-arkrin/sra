@@ -12,6 +12,11 @@ final class WindowCaptureTests: XCTestCase {
         XCTAssertEqual(current.window, 7)
         XCTAssertFalse(current.refresh)
         XCTAssertFalse(current.legacy)
+        XCTAssertEqual(current.bitratePercent, 100)
+        let reduced = try decoder.decode(WindowCaptureRequest.self,
+                                         from: Data(#"{"window":7,"refresh":true,"allow_video":true,"bitrate_percent":60}"#.utf8))
+        XCTAssertTrue(reduced.allowVideo)
+        XCTAssertEqual(reduced.bitratePercent, 60)
         let legacy = try decoder.decode(WindowCaptureRequest.self, from: Data("7".utf8))
         XCTAssertEqual(legacy.window, 7)
         XCTAssertTrue(legacy.refresh)
@@ -68,6 +73,48 @@ final class WindowCaptureTests: XCTestCase {
         XCTAssertEqual(pixels[(1 * w + 1) * 4 + 3], 0)
         XCTAssertEqual(pixels[(10 * w + 10) * 4 + 3], 255)
         XCTAssertEqual(pixels[(10 * w + 10) * 4], 76)
+    }
+
+    func testFrameReadyCoalescesUntilPulledAndSurvivesRefresh() {
+        let wake = expectation(description: "One wake per unread batch")
+        wake.expectedFulfillmentCount = 2
+        wake.assertForOverFulfill = true
+        let output = WindowStreamOutput(frameReady: { wake.fulfill() })
+        output.expect(size)
+        for i in 1...8 {
+            output.receive(status: .complete, size: size) { Data([UInt8(i)]) }
+        }
+        XCTAssertEqual(output.frame(refresh: false), .frame(Data([8])))
+        XCTAssertEqual(output.frame(refresh: false), .unchanged)
+        XCTAssertEqual(output.frame(refresh: true), .frame(Data([8])))
+        output.receive(status: .complete, size: size) { Data([9]) }
+        output.clear()
+        XCTAssertEqual(output.frame(refresh: true), .unchanged)
+        wait(for: [wake], timeout: 1)
+    }
+
+    func testVideoPullCoalescesBeforeEncodingAndRefreshesFromRetainedPixel() async throws {
+        guard VideoToolboxCodec.isAvailable else { throw XCTSkip("VideoToolbox unavailable") }
+        let output = WindowStreamOutput(window: 9, videoCodec: VideoToolboxCodec())
+        let size = WindowCaptureSize(width: 128, height: 128, useVideo: true)
+        output.expect(size)
+        defer { output.clear() }
+        for _ in 0..<8 {
+            var pixel: CVPixelBuffer?
+            let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary] as CFDictionary
+            XCTAssertEqual(CVPixelBufferCreate(nil, size.width, size.height,
+                                               kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                               attributes, &pixel), kCVReturnSuccess)
+            output.receiveVideo(try XCTUnwrap(pixel))
+        }
+        let first = await output.readFrame(refresh: false, bitratePercent: 100)
+        guard case .frame(let bytes) = first else { return XCTFail("Expected a video frame") }
+        XCTAssertGreaterThan(bytes.count, 15)
+        XCTAssertEqual(bytes[2], 1)
+        XCTAssertEqual(output.frame(refresh: false), .unchanged)
+        let refreshed = await output.readFrame(refresh: true, bitratePercent: 60)
+        guard case .frame(let key) = refreshed else { return XCTFail("Expected a refresh keyframe") }
+        XCTAssertEqual(key[2], 1)
     }
 
     func testStreamKeepsNewestFrameAndSkipsIdleWithoutScreenshots() async {
@@ -202,7 +249,7 @@ final class WindowCaptureTests: XCTestCase {
             finished.fulfill()
         }
 
-        func frame(refresh: Bool) -> WindowCaptureFrame { failed ? .failed : output.frame(refresh: refresh) }
+        func frame(refresh: Bool, bitratePercent: Int) -> WindowCaptureFrame { failed ? .failed : output.frame(refresh: refresh) }
         func waitForStart() async {
             let result = await XCTWaiter.fulfillment(of: [started], timeout: 2)
             XCTAssertEqual(result, .completed)

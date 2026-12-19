@@ -2,13 +2,15 @@ import Foundation
 
 struct StageLatency: Codable, Equatable {
     enum Stage: String, CaseIterable {
-        case capture, encode, rtt, decode
+        case capture, encode, rtt, decode, sendQueue, clientQueue
 
         func title(in bundle: Bundle = .main) -> String {
             switch self {
             case .capture: String(localized: "Frame Read", bundle: bundle)
             case .encode: String(localized: "Encode", bundle: bundle)
             case .rtt: String(localized: "Network RTT", bundle: bundle)
+            case .sendQueue: String(localized: "Send Queue", bundle: bundle)
+            case .clientQueue: String(localized: "Client Queue", bundle: bundle)
             case .decode: String(localized: "Decode", bundle: bundle)
             }
         }
@@ -17,13 +19,17 @@ struct StageLatency: Codable, Equatable {
     let captureUs: UInt32?
     let encodeUs: UInt32?
     let rttUs: UInt32
-    let decodeUs: UInt32
+    let decodeUs: UInt32?
+    var sendQueueUs: UInt32?
+    var clientQueueUs: UInt32?
 
     private enum CodingKeys: String, CodingKey {
         case captureUs = "capture_us"
         case encodeUs = "encode_us"
         case rttUs = "rtt_us"
         case decodeUs = "decode_us"
+        case sendQueueUs = "send_queue_us"
+        case clientQueueUs = "client_queue_us"
     }
 
     private func microseconds(_ stage: Stage) -> UInt32? {
@@ -32,6 +38,8 @@ struct StageLatency: Codable, Equatable {
         case .encode: encodeUs
         case .rtt: rttUs
         case .decode: decodeUs
+        case .sendQueue: sendQueueUs
+        case .clientQueue: clientQueueUs
         }
     }
 
@@ -47,7 +55,7 @@ struct StageLatency: Codable, Equatable {
     }
 
     func summary(in bundle: Bundle = .main) -> String {
-        Stage.allCases.map { label($0, in: bundle) }.joined(separator: " · ")
+        [Stage.capture, .encode, .rtt, .decode].map { label($0, in: bundle) }.joined(separator: " · ")
     }
 
     var slowestProcessingStage: Stage? {

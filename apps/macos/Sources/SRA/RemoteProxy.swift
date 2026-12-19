@@ -17,6 +17,7 @@ struct ProxyMessage: Codable {
     var codec: UInt8?
     var keyframe: Bool?
     var payloadLength: Int?
+    var receivedNs: UInt64?
     var localIME: Bool?
     var paused: Bool?
     var context: RemoteWindowContext?
@@ -74,10 +75,10 @@ final class ProxyChannel: @unchecked Sendable {
         }
     }
 
-    func displayVideo(_ data: Data, id: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool) {
+    func displayVideo(_ data: Data, id: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64) {
         writer.async {
             try? self.write(.init(kind: .videoFrame, id: id, width: width, height: height,
-                                  codec: codec, keyframe: keyframe, payloadLength: data.count), data: data)
+                                  codec: codec, keyframe: keyframe, payloadLength: data.count, receivedNs: receivedNs), data: data)
         }
     }
 
@@ -408,6 +409,11 @@ enum RemoteProxyHelper {
                 guard let w = message.width, let h = message.height else { return }
                 windows[message.id]?.display(data, width: w, height: h)
             case .videoFrame:
+                // DispatchTime uses the same monotonic clock across the client and its proxies.
+                if let start = message.receivedNs, let window = windows[message.id] {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if now >= start { window.videoQueueUs = UInt32(clamping: (now - start) / 1_000) }
+                }
                 guard let w = message.width, let h = message.height,
                       let codec = message.codec else { return }
                 windows[message.id]?.displayVideo(data, width: w, height: h, codec: codec, keyframe: message.keyframe == true)
@@ -462,7 +468,11 @@ enum RemoteProxyHelper {
                 }
                 windows[message.id]?.setReconnecting(reconnecting)
             case .latency:
-                windows[message.id]?.updateLatency(message.latency)
+                if let window = windows[message.id] {
+                    var sample = message.latency
+                    if sample?.decodeUs == nil { sample?.clientQueueUs = window.videoQueueUs }
+                    window.updateLatency(sample)
+                }
             case .latencyVisibility:
                 windows[message.id]?.setLatencyOverlayVisible(message.showLatencyOverlay == true)
             default: break

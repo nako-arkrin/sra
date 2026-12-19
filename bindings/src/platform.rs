@@ -133,7 +133,7 @@ impl WindowCapture for NativePlatform {
     }
 
     fn capture_update(&self, window: u64, refresh: bool) -> Result<CaptureUpdate> {
-        self.capture_update_with_video(window, refresh, false)
+        self.capture_update_with_video(window, refresh, false, 100)
     }
 
     fn capture_update_with_video(
@@ -141,10 +141,16 @@ impl WindowCapture for NativePlatform {
         window: u64,
         refresh: bool,
         allow_video: bool,
+        bitrate_percent: u8,
     ) -> Result<CaptureUpdate> {
         let bytes = self.request(
             "capture",
-            &serde_json::json!({ "window": window, "refresh": refresh, "allow_video": allow_video }),
+            &serde_json::json!({
+                "window": window,
+                "refresh": refresh,
+                "allow_video": allow_video,
+                "bitrate_percent": bitrate_percent,
+            }),
         )?;
         if bytes.is_empty() {
             return Ok(CaptureUpdate::Unavailable);
@@ -156,7 +162,10 @@ impl WindowCapture for NativePlatform {
         // Prefix 0x01 marks a hardware-encoded full-window video frame:
         // [0x01][codec: u8][keyframe: u8][width: u32 BE][height: u32 BE][encode_us: u32 BE][annex_b...]
         if bytes[0] == 1 {
-            ensure!(allow_video, "unexpected encoded video frame without video capability");
+            ensure!(
+                allow_video,
+                "unexpected encoded video frame without video capability"
+            );
             ensure!(bytes.len() > 15, "invalid platform encoded video header");
             let codec = VideoCodec::try_from(i32::from(bytes[1]))
                 .ok()

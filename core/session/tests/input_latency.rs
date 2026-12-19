@@ -101,6 +101,7 @@ async fn input_to_frame_latency() -> Result<()> {
     // Simulated app: repaints the window with a colour derived from the input count.
     let stop = Arc::new(AtomicBool::new(false));
     let app = std::thread::spawn({
+        let host = host.clone();
         let (platform, stop, id) = (platform.clone(), stop.clone(), window.value);
         move || {
             let mut seen = 0;
@@ -117,6 +118,7 @@ async fn input_to_frame_latency() -> Result<()> {
                             rgba,
                         },
                     );
+                    host.notify_frame_ready();
                 }
                 std::thread::sleep(Duration::from_micros(50));
             }
@@ -145,6 +147,7 @@ async fn input_to_frame_latency() -> Result<()> {
         loop {
             let body = tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??;
             if let Body::FrameUpdate(frame) = body {
+                assert!(frame.send_queue_us.is_some());
                 let decode_started = Instant::now();
                 decoder.apply(&frame)?;
                 let decode = decode_started.elapsed();

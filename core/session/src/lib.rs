@@ -1,3 +1,4 @@
+mod adaptive_bitrate;
 mod auth;
 mod files;
 mod host;

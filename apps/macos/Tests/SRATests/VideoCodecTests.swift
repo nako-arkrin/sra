@@ -3,6 +3,12 @@ import XCTest
 @testable import SRA
 
 final class VideoCodecTests: XCTestCase {
+    func testAdaptiveBitrateBoundsAndRecovery() {
+        XCTAssertEqual(VideoToolboxCodec.targetBitrate(width: 1920, height: 1080, hevc: true, percent: 60), 7_464_960)
+        XCTAssertEqual(VideoToolboxCodec.targetBitrate(width: 128, height: 128, hevc: false, percent: 10), 1_000_000)
+        XCTAssertEqual(VideoToolboxCodec.targetBitrate(width: 3840, height: 2160, hevc: false, percent: 100), 25_000_000)
+    }
+
     private func makeColorFrame(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> Data {
         var data = Data(count: width * height * 4)
         data.withUnsafeMutableBytes { raw in

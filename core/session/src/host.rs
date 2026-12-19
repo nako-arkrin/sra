@@ -78,7 +78,33 @@ const MAX_PENDING_HANDSHAKES: usize = 8;
 const MAX_PENDING_APPROVALS: usize = 2;
 const MAX_SUSPENDED_SESSIONS: usize = 16;
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
+const IDLE_CAPTURE_INTERVAL: Duration = Duration::from_millis(80);
+
+#[derive(Default)]
+struct CaptureCadence {
+    notified: bool,
+    unchanged_rounds: u8,
+}
+
+impl CaptureCadence {
+    fn after_round(&mut self, changed: bool) -> Duration {
+        if changed || !self.notified {
+            self.unchanged_rounds = 0;
+        } else {
+            self.unchanged_rounds = self.unchanged_rounds.saturating_add(1);
+        }
+        if self.unchanged_rounds >= 3 {
+            IDLE_CAPTURE_INTERVAL
+        } else {
+            CAPTURE_INTERVAL
+        }
+    }
+}
+
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(8);
+// New pixels already exist. Only coalesce near-simultaneous window notifications,
+// without applying the longer timer used for speculative input-driven polls.
+const READY_COALESCE_INTERVAL: Duration = Duration::from_millis(2);
 const INPUT_REPAINT_DELAY: Duration = Duration::from_millis(2);
 
 pub struct Host {
@@ -87,6 +113,8 @@ pub struct Host {
     platform: Arc<dyn HostPlatform>,
     policies: Mutex<BTreeMap<DeviceId, PeerPolicy>>,
     active: Semaphore,
+    frame_ready: tokio::sync::Notify,
+    audio_allowed: tokio::sync::watch::Sender<bool>,
     pending: Semaphore,
     approvals: Arc<Semaphore>,
     suspended: Mutex<BTreeMap<DeviceId, Suspended>>,
@@ -118,11 +146,25 @@ impl Host {
             platform,
             policies: Mutex::default(),
             active: Semaphore::new(1),
+            frame_ready: tokio::sync::Notify::new(),
+            audio_allowed: tokio::sync::watch::channel(true).0,
             pending: Semaphore::new(MAX_PENDING_HANDSHAKES),
             approvals: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             suspended: Mutex::default(),
             listen_port: None,
         }
+    }
+
+    /// A single active session polls all visible windows. Coalesce wakeups while
+    /// the graphics channel is full, without queuing one task per captured frame.
+    pub fn notify_frame_ready(&self) {
+        self.frame_ready.notify_one();
+    }
+
+    /// Stop the audio clock when the local host disables sharing, even if the
+    /// remote client still subscribes. Platform permission checks remain authoritative.
+    pub fn set_audio_allowed(&self, allowed: bool) {
+        self.audio_allowed.send_replace(allowed);
     }
 
     pub fn with_listen_port(mut self, port: u16) -> Self {
@@ -287,7 +329,11 @@ impl Host {
         let mut graphics_tx = channels.graphics.tx;
         let platform = &self.platform;
         let graphics = async move {
-            while let Some(frame) = frame_queue.recv().await {
+            while let Some(mut frame) = frame_queue.recv().await {
+                if let Body::FrameUpdate(update) = &mut frame.body {
+                    update.send_queue_us =
+                        Some(frame.queued_at.elapsed().as_micros().min(u32::MAX as u128) as u32);
+                }
                 let first = match &frame.body {
                     Body::FrameUpdate(frame) if frame.number == 1 => frame.window,
                     _ => None,
@@ -534,6 +580,7 @@ struct Runtime<'a> {
 }
 
 struct PendingFrame {
+    queued_at: Instant,
     body: Body,
     refreshed: Option<Arc<AtomicBool>>,
 }
@@ -543,6 +590,7 @@ struct CaptureWork {
     encoder: Encoder,
     slot: mpsc::OwnedPermit<PendingFrame>,
     refresh: bool,
+    bitrate_percent: u8,
 }
 
 impl CaptureWork {
@@ -553,7 +601,12 @@ impl CaptureWork {
         compression: Compression,
     ) -> (Self, Result<Option<sra_protocol::FrameUpdate>>) {
         let read_start = Instant::now();
-        let update = platform.capture_update_with_video(self.window, self.refresh, video.is_some());
+        let update = platform.capture_update_with_video(
+            self.window,
+            self.refresh,
+            video.is_some(),
+            self.bitrate_percent,
+        );
         let read_us = read_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
         let result = update.and_then(|update| match update {
             CaptureUpdate::Frame(image) => {
@@ -664,12 +717,21 @@ impl Runtime<'_> {
     ) -> Result<()> {
         let mut ticks = tokio::time::interval(Duration::from_millis(100));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut audio_setting = self.host.audio_allowed.subscribe();
+        let mut audio_allowed = *audio_setting.borrow_and_update();
         let mut audio_ticks = tokio::time::interval(Duration::from_millis(10));
         audio_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut app_ticks = tokio::time::interval(Duration::from_secs(1));
         app_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_capture = Instant::now();
         let mut earliest_capture = next_capture;
+        let mut round_started = next_capture;
+        let mut cadence = CaptureCadence::default();
+        let mut round_changed = false;
+        let mut rate = crate::adaptive_bitrate::AdaptiveBitrate::new(connection.stats().path);
+        let mut last_sample = next_capture;
+        let mut blocked = Duration::ZERO;
+        let mut waiting_for_slot = next_capture;
         let mut capture_order = VecDeque::new();
         let mut input_during_capture = false;
         let frames = self.frames.clone();
@@ -759,7 +821,10 @@ impl Runtime<'_> {
                         self.last_clipboard = Some(value);
                     }
                 }
-                _ = audio_ticks.tick(), if self.audio_enabled => {
+                _ = audio_setting.changed() => {
+                    audio_allowed = *audio_setting.borrow_and_update();
+                }
+                _ = audio_ticks.tick(), if self.audio_enabled && audio_allowed => {
                     self.send_audio(connection)?;
                 }
                 message = file.rx.receive() => {
@@ -767,16 +832,26 @@ impl Runtime<'_> {
                     let Body::FileTransfer(chunk) = message? else { anyhow::bail!("not a file transfer message"); };
                     self.handle_file_chunk(chunk, &policy, &mut control.tx).await?;
                 }
+                _ = self.host.frame_ready.notified(),
+                    if self.capture_job.is_none() && capture_order.is_empty() && self.has_capturable_window() =>
+                {
+                    cadence.notified = true;
+                    next_capture = next_capture.min(round_started + READY_COALESCE_INTERVAL);
+                }
                 _ = tokio::time::sleep_until(next_capture.into()),
                     if self.capture_job.is_none() && capture_order.is_empty() && self.has_capturable_window() =>
                 {
+                    round_started = Instant::now();
                     capture_order = self.capture_order().into();
+                    waiting_for_slot = Instant::now();
                 }
                 slot = frames.clone().reserve_owned(), if self.capture_job.is_none() && !capture_order.is_empty() => {
                     let slot = slot.context("graphics sender closed")?;
                     while let Some(window) = capture_order.pop_front() {
                         if self.can_capture(window) {
-                            let work = self.capture_work(window, slot);
+                            blocked = blocked.max(waiting_for_slot.elapsed());
+                            let mut work = self.capture_work(window, slot);
+                            work.bitrate_percent = rate.percent();
                             self.start_capture(work);
                             break;
                         }
@@ -785,16 +860,24 @@ impl Runtime<'_> {
                 captured = async { (&mut self.capture_job.as_mut().unwrap().task).await }, if self.capture_job.is_some() => {
                     let captured = captured?.context("graphics worker stopped")?;
                     let job = self.capture_job.take().unwrap();
+                    round_changed |= !matches!(&captured.1, Ok(None));
                     self.finish_capture(captured, job.disposition);
                     self.reset_retired_video();
                     let now = Instant::now();
+                    waiting_for_slot = now;
                     if capture_order.is_empty() {
                         earliest_capture = now + MIN_CAPTURE_INTERVAL;
-                        next_capture = if input_during_capture { earliest_capture } else { now + CAPTURE_INTERVAL };
+                        let interval = cadence.after_round(round_changed || input_during_capture);
+                        round_changed = false;
+                        next_capture = if input_during_capture { earliest_capture } else { now + interval };
                         input_during_capture = false;
                     }
                 }
                 _ = ticks.tick() => {
+                    if self.video_encoder.is_some() && last_sample.elapsed() >= Duration::from_millis(500) {
+                        rate.sample(connection.stats().path, std::mem::take(&mut blocked));
+                        last_sample = Instant::now();
+                    }
                     let policy = self.policy()?;
                     let allowed = self.input_cap && self.host.platform.remote_input_allowed();
                     let local = allowed && self.host.platform.local_input_active();
@@ -1488,6 +1571,7 @@ impl Runtime<'_> {
         let encoder = self.encoders.remove(&window).unwrap();
         CaptureWork {
             window,
+            bitrate_percent: 100,
             refresh: self.capture_refresh.contains(&window) || encoder.needs_lossless_recovery(),
             encoder,
             slot,
@@ -1551,6 +1635,7 @@ impl Runtime<'_> {
                     Some(sent)
                 });
                 slot.send(PendingFrame {
+                    queued_at: Instant::now(),
                     body: Body::FrameUpdate(frame),
                     refreshed,
                 });
@@ -1560,6 +1645,7 @@ impl Runtime<'_> {
                 self.capture_refresh.insert(window);
                 if !matches!(self.stale.insert(window, None), Some(None)) {
                     slot.send(PendingFrame {
+                        queued_at: Instant::now(),
                         body: Body::StreamResync(stream_for(window)),
                         refreshed: None,
                     });
@@ -1839,6 +1925,20 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[test]
+    fn idle_capture_slows_only_after_frame_notifications_and_quiet_rounds() {
+        let mut cadence = CaptureCadence::default();
+        for _ in 0..5 {
+            assert_eq!(cadence.after_round(false), CAPTURE_INTERVAL);
+        }
+        cadence.notified = true;
+        assert_eq!(cadence.after_round(false), CAPTURE_INTERVAL);
+        assert_eq!(cadence.after_round(false), CAPTURE_INTERVAL);
+        assert_eq!(cadence.after_round(false), IDLE_CAPTURE_INTERVAL);
+        assert_eq!(cadence.after_round(true), CAPTURE_INTERVAL);
+        assert_eq!(cadence.after_round(false), CAPTURE_INTERVAL);
+    }
 
     fn host() -> Host {
         Host::new(

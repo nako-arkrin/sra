@@ -126,6 +126,8 @@
 "Show Window Latency Overlay" = "显示窗口延迟浮层";
 "Frame Read" = "取帧";
 "Encode" = "编码";
+"Send Queue" = "发送排队";
+"Client Queue" = "客户端排队";
 "Network RTT" = "网络往返";
 "Decode" = "解码";
 "%@ ms" = "%@ 毫秒";

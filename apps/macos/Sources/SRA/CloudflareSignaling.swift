@@ -446,9 +446,12 @@ final class SignalingUDPBridge: @unchecked Sendable {
         let pSource = DispatchSource.makeReadSource(fileDescriptor: punchedFD, queue: queue)
         let bSource = DispatchSource.makeReadSource(fileDescriptor: bridgeFD, queue: queue)
 
+        // Both sources run on the same serial queue. Reuse one datagram buffer
+        // and yield between batches so video cannot starve reverse input/ACKs.
+        var buf = [UInt8](repeating: 0, count: 65_535)
+        let batchLimit = 32
         pSource.setEventHandler {
-            var buf = [UInt8](repeating: 0, count: 65_535)
-            while true {
+            for _ in 0..<batchLimit {
                 var sender = sockaddr_in()
                 var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let n = buf.withUnsafeMutableBytes { raw in
@@ -481,9 +484,8 @@ final class SignalingUDPBridge: @unchecked Sendable {
         pSource.setCancelHandler { Darwin.close(punchedFD) }
 
         bSource.setEventHandler {
-            var buf = [UInt8](repeating: 0, count: 65_535)
             var dst = peerAddr
-            while true {
+            for _ in 0..<batchLimit {
                 var sender = sockaddr_in()
                 var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let n = buf.withUnsafeMutableBytes { raw in
