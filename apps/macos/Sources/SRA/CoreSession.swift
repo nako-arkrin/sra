@@ -868,6 +868,10 @@ final class CoreSession: ObservableObject {
         disconnect(pauseAutomaticConnections: true)
     }
 
+    func disconnectForTermination() {
+        disconnect(pauseAutomaticConnections: false)
+    }
+
     private func disconnect(pauseAutomaticConnections: Bool) {
         if resolveTask != nil {
             resolveTask?.cancel()

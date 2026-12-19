@@ -185,6 +185,7 @@
 "Sharing Status" = "共享状态";
 "Setup Summary" = "设置摘要";
 "Not needed for this role" = "当前角色无需此权限";
+"Remote Session" = "远程会话";
 "Sharing service running" = "共享服务正在运行";
 "Waiting for permission or a network result" = "正在等待授权或网络检查结果";
 "Done" = "完成";

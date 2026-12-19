@@ -327,11 +327,18 @@ impl Node {
                     "reconnect_attempts": attempts,
                     "elapsed_ms": elapsed.unwrap_or_else(|| start.elapsed().as_millis()), }),
             );
+            // Interrupt even an in-flight write when the user disconnects.
+            let mut stop = commands.disconnect.clone();
             let reason = tokio::select! {
+                biased;
+                _ = stop.changed() => None,
                 result = self.interact(&mut client, &mut commands) => result.as_ref().err().map(crate::connection_failure_reason),
                 _ = path.closed() => Some("relay"),
             };
             commands.set_connected(false);
+            if reason.is_none() {
+                client.channels.control.tx.finish_control().await;
+            }
             client.close();
             path.drain_close().await;
             let Some(reason) = reason else {

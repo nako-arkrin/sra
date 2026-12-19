@@ -402,6 +402,9 @@ final class MacHostBackend {
         let wasEmpty = connectedPeers.isEmpty
         connectedPeers = peers
         if peers.isEmpty {
+            releaseInput()
+            stopAudio()
+            windowCaptures.retain(windows: [])
             preexistingWindowIDs.removeAll()
             virtualDisplayMoveAttempts.removeAll()
             adoptedWindows.removeAll()

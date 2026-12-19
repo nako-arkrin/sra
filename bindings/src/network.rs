@@ -114,7 +114,7 @@ pub(crate) async fn connect(
             && let Ok(route) = relay.punch(identity, host, local).await
             && let Ok(Ok(connection)) = tokio::time::timeout(
                 PROBE,
-                sra_transport::connect(&endpoint, route.address, host),
+                sra_transport::connect_session(&endpoint, route.address, host),
             )
             .await
         {
@@ -129,7 +129,7 @@ pub(crate) async fn connect(
             ));
         }
         let route = relay.route(identity, host, local).await?;
-        let connection = sra_transport::connect(&endpoint, route.address, host).await?;
+        let connection = sra_transport::connect_session(&endpoint, route.address, host).await?;
         return Ok((
             connection,
             Path {
@@ -174,7 +174,7 @@ async fn race_direct(addresses: &Addresses, host: DeviceId) -> Result<(quinn::Co
                 (Ipv6Addr::UNSPECIFIED, 0).into()
             };
             let endpoint = sra_transport::client(bind)?;
-            let connection = sra_transport::connect(&endpoint, address, host).await?;
+            let connection = sra_transport::connect_session(&endpoint, address, host).await?;
             anyhow::Ok((
                 connection,
                 Path {

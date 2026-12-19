@@ -90,7 +90,13 @@ impl ServerCertVerifier for PinnedServer {
     }
 }
 
-fn transport() -> Arc<TransportConfig> {
+// Interactive connections must release the single host slot promptly after
+// an abrupt network loss. Keep the long-lived outer relay registration separate.
+fn session_transport() -> Arc<TransportConfig> {
+    transport(Duration::from_secs(4), Duration::from_secs(1))
+}
+
+fn transport(idle: Duration, keep_alive: Duration) -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config
         .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
@@ -99,20 +105,26 @@ fn transport() -> Arc<TransportConfig> {
         .datagram_receive_buffer_size(Some(16 * 1024))
         .datagram_send_buffer_size(16 * 1024)
         .stream_receive_window((8u32 * 1024 * 1024).into())
-        .max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()))
-        .keep_alive_interval(Some(Duration::from_secs(15)));
+        .max_idle_timeout(Some(idle.try_into().unwrap()))
+        .keep_alive_interval(Some(keep_alive));
     Arc::new(config)
 }
 
 pub fn listen(address: SocketAddr, identity: &Identity) -> Result<Endpoint> {
-    Ok(Endpoint::server(server_config(identity)?, address)?)
+    Ok(Endpoint::server(
+        server_config(
+            identity,
+            transport(Duration::from_secs(60), Duration::from_secs(15)),
+        )?,
+        address,
+    )?)
 }
 
 pub fn listen_with_release(
     address: SocketAddr,
     identity: &Identity,
 ) -> Result<(Endpoint, mpsc::Receiver<()>)> {
-    let config = server_config(identity)?;
+    let config = server_config(identity, session_transport())?;
     let runtime = quinn::default_runtime().context("no async runtime found")?;
     let socket = runtime.wrap_udp_socket(UdpSocket::bind(address)?)?;
     let (socket, released) = listen_socket::track(socket);
@@ -121,7 +133,10 @@ pub fn listen_with_release(
     Ok((endpoint, released))
 }
 
-fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> {
+fn server_config(
+    identity: &Identity,
+    config_transport: Arc<TransportConfig>,
+) -> Result<quinn::ServerConfig> {
     let der = PrivatePkcs8KeyDer::from(identity.pkcs8()?);
     let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&der, &rcgen::PKCS_ED25519)?;
     let cert = rcgen::CertificateParams::new(vec![SERVER_NAME.into()])?.self_signed(&key)?;
@@ -133,7 +148,7 @@ fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> {
     .with_single_cert(vec![cert.der().clone()], der.into())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(transport());
+    config.transport_config(config_transport);
     Ok(config)
 }
 
@@ -146,6 +161,29 @@ pub async fn connect(
     address: SocketAddr,
     host: DeviceId,
 ) -> Result<Connection> {
+    connect_with_transport(
+        endpoint,
+        address,
+        host,
+        transport(Duration::from_secs(60), Duration::from_secs(15)),
+    )
+    .await
+}
+
+pub async fn connect_session(
+    endpoint: &Endpoint,
+    address: SocketAddr,
+    host: DeviceId,
+) -> Result<Connection> {
+    connect_with_transport(endpoint, address, host, session_transport()).await
+}
+
+async fn connect_with_transport(
+    endpoint: &Endpoint,
+    address: SocketAddr,
+    host: DeviceId,
+    config_transport: Arc<TransportConfig>,
+) -> Result<Connection> {
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -155,7 +193,7 @@ pub async fn connect(
     .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport());
+    config.transport_config(config_transport);
     Ok(endpoint.connect_with(config, address, SERVER_NAME)?.await?)
 }
 
@@ -191,6 +229,14 @@ pub struct Sender {
 }
 
 impl Sender {
+    /// A FIN is retransmitted until acknowledged. Keep the UDP bridge alive
+    /// during this bounded wait, even when the peer is already unreachable.
+    pub async fn finish_control(&mut self) {
+        if self.stream.finish().is_ok() {
+            let _ = tokio::time::timeout(Duration::from_millis(400), self.stream.stopped()).await;
+        }
+    }
+
     pub async fn send(&mut self, body: Body) -> Result<()> {
         let envelope = Envelope {
             sequence: self.sequence.advance()?,

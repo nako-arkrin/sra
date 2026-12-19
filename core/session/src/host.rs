@@ -414,8 +414,9 @@ impl Host {
             result = graphics => result,
             error = connection.closed() => Err(error.into()),
         };
-        self.platform.reset(runtime.input.reset());
+        // Publish disconnect before synchronous platform teardown can stall the UI.
         status(peer, false);
+        self.platform.reset(runtime.input.reset());
         if self.trust.knows_for(&peer, Direction::Inbound) {
             self.suspend(
                 peer,

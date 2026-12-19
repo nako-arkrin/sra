@@ -121,6 +121,15 @@ struct Launcher: View {
             if role.hosts {
                 Section("Sharing Status") {
                     LabeledContent("Status") { Text(sharingPaused ? "Sharing Stopped" : core.hosting ? "Sharing service running" : "Offline") }
+                    if core.hosting && !sharingPaused {
+                        LabeledContent("Remote Session") {
+                            if let peer = core.hostPeers.first {
+                                Text("Connected: \(peer.name)").foregroundStyle(.green)
+                            } else {
+                                Text("No connected devices").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                     if let id = core.deviceID, let shortCode = NetworkAddresses.shortPairingCode(for: id) {
                         LabeledContent("Short Pairing Code") {
                             Text(shortCode).font(.body.monospaced().bold()).textSelection(.enabled)

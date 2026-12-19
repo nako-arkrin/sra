@@ -158,6 +158,7 @@ struct SRAApp: App {
     }
 
     private func syncServices() {
+        appDelegate.core = model.core
         let configuration = serviceConfiguration
         model.core.start(role: configuration.activeRole, keepTrustWhenInactive: configuration.keepTrustWhenInactive)
     }
@@ -173,6 +174,26 @@ final class SRAApplicationDelegate: NSObject, NSApplicationDelegate {
     var keepRunningAfterLastWindow = false
     var dockStack: DockAppStack?
     weak var launcherWindow: NSWindow?
+    weak var core: CoreSession?
+    private var awaitingDisconnect = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if awaitingDisconnect { return .terminateLater }
+        guard let core, core.connected != nil else { return .terminateNow }
+        core.disconnectForTermination()
+        guard core.disconnecting else { return .terminateNow }
+        awaitingDisconnect = true
+        // Keep the signaling bridge alive long enough for the control FIN.
+        Task { @MainActor in
+            for _ in 0..<30 {
+                if !core.disconnecting { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            self.awaitingDisconnect = false
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !keepRunningAfterLastWindow

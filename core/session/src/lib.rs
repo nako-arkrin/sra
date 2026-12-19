@@ -269,7 +269,12 @@ impl Client {
         resume: Option<SessionId>,
         capabilities: &[Capability],
     ) -> Result<Self> {
-        let open = async { Ok((sra_transport::connect(endpoint, address, host).await?, ())) };
+        let open = async {
+            Ok((
+                sra_transport::connect_session(endpoint, address, host).await?,
+                (),
+            ))
+        };
         Ok(
             Self::connect_via(host, identity, trust, show_code, resume, capabilities, open)
                 .await?
