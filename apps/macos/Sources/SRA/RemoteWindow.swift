@@ -699,8 +699,90 @@ final class RemoteWindowControls: NSView {
 }
 
 @MainActor
-private final class WaitingFrameLabel: NSTextField {
+final class WaitingFrameIndicator: NSView {
+    private let icon = CALayer()
+    private let rings = [CALayer(), CALayer(), CALayer()]
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        // Each proxy runs from its own bundle with the remote app's Dock icon.
+        let image = Bundle.main.url(forResource: "Remote", withExtension: "icns")
+            .flatMap { NSImage(contentsOf: $0) } ?? NSApp.applicationIconImage
+        icon.contents = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        icon.contentsGravity = .resizeAspect
+        for ring in rings {
+            ring.borderWidth = 1.25
+            ring.opacity = 0
+            layer?.addSublayer(ring)
+        }
+        layer?.addSublayer(icon)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel(RemoteCanvas.waitingForFrameText())
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let side = min(bounds.width, bounds.height)
+        for item in rings + [icon] {
+            let size = side * (item === icon ? 0.4 : 1)
+            item.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+            item.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            if item !== icon {
+                item.cornerRadius = size / 2
+                item.borderColor = NSColor.controlAccentColor.cgColor
+            }
+        }
+        CATransaction.commit()
+    }
+
+    func show(_ visible: Bool) {
+        guard isHidden == visible else { return }
+        isHidden = !visible
+        updateMotion()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateMotion()
+    }
+
+    private func updateMotion() {
+        icon.removeAllAnimations()
+        rings.forEach { $0.removeAllAnimations() }
+        guard window != nil, !isHidden, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let pulse = CABasicAnimation(keyPath: "transform.scale")
+        pulse.fromValue = 0.92
+        pulse.toValue = 1.06
+        pulse.duration = 1.6
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        icon.add(pulse, forKey: "pulse")
+
+        let expand = CABasicAnimation(keyPath: "transform.scale")
+        expand.fromValue = 0.36
+        expand.toValue = 0.99
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [0, 0.32, 0]
+        fade.keyTimes = [0, 0.18, 1]
+        let wave = CAAnimationGroup()
+        wave.duration = 3.2
+        expand.duration = wave.duration
+        fade.duration = wave.duration
+        wave.animations = [expand, fade]
+        wave.repeatCount = .infinity
+        for (index, ring) in rings.enumerated() {
+            wave.timeOffset = Double(index) * wave.duration / Double(rings.count)
+            ring.add(wave, forKey: "ripple")
+        }
+    }
 }
 
 @MainActor
@@ -709,7 +791,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let deliver: (RemoteInput) -> Void
     var localIME: Bool
     private let composition = NSTextField(labelWithString: "")
-    private let waitingLabel = WaitingFrameLabel(labelWithString: "")
+    private let indicator = WaitingFrameIndicator()
     private var latencyHUD: StageLatencyHUD?
 
     static func waitingForFrameText(bundle: Bundle = .main) -> String {
@@ -717,12 +799,12 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     private(set) var isWaitingForFrame: Bool
-    var showsWaitingForFrame: Bool { !waitingLabel.isHidden }
+    var showsWaitingForFrame: Bool { !indicator.isHidden }
     var acceptsRemoteInteraction: Bool { !isWaitingForFrame && !reconnecting }
 
     func setWaitingForFrame(_ waiting: Bool) {
         isWaitingForFrame = waiting
-        waitingLabel.isHidden = !waiting || reconnecting
+        indicator.show(waiting && !reconnecting)
     }
     var stageLatency: StageLatency? {
         didSet {
@@ -768,7 +850,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var requestTextContext: ((String) -> Void)?
     var reconnecting = false {
         didSet {
-            waitingLabel.isHidden = !isWaitingForFrame || reconnecting
+            indicator.show(isWaitingForFrame && !reconnecting)
             if reconnecting {
                 discardHeldKeys()
                 cancelComposition()
@@ -858,20 +940,18 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         composition.backgroundColor = .textBackgroundColor
         composition.isHidden = true
         addSubview(composition)
-        waitingLabel.stringValue = Self.waitingForFrameText()
-        waitingLabel.font = .systemFont(ofSize: 15, weight: .medium)
-        waitingLabel.textColor = .secondaryLabelColor
-        waitingLabel.alignment = .center
-        waitingLabel.isEditable = false
-        waitingLabel.isSelectable = false
-        waitingLabel.translatesAutoresizingMaskIntoConstraints = false
-        waitingLabel.isHidden = !waitingForFrame
-        addSubview(waitingLabel, positioned: .below, relativeTo: composition)
+        indicator.translatesAutoresizingMaskIntoConstraints = false
+        indicator.show(waitingForFrame)
+        addSubview(indicator, positioned: .below, relativeTo: composition)
+        let preferred = indicator.widthAnchor.constraint(equalToConstant: 200)
+        preferred.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            waitingLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            waitingLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            waitingLabel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
-            waitingLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            indicator.centerXAnchor.constraint(equalTo: centerXAnchor),
+            indicator.centerYAnchor.constraint(equalTo: centerYAnchor),
+            indicator.heightAnchor.constraint(equalTo: indicator.widthAnchor),
+            indicator.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.9),
+            indicator.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, multiplier: 0.9),
+            preferred,
         ])
         registerForDraggedTypes([.fileURL])
     }

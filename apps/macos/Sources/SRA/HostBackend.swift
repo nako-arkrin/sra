@@ -196,6 +196,23 @@ final class MacHostBackend {
     private var launchDiagnostics: [pid_t: (until: ContinuousClock.Instant, next: ContinuousClock.Instant)] = [:]
     private var screenshotFailureAt: [UInt64: ContinuousClock.Instant] = [:]
     private var sessionPolicyLogged: Set<UInt64> = []
+    // Retain only the catalog entry during a short enumeration gap. Capture and
+    // input continue to require a surface in the current snapshot.
+    struct WindowGrace<Value> {
+        private var pending: [UInt64: (Value, ContinuousClock.Instant)] = [:]
+
+        mutating func reconcile(previous: [UInt64: Value], current: Set<UInt64>,
+                                now: ContinuousClock.Instant, eligible: (Value) -> Bool) -> [Value] {
+            for (id, value) in previous where !current.contains(id) && pending[id] == nil {
+                pending[id] = (value, now.advanced(by: .milliseconds(300)))
+            }
+            pending = pending.filter { id, entry in
+                !current.contains(id) && now < entry.1 && eligible(entry.0)
+            }
+            return pending.values.map { $0.0 }
+        }
+    }
+    private var windowGrace = WindowGrace<Surface>()
     private var windows: [UInt64: Surface] = [:]
     private var preexistingWindowIDs: Set<CGWindowID> = []
     private var virtualDisplayMoveAttempts: [CGWindowID: Int] = [:]
@@ -387,6 +404,7 @@ final class MacHostBackend {
         desktopBackdrop.hideAll()
         virtualDisplay.stop()
         windows.removeAll()
+        windowGrace = .init()
         preexistingWindowIDs.removeAll()
         virtualDisplayMoveAttempts.removeAll()
         adoptedWindows.removeAll()
@@ -402,6 +420,7 @@ final class MacHostBackend {
         let wasEmpty = connectedPeers.isEmpty
         connectedPeers = peers
         if peers.isEmpty {
+            windowGrace = .init()
             releaseInput()
             stopAudio()
             windowCaptures.retain(windows: [])
@@ -878,6 +897,7 @@ final class MacHostBackend {
         }
         guard let content, !stopped else {
             windows.removeAll()
+            windowGrace = .init()
             windowCaptures.retain(windows: [])
             audioDisplays.removeAll()
             shareableWindows.removeAll()
@@ -1064,6 +1084,32 @@ final class MacHostBackend {
                 StageDiagnostics.record(.host, .windowEnumeration, count: owned.count)
             }
         }
+        let held = windowGrace.reconcile(previous: windows, current: Set(next.keys), now: .now) { surface in
+            guard surface.parentID == nil, surface.window.windowLayer == 0,
+                  !connectedPeers.isEmpty, model.policy.shares(surface.app.id),
+                  let process = NSRunningApplication(processIdentifier: surface.pid),
+                  let recorded = processes[surface.pid], process.launchDate == recorded.launchDate,
+                  let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, surface.window.windowID)
+                    as? [[String: Any]],
+                  (info.first?[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == surface.pid
+            else { return false }
+            if let owned = ownedLaunches[surface.instance] {
+                return connectedPeers.contains(owned.peer) && canLaunch(owned.app, for: owned.peer)
+            }
+            return recorded.id == surface.instance
+        }
+        for surface in held {
+            // Rust still sees this ID, so it won't cancel held input on removal.
+            // A mouse-up arriving during the gap cannot target a missing surface.
+            if inputTarget?.windowID == surface.window.windowID { releaseInput() }
+            let rect = surface.window.frame
+            catalogEntries.append(["app": ["value": surface.app.id], "window": [
+                "window": ["value": surface.id], "instance": ["value": surface.instance],
+                "parent": NSNull(), "title": surface.window.title ?? surface.app.name,
+                "bounds": ["x": Int(rect.minX), "y": Int(rect.minY),
+                           "width": Int(rect.width), "height": Int(rect.height)]
+            ]])
+        }
         windows = next
         compositedChildIDs = nextComposited
         sessionPolicyLogged.formIntersection(next.keys)
@@ -1079,11 +1125,19 @@ final class MacHostBackend {
         return try? JSONSerialization.data(withJSONObject: catalogEntries)
     }
 
+    private func draggingSharedWindow(_ surface: Surface) -> Bool {
+        buttons & 1 != 0 && inputTarget?.windowID == surface.window.windowID &&
+            windows[surface.id]?.pid == surface.pid
+    }
+
     private func placeOnVirtualDisplay(_ surface: Surface, process: NSRunningApplication) -> Bool {
         guard virtualDisplay.enabled else { return true }
         let wid = surface.window.windowID
         let liveFrame = Self.liveWindowBounds(windowID: wid) ?? surface.window.frame
         if let owned = ownedLaunches[surface.instance], owned.identity == LaunchIdentity(process) {
+            if draggingSharedWindow(surface) {
+                return connectedPeers.contains(owned.peer) && canLaunch(owned.app, for: owned.peer)
+            }
             if virtualDisplayMoveAttempts[wid, default: 0] >= 3 { return true }
             let placed = virtualDisplay.placeWindow(liveFrame, launchEpoch: owned.placementEpoch,
                                                     ownerConnected: connectedPeers.contains(owned.peer),
@@ -1107,6 +1161,7 @@ final class MacHostBackend {
 
     private func moveSurfaceToVirtualDisplay(_ surface: Surface, maxAttempts: Int = 3) -> Bool {
         guard virtualDisplay.enabled, let bounds = virtualDisplay.bounds else { return true }
+        if draggingSharedWindow(surface) { return true }
         let liveFrame = Self.liveWindowBounds(windowID: surface.window.windowID) ?? surface.window.frame
         guard let destination = HostVirtualDisplay.destination(for: liveFrame, on: bounds) else {
             virtualDisplayMoveAttempts.removeValue(forKey: surface.window.windowID)

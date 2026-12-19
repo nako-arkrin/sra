@@ -131,6 +131,16 @@ final class LaunchStageWatchTests: XCTestCase {
         let window = RemoteWindow(surface: surface, deliver: { delivered.append($0) })
         let canvas = try XCTUnwrap(window.window?.contentView as? RemoteCanvas)
         XCTAssertTrue(window.isWaitingForFrame)
+        canvas.layoutSubtreeIfNeeded()
+        let indicator = try XCTUnwrap(canvas.subviews.compactMap { $0 as? WaitingFrameIndicator }.first)
+        XCTAssertEqual(indicator.frame.midX, canvas.bounds.midX, accuracy: 1)
+        XCTAssertEqual(indicator.frame.midY, canvas.bounds.midY, accuracy: 1)
+        let layers = try XCTUnwrap(indicator.layer?.sublayers)
+        XCTAssertNotNil(layers.last?.contents)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            XCTAssertNotNil(layers.last?.animation(forKey: "pulse"))
+            XCTAssertEqual(layers.filter { $0.animation(forKey: "ripple") != nil }.count, 3)
+        }
 
         let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 100, y: 100),
                                                      modifierFlags: [], timestamp: 1, windowNumber: 0,
@@ -148,8 +158,30 @@ final class LaunchStageWatchTests: XCTestCase {
         let validFrame = Data(repeating: 255, count: 2 * 2 * 4)
         window.display(validFrame, width: 2, height: 2)
         XCTAssertFalse(window.isWaitingForFrame)
+        XCTAssertTrue(indicator.isHidden)
+        XCTAssertTrue(layers.allSatisfy { $0.animationKeys()?.isEmpty ?? true })
         canvas.mouseDown(with: click)
         XCTAssertEqual(delivered.count, 1)
+    }
+
+    func testMissingWindowGraceDoesNotExtendOrSurviveRevocation() {
+        var grace = MacHostBackend.WindowGrace<String>()
+        let start = ContinuousClock.now
+        func snapshot(_ ms: Int, previous: [UInt64: String] = [:], visible: Bool = false,
+                      allowed: Bool = true) -> [String] {
+            grace.reconcile(previous: previous, current: visible ? [1] : [],
+                            now: start.advanced(by: .milliseconds(ms))) { _ in allowed }
+        }
+        XCTAssertEqual(snapshot(0, previous: [1: "app"]), ["app"])
+        XCTAssertEqual(snapshot(179), ["app"])
+        XCTAssertTrue(snapshot(180, visible: true).isEmpty)
+        XCTAssertTrue(snapshot(190).isEmpty)
+        XCTAssertEqual(snapshot(200, previous: [1: "app"]), ["app"])
+        XCTAssertEqual(snapshot(499), ["app"])
+        XCTAssertTrue(snapshot(500).isEmpty)
+        XCTAssertEqual(snapshot(600, previous: [1: "app"]), ["app"])
+        XCTAssertTrue(snapshot(601, allowed: false).isEmpty)
+        XCTAssertTrue(snapshot(602).isEmpty)
     }
 
     func testWindowCandidateFilterAcceptsActiveOffscreenWindowButRejectsInactiveOrSmall() {
