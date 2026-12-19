@@ -12,6 +12,7 @@ if [[ "$configuration" == integrated-preview ]]; then
     fi
     SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
     export SDKROOT
+    sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
     echo "Integrated preview SDK: $SDKROOT"
     integrated=true
     trial=true
@@ -56,6 +57,9 @@ if "$trial"; then
         guide=README.integration-preview.zh-Hans.md
         archive=SRA-Integrated-Preview.zip
         swift_build_options+=(-Xswiftc -DSRA_INTEGRATED_PREVIEW)
+        # Keep the linked SDK distinct from the minimum supported OS.
+        swift_build_options+=(-Xlinker -platform_version -Xlinker macos
+                              -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$sdk_version")
     fi
     package="$output/package"
     bundle="$package/$app_name.app"
@@ -64,6 +68,13 @@ if "$trial"; then
 fi
 swift build "${swift_build_options[@]}"
 binary_dir="$(swift build "${swift_build_options[@]}" --show-bin-path)"
+if "$integrated"; then
+    linked_sdk="$(xcrun vtool -show-build "$binary_dir/SRA" | awk '$1 == "sdk" {print $2}')"
+    if [[ "$linked_sdk" != "$sdk_version" ]]; then
+        echo "Linked SDK $linked_sdk differs from selected SDK $sdk_version" >&2
+        exit 1
+    fi
+fi
 mkdir -p "$bundle/Contents/MacOS"
 cp Info.plist "$bundle/Contents/Info.plist"
 cp "$binary_dir/SRA" "$bundle/Contents/MacOS/"
