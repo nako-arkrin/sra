@@ -59,9 +59,33 @@ final class ProxyChannel: @unchecked Sendable {
     }
 
     func start(receive: @escaping @MainActor (ProxyMessage, Data) -> Void, ended: @escaping @MainActor () -> Void) {
+        startReader(prepareVideo: false, receive: { message, data, _, _ in receive(message, data) }, ended: ended)
+    }
+
+    private let videoLock = NSLock()
+    private var queued: [UInt64: Int] = [:]
+
+    func startReader(prepareVideo: Bool, receive: @escaping @MainActor
+                     (ProxyMessage, Data, VideoToolboxCodec.DisplayPacket?, Bool) -> Void,
+                     ended: @escaping @MainActor () -> Void) {
         reader.async {
             while let (message, data) = try? self.read() {
-                DispatchQueue.main.async { receive(message, data) }
+                guard prepareVideo, message.kind == .videoFrame, let codec = message.codec else {
+                    DispatchQueue.main.async { receive(message, data, nil, false) }
+                    continue
+                }
+                guard let packet = VideoToolboxCodec.DisplayPacket(data, codec: codec) else { continue }
+                self.videoLock.withLock { self.queued[message.id, default: 0] += 1 }
+                DispatchQueue.main.async {
+                    let newer = self.videoLock.withLock {
+                        let count = (self.queued[message.id] ?? 1) - 1
+                        self.queued[message.id] = count > 0 ? count : nil
+                        return count
+                    }
+                    // Decode all reference frames, but don't present a backlog
+                    // of old images when a newer frame is already ready.
+                    receive(message, Data(), packet, newer > 0)
+                }
             }
             DispatchQueue.main.async { ended() }
         }
@@ -316,12 +340,12 @@ enum RemoteProxyHelper {
         delegate.onActivate = { stopLaunchBounce() }
         let refresh = Timer(timeInterval: 0.4, repeats: true) { _ in
             MainActor.assumeIsolated {
-                guard app.isActive, let id = keyID, windows[id]?.acceptsRemoteInteraction == true else { return }
+                guard app.isActive, let id = keyID, windows[id]?.allowsContextPoll == true else { return }
                 channel.send(.init(kind: .requestContext, id: id))
             }
         }
         RunLoop.main.add(refresh, forMode: .default)
-        channel.start { message, data in
+        channel.startReader(prepareVideo: true) { message, data, packet, hasNewer in
             switch message.kind {
             case .launching:
                 guard windows.isEmpty else { return }
@@ -421,9 +445,11 @@ enum RemoteProxyHelper {
                     let now = DispatchTime.now().uptimeNanoseconds
                     if now >= start { window.videoQueueUs = UInt32(clamping: (now - start) / 1_000) }
                 }
-                guard let w = message.width, let h = message.height,
-                      let codec = message.codec else { return }
-                windows[message.id]?.displayVideo(data, width: w, height: h, codec: codec, keyframe: message.keyframe == true)
+                guard let w = message.width, let h = message.height, let window = windows[message.id],
+                      let codec = message.codec, let packet else { return }
+                let behind = hasNewer && (window.videoQueueUs ?? 0) > 33_333
+                window.displayVideo(packet, width: w, height: h, codec: codec,
+                                    keyframe: message.keyframe == true, decodeOnly: behind)
             case .focus:
                 if message.id == 0 {
                     stopLaunchBounce()

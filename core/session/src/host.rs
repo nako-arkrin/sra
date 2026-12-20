@@ -107,6 +107,14 @@ const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(8);
 const READY_COALESCE_INTERVAL: Duration = Duration::from_millis(2);
 const INPUT_REPAINT_DELAY: Duration = Duration::from_millis(2);
 
+// QUIC accepts writes before packets hit the wire. Keep roughly one congestion
+// window in flight plus room for a frame and control traffic. Backpressure then
+// reaches the capture slot, where we can still replace unencoded pixels safely.
+fn interactive_send_window(cwnd: u64) -> u64 {
+    cwnd.saturating_add(64 * 1024)
+        .clamp(128 * 1024, 2 * 1024 * 1024)
+}
+
 pub struct Host {
     identity: Identity,
     trust: Trust,
@@ -750,7 +758,11 @@ impl Runtime<'_> {
         let mut round_started = next_capture;
         let mut cadence = CaptureCadence::default();
         let mut round_changed = false;
-        let mut rate = crate::adaptive_bitrate::AdaptiveBitrate::new(connection.stats().path);
+        let path = connection.stats().path;
+        if self.video_encoder.is_some() {
+            connection.set_send_window(interactive_send_window(path.cwnd));
+        }
+        let mut rate = crate::adaptive_bitrate::AdaptiveBitrate::new(path);
         let mut last_sample = next_capture;
         let mut blocked = Duration::ZERO;
         let mut waiting_for_slot = next_capture;
@@ -897,7 +909,9 @@ impl Runtime<'_> {
                 }
                 _ = ticks.tick() => {
                     if self.video_encoder.is_some() && last_sample.elapsed() >= Duration::from_millis(500) {
-                        rate.sample(connection.stats().path, std::mem::take(&mut blocked));
+                        let path = connection.stats().path;
+                        connection.set_send_window(interactive_send_window(path.cwnd));
+                        rate.sample(path, std::mem::take(&mut blocked));
                         last_sample = Instant::now();
                     }
                     let policy = self.policy()?;
@@ -1343,6 +1357,9 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
+        if request_id.is_none() && self.input.buttons != 0 {
+            return Ok(());
+        }
         if request_id.is_some() {
             let (start, count) = &mut self.window_context_refresh_budget;
             if start.elapsed() >= Duration::from_millis(200) {
@@ -1576,6 +1593,10 @@ impl Runtime<'_> {
         if let Some(last) = self.capture_cursor {
             let next = order.partition_point(|window| *window <= last);
             order.rotate_left(next);
+        }
+        // Sample the dragged window first, without skipping any other window.
+        if !self.pointer_buttons.is_empty() {
+            order.sort_by_key(|id| !self.pointer_buttons.contains_key(id));
         }
         order
     }
@@ -1947,6 +1968,13 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[test]
+    fn interactive_window_bounds_the_backlog() {
+        assert_eq!(interactive_send_window(0), 128 * 1024);
+        assert_eq!(interactive_send_window(256 * 1024), 320 * 1024);
+        assert_eq!(interactive_send_window(u64::MAX), 2 * 1024 * 1024);
+    }
 
     #[test]
     fn idle_capture_slows_only_after_frame_notifications_and_quiet_rounds() {
@@ -2345,6 +2373,17 @@ mod tests {
         assert!(runtime.ignore_interrupted_drag(&pointer(2)));
         assert!(runtime.ignore_interrupted_drag(&pointer(0)));
         assert!(!runtime.ignore_interrupted_drag(&pointer(1)));
+    }
+
+    #[test]
+    fn drag_prioritizes_its_window_without_starving_video() {
+        let host = host();
+        let (tx, _) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2, 3]);
+        runtime.pointer_buttons.insert(3, 1);
+        assert_eq!(runtime.capture_order(), [3, 1, 2]);
+        runtime.pointer_buttons.clear();
+        assert_eq!(runtime.capture_order(), [1, 2, 3]);
     }
 
     #[test]

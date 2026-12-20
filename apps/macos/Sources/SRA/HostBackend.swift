@@ -176,6 +176,15 @@ final class MacHostBackend {
     private let desktopBackdrop = HostDesktopBackdrop()
     private let accessibilityAllowed: () -> Bool
     private var connectedPeers: Set<String> = []
+    private var menuScan: Task<Void, Never>?
+    private var menuSnapshot: (window: UInt64, pid: pid_t, launch: Date,
+                               time: ContinuousClock.Instant, items: [RemoteWindowContext.Item])?
+
+    private func clearMenuSnapshot() {
+        menuScan?.cancel()
+        menuScan = nil
+        menuSnapshot = nil
+    }
     private var audioDisplays: [SCDisplay] = []
     private var shareableWindows: [SCWindow] = []
     private var shareableApplications: [SCRunningApplication] = []
@@ -411,6 +420,7 @@ final class MacHostBackend {
 
     func stop() {
         stopped = true
+        clearMenuSnapshot()
         HostLocalInput.stopMonitoring()
         stopAudio()
         windowCaptures.retain(windows: [])
@@ -437,6 +447,7 @@ final class MacHostBackend {
         connectedPeers = peers
         if !peers.isEmpty { prepareWallpaper() }
         if peers.isEmpty {
+            clearMenuSnapshot()
             windowGrace = .init()
             wallpaperTask = nil
             releaseInput()
@@ -1704,7 +1715,7 @@ final class MacHostBackend {
             return Data("null".utf8)
         }
         let app = AXUIElementCreateApplication(surface.pid)
-        let menus = menuTree(in: app).items
+        let menus = currentMenus(for: surface, launch: launchDate, peer: request.peer)
         let target = accessibilityWindow(surface, in: app)
         let focused = target.map { isFocused($0, in: app, pid: surface.pid) } ?? false
         let liveFrame = target.flatMap(accessibilityBounds)
@@ -1719,18 +1730,44 @@ final class MacHostBackend {
                                                             caret: caret, editableText: editable))
     }
 
-    private func axAttribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    // AX menu traversal can make hundreds of synchronous calls to another
+    // app. Never hold up the session/input loop for a periodic menu poll.
+    // Actions still re-read the live menu and verify focus before performing it.
+    private func currentMenus(for surface: Surface, launch: Date, peer: String) -> [RemoteWindowContext.Item] {
+        let id = surface.id, pid = surface.pid
+        let snapshot = menuSnapshot.flatMap { entry in
+            entry.window == id && entry.pid == pid && entry.launch == launch ? entry : nil
+        }
+        if menuScan == nil, buttons == 0,
+           snapshot.map({ $0.time.duration(to: .now) >= .milliseconds(800) }) ?? true {
+            menuScan = Task { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                let items = await Task.detached(priority: .utility) {
+                    self.menuTree(in: AXUIElementCreateApplication(pid)).items
+                }.value
+                guard !Task.isCancelled else { return }
+                self.menuScan = nil
+                guard self.windows[id]?.pid == pid, self.processes[pid]?.launchDate == launch,
+                      self.connectedPeers.contains(peer), self.screenRecordingAllowed(),
+                      self.canLaunch(surface.app.id, for: peer) else { return }
+                self.menuSnapshot = (id, pid, launch, .now, items)
+            }
+        }
+        return snapshot?.items ?? []
+    }
+
+    nonisolated private func axAttribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
         return value
     }
 
-    private func axElement(_ value: CFTypeRef?) -> AXUIElement? {
+    nonisolated private func axElement(_ value: CFTypeRef?) -> AXUIElement? {
         guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return unsafeDowncast(value, to: AXUIElement.self)
     }
 
-    private func menuTree(in app: AXUIElement) -> (items: [RemoteWindowContext.Item], actions: [String: AXUIElement]) {
+    nonisolated private func menuTree(in app: AXUIElement) -> (items: [RemoteWindowContext.Item], actions: [String: AXUIElement]) {
         guard let bar = axElement(axAttribute(app, kAXMenuBarAttribute)) else { return ([], [:]) }
         var budget = 240
         var titleBudget = 8_192

@@ -190,6 +190,29 @@ final class LaunchStageWatchTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstFrameRestoresCenteredSizeWithoutRemoteResize() throws {
+        let frame = NSRect(x: 30, y: 40, width: 600, height: 400)
+        let loading = FirstWindowTransition.loadingFrame(for: frame)
+        XCTAssertEqual(loading.width, 564)
+        XCTAssertEqual(loading.midX, frame.midX)
+        XCTAssertEqual(loading.midY, frame.midY)
+        let surface = RemoteSurface(window: .init(value: 4), app: nil, title: "Video",
+                                    bounds: .init(width: 600, height: 400))
+        let controller = RemoteWindow(surface: surface, animateEntry: true, deliver: { _ in },
+                                      requestResize: { _, _ in XCTFail("Local animation sent a resize") })
+        let window = try XCTUnwrap(controller.window)
+        let center = NSPoint(x: window.frame.midX, y: window.frame.midY)
+        controller.windowDidChangeScreen(Notification(name: NSWindow.didChangeScreenNotification, object: window))
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            XCTAssertEqual(window.frame.width, loading.width, accuracy: 1)
+        }
+        controller.display(Data(count: 600 * 400 * 4), width: 600, height: 400)
+        XCTAssertEqual(window.frame.width, 600, accuracy: 1)
+        XCTAssertEqual(window.frame.midX, center.x, accuracy: 1)
+        XCTAssertEqual(window.frame.midY, center.y, accuracy: 1)
+    }
+
+    @MainActor
     func testRapidDragKeepsFinalPositionBeforeRelease() throws {
         var sent: [RemoteInput] = []
         let canvas = RemoteCanvas(id: 1, deliver: { sent.append($0) })
@@ -200,8 +223,10 @@ final class LaunchStageWatchTests: XCTestCase {
                                             clickCount: 1, pressure: 1))
         }
         canvas.mouseDown(with: try mouse(.leftMouseDown, x: 10))
+        XCTAssertFalse(canvas.allowsContextPoll)
         for x in 20...100 { canvas.mouseDragged(with: try mouse(.leftMouseDragged, x: CGFloat(x))) }
         canvas.mouseUp(with: try mouse(.leftMouseUp, x: 110))
+        XCTAssertTrue(canvas.allowsContextPoll)
         let points = sent.compactMap { $0.event.pointer }
         XCTAssertLessThan(points.count, 83)
         XCTAssertEqual(points.first?.buttons, 1)

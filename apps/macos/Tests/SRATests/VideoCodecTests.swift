@@ -1,8 +1,32 @@
 import Foundation
+import CoreMedia
 import XCTest
 @testable import SRA
 
 final class VideoCodecTests: XCTestCase {
+    func testPreparedVideoKeepsReferenceFramesButOnlyDisplaysCurrentFrame() throws {
+        guard VideoToolboxCodec.isAvailable else { throw XCTSkip("VideoToolbox unavailable") }
+        let codec = VideoToolboxCodec()
+        var format: CMVideoFormatDescription?
+        for index in 0..<10 {
+            let pixels = makeColorFrame(width: 128, height: 128, r: UInt8(index * 20), g: 80, b: 20)
+            let frame = try XCTUnwrap(codec.encode(window: 11, width: 128, height: 128,
+                                                   forceKeyframe: index == 0, rgba: pixels))
+            let packet = try XCTUnwrap(VideoToolboxCodec.DisplayPacket(frame.data, codec: frame.codec))
+            if frame.keyframe {
+                format = VideoToolboxCodec.makeFormatDescription(codec: frame.codec, parameterSets: packet.parameters)
+            }
+            let skip = !frame.keyframe && index < 9
+            let sample = try XCTUnwrap(VideoToolboxCodec.makeDisplaySampleBuffer(
+                from: packet, format: try XCTUnwrap(format), decodeOnly: skip))
+            let flags = try XCTUnwrap(CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                                      as? [[CFString: Any]])
+            XCTAssertEqual(flags.first?[kCMSampleAttachmentKey_DoNotDisplay] as? Bool, skip)
+            XCTAssertEqual(flags.first?[kCMSampleAttachmentKey_DisplayImmediately] as? Bool, !skip)
+        }
+        XCTAssertNil(VideoToolboxCodec.DisplayPacket(Data([0, 1, 2]), codec: 1))
+    }
+
     func testAdaptiveBitrateBoundsAndRecovery() {
         XCTAssertEqual(VideoToolboxCodec.targetBitrate(width: 1920, height: 1080, hevc: true, percent: 60), 7_464_960)
         XCTAssertEqual(VideoToolboxCodec.targetBitrate(width: 128, height: 128, hevc: false, percent: 10), 1_000_000)

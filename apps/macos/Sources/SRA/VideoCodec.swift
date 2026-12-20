@@ -750,40 +750,55 @@ final class VideoToolboxCodec: @unchecked Sendable {
         return status == noErr ? format : nil
     }
 
-    static func makeSampleBuffer(
-        from nalus: [Data],
-        format: CMVideoFormatDescription
-    ) -> CMSampleBuffer? {
-        var avcc = Data()
-        for nalu in nalus {
-            var lengthBE = UInt32(nalu.count).bigEndian
-            avcc.append(Data(bytes: &lengthBE, count: 4))
-            avcc.append(nalu)
-        }
-        let count = avcc.count
-        var blockBuffer: CMBlockBuffer?
-        let createStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: count,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
-            offsetToData: 0,
-            dataLength: count,
-            flags: 0,
-            blockBufferOut: &blockBuffer
-        )
-        guard createStatus == kCMBlockBufferNoErr, let blockBuffer else { return nil }
-        let replaceStatus = avcc.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(
-                with: raw.baseAddress!,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: count
-            )
-        }
-        guard replaceStatus == kCMBlockBufferNoErr else { return nil }
+    // Parse and assemble on the proxy's serial reader, in bitstream order.
+    // The block is immutable once published to the main actor.
+    struct DisplayPacket: @unchecked Sendable {
+        let parameters: [Data]
+        let block: CMBlockBuffer
 
+        init?(_ data: Data, codec: UInt8) {
+            guard codec == codecH264 || codec == codecHEVC, let nalus = parseAnnexB(data) else { return nil }
+            let (parameters, slices) = partitionNALUs(nalus, codec: codec)
+            guard let block = makeBlock(slices) else { return nil }
+            self.parameters = parameters
+            self.block = block
+        }
+    }
+
+    private static func makeBlock(_ nalus: [Data]) -> CMBlockBuffer? {
+        guard !nalus.isEmpty, nalus.count <= maxNALUCount else { return nil }
+        let count = nalus.reduce(0) { $0 + 4 + $1.count }
+        guard count <= maxDecodeRequestBytes else { return nil }
+        var buffer: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: count,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+            dataLength: count, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &buffer
+        ) == noErr, let buffer else { return nil }
+        var bytes: UnsafeMutablePointer<Int8>?
+        var length = 0
+        guard CMBlockBufferGetDataPointer(buffer, atOffset: 0, lengthAtOffsetOut: &length,
+                                           totalLengthOut: nil, dataPointerOut: &bytes) == noErr,
+              length == count, let bytes else { return nil }
+        var destination = UnsafeMutableRawPointer(bytes)
+        for nalu in nalus {
+            guard !nalu.isEmpty else { return nil }
+            var size = UInt32(nalu.count).bigEndian
+            withUnsafeBytes(of: &size) { destination.copyMemory(from: $0.baseAddress!, byteCount: 4) }
+            destination += 4
+            nalu.copyBytes(to: destination.assumingMemoryBound(to: UInt8.self), count: nalu.count)
+            destination += nalu.count
+        }
+        return buffer
+    }
+
+    static func makeSampleBuffer(from nalus: [Data], format: CMVideoFormatDescription) -> CMSampleBuffer? {
+        guard let block = makeBlock(nalus) else { return nil }
+        return makeSampleBuffer(block, format: format)
+    }
+
+    private static func makeSampleBuffer(_ blockBuffer: CMBlockBuffer, format: CMVideoFormatDescription) -> CMSampleBuffer? {
+        let count = CMBlockBufferGetDataLength(blockBuffer)
         var sampleBuffer: CMSampleBuffer?
         var sampleSize = count
         let sampleStatus = CMSampleBufferCreateReady(
@@ -802,22 +817,21 @@ final class VideoToolboxCodec: @unchecked Sendable {
     }
 
     static func makeDisplaySampleBuffer(
-        from nalus: [Data],
-        format: CMVideoFormatDescription
+        from packet: DisplayPacket, format: CMVideoFormatDescription, decodeOnly: Bool
     ) -> CMSampleBuffer? {
-        guard let sampleBuffer = makeSampleBuffer(from: nalus, format: format) else { return nil }
+        guard let sampleBuffer = makeSampleBuffer(packet.block, format: format) else { return nil }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
            CFArrayGetCount(attachments) > 0 {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(
                 dict,
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                Unmanaged.passUnretained(decodeOnly ? kCFBooleanFalse : kCFBooleanTrue).toOpaque()
             )
             CFDictionarySetValue(
                 dict,
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DoNotDisplay).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanFalse).toOpaque()
+                Unmanaged.passUnretained(decodeOnly ? kCFBooleanTrue : kCFBooleanFalse).toOpaque()
             )
         }
         return sampleBuffer

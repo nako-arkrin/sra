@@ -196,6 +196,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     private let canvas: RemoteCanvas
+    private var entryFrame: NSRect?
+    private var entryGravity: CALayerContentsGravity?
     private(set) var surface: RemoteSurface
     private let isFloatingChild: Bool
     private let requestResize: ((RemoteSurface.Bounds, UInt64) -> Void)?
@@ -306,6 +308,45 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             applyHostSize()
         }
         window.makeFirstResponder(canvas)
+        if animateEntry, !isChild, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           window.frame.width >= 200, window.frame.height >= 140 {
+            entryFrame = window.frame
+            entryGravity = canvas.layer?.contentsGravity
+            canvas.layer?.contentsGravity = .resizeAspect
+            window.setFrame(FirstWindowTransition.loadingFrame(for: window.frame), display: false)
+        }
+    }
+
+    private func finishEntry() {
+        guard let initial = entryFrame, let window else { return }
+        entryFrame = nil
+        let gravity = entryGravity
+        let current = window.frame
+        let target = initial.offsetBy(dx: current.midX - initial.midX, dy: current.midY - initial.midY)
+        guard window.isVisible, !window.inLiveResize, !window.styleMask.contains(.fullScreen),
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            if !window.inLiveResize && !window.styleMask.contains(.fullScreen) {
+                window.setFrame(target, display: true)
+            }
+            restoreEntryGravity(gravity)
+            return
+        }
+        // Programmatic frame animation never enters the live-resize path; no
+        // intermediate sizes are requested from the host or its encoder.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.46
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.24, 0.02, 0.18, 1)
+            window.animator().setFrame(target, display: true)
+        } completionHandler: { [weak self] in
+            Task { @MainActor in self?.restoreEntryGravity(gravity) }
+        }
+    }
+
+    private func restoreEntryGravity(_ gravity: CALayerContentsGravity?) {
+        guard let gravity, entryGravity == gravity else { return }
+        entryGravity = nil
+        canvas.layer?.contentsGravity = gravity
+        canvas.updateVideoLayerFrame()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -369,6 +410,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     private func applyHostSize() {
         guard liveResizeStart == nil, let window else { return }
+        entryFrame = nil
+        restoreEntryGravity(entryGravity)
         guard requestResize != nil else {
             window.setContentSize(hostContentSize)
             return
@@ -420,9 +463,12 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
     func windowDidMove(_ notification: Notification) { canvas.updateCaretAnchor() }
     func windowDidChangeScreen(_ notification: Notification) {
-        if requestResize != nil { applyHostSize() }
+        // AppKit can assign the screen when ordering the loading window in.
+        if requestResize != nil, entryFrame == nil { applyHostSize() }
     }
     func windowWillStartLiveResize(_ notification: Notification) {
+        entryFrame = nil
+        restoreEntryGravity(entryGravity)
         guard requestResize != nil, canvas.acceptsRemoteInteraction else { return }
         liveResizeStart = LiveResize(clientSize: canvas.bounds.size, hostSize: hostContentSize, scale: displayScale)
         lastResizeRequest = nil
@@ -513,6 +559,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     var isWaitingForFrame: Bool { canvas.isWaitingForFrame }
     var acceptsRemoteInteraction: Bool { canvas.acceptsRemoteInteraction }
+    var allowsContextPoll: Bool { canvas.allowsContextPoll }
 
     func display(_ data: Data, width: Int, height: Int) {
         guard width > 0, height > 0, width <= 4096, height <= 2160,
@@ -550,21 +597,24 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let wasWaiting = canvas.isWaitingForFrame
         canvas.recordDragFrame()
         canvas.setWaitingForFrame(false)
+        if wasWaiting { finishEntry() }
         if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
 
-    func displayVideo(_ data: Data, width: Int, height: Int, codec: UInt8, keyframe: Bool) {
-        guard width > 0, height > 0, width <= 4096, height <= 2160, !data.isEmpty else { return }
+    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool) {
+        guard width > 0, height > 0, width <= 4096, height <= 2160 else { return }
         let previous = canvas.imageRect
         if requestResize != nil, hostContentSize.width > 0 {
             canvas.layer?.contentsScale = CGFloat(width) / hostContentSize.width
         }
-        guard canvas.displayVideo(data, width: width, height: height, codec: codec, keyframe: keyframe) else { return }
+        guard canvas.displayVideo(packet, width: width, height: height, codec: codec, keyframe: keyframe,
+                                  decodeOnly: decodeOnly && !canvas.isWaitingForFrame) else { return }
         pendingImage = nil
         let wasWaiting = canvas.isWaitingForFrame
         canvas.recordDragFrame()
         canvas.setWaitingForFrame(false)
+        if wasWaiting { finishEntry() }
         if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
@@ -789,6 +839,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     private var videoPixelSize: CGSize = .zero
     private var hasVideoFrame = false
     private var lastVideoResyncAt: CFAbsoluteTime = 0
+    var allowsContextPoll: Bool { acceptsRemoteInteraction && buttons == 0 && !inputPaused }
     private var buttons: UInt32 = 0
     private var lastClick: TimeInterval = 0
     var imageRect: CGRect {
@@ -889,7 +940,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         requestResync?()
     }
 
-    func displayVideo(_ data: Data, width: Int, height: Int, codec: UInt8, keyframe: Bool) -> Bool {
+    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool) -> Bool {
         if videoLayer.sampleBufferRenderer.status == .failed {
             videoLayer.sampleBufferRenderer.flush()
             videoFormat = nil
@@ -898,13 +949,10 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
                 return false
             }
         }
-        guard let nalus = VideoToolboxCodec.parseAnnexB(data), !nalus.isEmpty else { return false }
-        let (paramSets, sliceNALUs) = VideoToolboxCodec.partitionNALUs(nalus, codec: codec)
-        guard !sliceNALUs.isEmpty else { return false }
         let dimensionsChanged = Int(videoPixelSize.width) != width || Int(videoPixelSize.height) != height
         let codecChanged = videoCodecTag != codec
         if keyframe || videoFormat == nil || dimensionsChanged || codecChanged {
-            if let format = VideoToolboxCodec.makeFormatDescription(codec: codec, parameterSets: paramSets) {
+            if let format = VideoToolboxCodec.makeFormatDescription(codec: codec, parameterSets: packet.parameters) {
                 if videoFormat != nil && (dimensionsChanged || codecChanged) {
                     videoLayer.sampleBufferRenderer.flush()
                 }
@@ -915,11 +963,13 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
                 return false
             }
         }
+        let skip = decodeOnly && hasVideoFrame && !dimensionsChanged && !codecChanged && !keyframe
         guard let activeFormat = videoFormat,
-              let sampleBuffer = VideoToolboxCodec.makeDisplaySampleBuffer(from: sliceNALUs, format: activeFormat) else {
+              let sampleBuffer = VideoToolboxCodec.makeDisplaySampleBuffer(from: packet, format: activeFormat, decodeOnly: skip) else {
             return false
         }
         videoLayer.sampleBufferRenderer.enqueue(sampleBuffer)
+        if skip { return false }
         videoPixelSize = CGSize(width: width, height: height)
         hasVideoFrame = true
         layer?.contents = nil

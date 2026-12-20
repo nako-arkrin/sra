@@ -45,6 +45,12 @@ enum MacDeviceModel {
 struct FirstWindowTransition {
     private var claimed = false
 
+    // Start the loading window slightly inset, then reveal the real window
+    // around the same center. Keep the final frame pixel-aligned.
+    static func loadingFrame(for target: NSRect) -> NSRect {
+        target.insetBy(dx: (target.width * 0.03).rounded(), dy: (target.height * 0.03).rounded())
+    }
+
     mutating func claim(isChild: Bool) -> Bool {
         guard !isChild, !claimed else { return false }
         claimed = true
@@ -195,8 +201,8 @@ final class WaitingFrameIndicator: NSView {
         veil.state = .active
         parent.addSubview(veil, positioned: .below, relativeTo: self)
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.42
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.duration = 0.36
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0, 0.28, 1)
             veil.animator().alphaValue = 0
         } completionHandler: {
             Task { @MainActor in veil.removeFromSuperview() }
@@ -211,7 +217,7 @@ final class WaitingFrameIndicator: NSView {
             if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency { reveal() }
             sweep.removeAllAnimations()
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.18
+                context.duration = 0.16
                 animator().alphaValue = 0
             } completionHandler: { [weak self] in
                 Task { @MainActor in
