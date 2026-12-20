@@ -212,6 +212,14 @@ final class MacHostBackend {
             return pending.values.map { $0.0 }
         }
     }
+    private var wallpaperTask: Task<Data?, Never>?
+
+    private func prepareWallpaper() {
+        guard wallpaperTask == nil, !stopped, !connectedPeers.isEmpty, screenRecordingAllowed(),
+              let url = WallpaperPreview.desktopURL() else { return }
+        wallpaperTask = Task.detached(priority: .utility) { WallpaperPreview.load(url) }
+    }
+
     private var windowGrace = WindowGrace<Surface>()
     private var windows: [UInt64: Surface] = [:]
     private var preexistingWindowIDs: Set<CGWindowID> = []
@@ -320,6 +328,11 @@ final class MacHostBackend {
             if screenRecordingAllowed() { capabilities.append("Audio") }
             if VideoToolboxCodec.isAvailable { capabilities.append("HardwareVideo") }
             return (try? JSONEncoder().encode(capabilities)) ?? Data()
+        case "wallpaper_preview":
+            prepareWallpaper()
+            guard let preview = await wallpaperTask?.value, !stopped, !connectedPeers.isEmpty,
+                  screenRecordingAllowed() else { return Data() }
+            return preview
         case "read_clipboard": return readClipboard()
         case "write_clipboard":
             writeClipboard(body)
@@ -405,6 +418,7 @@ final class MacHostBackend {
         virtualDisplay.stop()
         windows.removeAll()
         windowGrace = .init()
+        wallpaperTask = nil
         preexistingWindowIDs.removeAll()
         virtualDisplayMoveAttempts.removeAll()
         adoptedWindows.removeAll()
@@ -419,8 +433,10 @@ final class MacHostBackend {
     func setHostPeers(_ peers: Set<String>) {
         let wasEmpty = connectedPeers.isEmpty
         connectedPeers = peers
+        if !peers.isEmpty { prepareWallpaper() }
         if peers.isEmpty {
             windowGrace = .init()
+            wallpaperTask = nil
             releaseInput()
             stopAudio()
             windowCaptures.retain(windows: [])

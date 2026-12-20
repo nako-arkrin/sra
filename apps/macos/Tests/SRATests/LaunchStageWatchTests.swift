@@ -128,18 +128,19 @@ final class LaunchStageWatchTests: XCTestCase {
         var delivered: [RemoteInput] = []
         let surface = RemoteSurface(window: WireID(value: 11), app: WireID(value: "app.test"),
                                     title: "Test", bounds: .init(width: 400, height: 300))
-        let window = RemoteWindow(surface: surface, deliver: { delivered.append($0) })
+        let preview = Data(repeating: 160, count: WallpaperPreview.byteCount)
+        let window = RemoteWindow(surface: surface, wallpaper: preview, deliver: { delivered.append($0) })
         let canvas = try XCTUnwrap(window.window?.contentView as? RemoteCanvas)
         XCTAssertTrue(window.isWaitingForFrame)
         canvas.layoutSubtreeIfNeeded()
         let indicator = try XCTUnwrap(canvas.subviews.compactMap { $0 as? WaitingFrameIndicator }.first)
-        XCTAssertEqual(indicator.frame.midX, canvas.bounds.midX, accuracy: 1)
-        XCTAssertEqual(indicator.frame.midY, canvas.bounds.midY, accuracy: 1)
+        XCTAssertEqual(indicator.frame, canvas.bounds)
         let layers = try XCTUnwrap(indicator.layer?.sublayers)
-        XCTAssertNotNil(layers.last?.contents)
+        XCTAssertNotNil(layers.first?.sublayers?.first?.contents)
+        let glints = layers.flatMap { $0.sublayers ?? [] }.compactMap { $0 as? CAShapeLayer }
+        XCTAssertEqual(glints.count, 2)
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            XCTAssertNotNil(layers.last?.animation(forKey: "pulse"))
-            XCTAssertEqual(layers.filter { $0.animation(forKey: "ripple") != nil }.count, 3)
+            XCTAssertTrue(glints.allSatisfy { $0.animation(forKey: "strokeEnd") != nil })
         }
 
         let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 100, y: 100),
@@ -159,9 +160,29 @@ final class LaunchStageWatchTests: XCTestCase {
         window.display(validFrame, width: 2, height: 2)
         XCTAssertFalse(window.isWaitingForFrame)
         XCTAssertTrue(indicator.isHidden)
-        XCTAssertTrue(layers.allSatisfy { $0.animationKeys()?.isEmpty ?? true })
+        XCTAssertTrue(glints.allSatisfy { $0.animationKeys()?.isEmpty ?? true })
         canvas.mouseDown(with: click)
         XCTAssertEqual(delivered.count, 1)
+    }
+
+    func testWallpaperPreviewIsBoundedAndBlursBeforeTransmission() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 20, bitsPerComponent: 8,
+                                               bytesPerRow: 128, space: CGColorSpaceCreateDeviceRGB(),
+                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 16, height: 20))
+        let data = try XCTUnwrap(WallpaperPreview.blur(try XCTUnwrap(context.makeImage())))
+        XCTAssertEqual(data.count, 2560)
+        XCTAssertGreaterThan(data[16 * 4], data[31 * 4])
+        XCTAssertLessThan(data[16 * 4], data[0])
+        let wire = data.map { NSNumber(value: $0) }
+        XCTAssertEqual(WallpaperPreview.decode(wire), data)
+        XCTAssertNil(WallpaperPreview.decode(wire + [0]))
+        XCTAssertNil(WallpaperPreview.decode([NSNumber(value: 256)] + wire.dropFirst()))
+        XCTAssertNil(WallpaperPreview.image(Data()))
+        let image = try XCTUnwrap(WallpaperPreview.image(data))
+        XCTAssertEqual(image.width, 32)
+        XCTAssertEqual(image.height, 20)
     }
 
     func testMissingWindowGraceDoesNotExtendOrSurviveRevocation() {

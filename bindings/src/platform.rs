@@ -248,6 +248,10 @@ impl AppDiscovery for NativePlatform {
         self.json("apps", &())
     }
 
+    fn wallpaper_preview(&self) -> Vec<u8> {
+        self.request("wallpaper_preview", &()).unwrap_or_default()
+    }
+
     fn tailscale_ipv4(&self) -> Option<String> {
         self.json("tailscale_ipv4", &()).ok()
     }

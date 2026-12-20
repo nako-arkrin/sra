@@ -288,7 +288,8 @@ impl Host {
             ensure!(!request.response, "expected catalog request");
             ensure!(both_trusted, NotPaired);
             tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
-                self.send_catalog(peer, &mut channels.control.tx).await?;
+                self.send_catalog(peer, &mut channels.control.tx, false)
+                    .await?;
                 // Closing locally could discard the response before the client reads it.
                 connection.closed().await;
                 Ok::<_, anyhow::Error>(())
@@ -450,7 +451,12 @@ impl Host {
         self.active.try_acquire().map_err(|_| HostBusy)
     }
 
-    async fn send_catalog(&self, peer: DeviceId, tx: &mut Sender) -> Result<()> {
+    async fn send_catalog(
+        &self,
+        peer: DeviceId,
+        tx: &mut Sender,
+        active_session: bool,
+    ) -> Result<()> {
         ensure!(self.trust.knows_for(&peer, Direction::Inbound), NotPaired);
         let apps = self.platform.apps()?;
         let tailscale_address = self.listen_port.and_then(|port| {
@@ -465,7 +471,7 @@ impl Host {
         });
         ensure!(self.trust.knows_for(&peer, Direction::Inbound), NotPaired);
         let policy = self.policy(&peer);
-        let apps = apps
+        let apps: Vec<_> = apps
             .into_iter()
             .filter(|app| {
                 app.app
@@ -473,7 +479,16 @@ impl Host {
                     .is_some_and(|id| policy.apps.allows(&id.value))
             })
             .collect();
+        let mut wallpaper_rgba = Vec::new();
+        if active_session && !apps.is_empty() {
+            let preview = self.platform.wallpaper_preview();
+            if preview.len() == 32 * 20 * 4 {
+                wallpaper_rgba = preview;
+            }
+        }
+        ensure!(self.trust.knows_for(&peer, Direction::Inbound), NotPaired);
         tx.send(Body::AppList(AppList {
+            wallpaper_rgba,
             response: true,
             apps,
             tailscale_address,
@@ -1073,7 +1088,7 @@ impl Runtime<'_> {
                 self.audio_enabled = request.enabled;
             }
             Body::AppList(request) if !request.response => {
-                self.host.send_catalog(self.peer, tx).await?;
+                self.host.send_catalog(self.peer, tx, true).await?;
             }
             Body::AppLaunch(request) => {
                 let app = request.app.context("missing AppID")?;

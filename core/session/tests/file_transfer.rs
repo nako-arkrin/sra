@@ -15,6 +15,7 @@ fn approve() -> Approval {
 #[tokio::test]
 async fn file_associations_open_with_app_drop_on_window_and_policy() -> Result<()> {
     let platform = Arc::new(MockPlatform::default());
+    platform.set_wallpaper_preview(vec![125; 32 * 20 * 4]);
     platform.add_app_with_types(
         "editor",
         "Text Editor",
@@ -92,6 +93,7 @@ async fn file_associations_open_with_app_drop_on_window_and_policy() -> Result<(
             _ => {}
         }
     };
+    assert_eq!(list.wallpaper_rgba, vec![125; 32 * 20 * 4]);
     assert_eq!(list.apps.len(), 1);
     assert_eq!(list.apps[0].app.as_ref().unwrap().value, "editor");
     assert_eq!(list.apps[0].file_extensions, vec!["txt", "md"]);

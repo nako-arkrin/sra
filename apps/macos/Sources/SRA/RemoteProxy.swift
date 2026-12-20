@@ -26,6 +26,7 @@ struct ProxyMessage: Codable {
     var showLatencyOverlay: Bool?
     var syncSize: Bool?
     var resizeRequestID: UInt64?
+    var wallpaper: Data?
 }
 
 final class ProxyChannel: @unchecked Sendable {
@@ -330,7 +331,7 @@ enum RemoteProxyHelper {
             case .open:
                 stopLaunchBounce()
                 guard let surface = message.surface, surface.id == message.id, windows[surface.id] == nil else { return }
-                let window = RemoteWindow(surface: surface, deliver: { input in
+                let window = RemoteWindow(surface: surface, wallpaper: message.wallpaper, deliver: { input in
                     channel.send(.init(kind: .input, id: surface.id, input: input))
                 }, onDropFiles: { drop in
                     channel.send(.init(kind: .dropFiles, id: surface.id, fileDrop: drop))

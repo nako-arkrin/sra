@@ -138,6 +138,9 @@ pub trait WindowRenderer: Send + Sync {
 
 pub trait AppDiscovery: Send + Sync {
     fn apps(&self) -> Result<Vec<App>>;
+    fn wallpaper_preview(&self) -> Vec<u8> {
+        Vec::new()
+    }
     fn tailscale_ipv4(&self) -> Option<String> {
         None
     }
@@ -248,6 +251,7 @@ impl<T> HostPlatform for T where
 
 #[derive(Default)]
 struct Memory {
+    wallpaper: Vec<u8>,
     apps: BTreeMap<String, String>,
     file_extensions: BTreeMap<String, Vec<String>>,
     content_types: BTreeMap<String, Vec<String>>,
@@ -273,6 +277,10 @@ struct Memory {
 pub struct MockPlatform(Mutex<Memory>);
 
 impl MockPlatform {
+    pub fn set_wallpaper_preview(&self, preview: Vec<u8>) {
+        self.0.lock().unwrap().wallpaper = preview;
+    }
+
     pub fn enable_audio(&self) {
         self.0.lock().unwrap().audio_supported = true;
     }
@@ -361,6 +369,10 @@ impl MockPlatform {
 }
 
 impl AppDiscovery for MockPlatform {
+    fn wallpaper_preview(&self) -> Vec<u8> {
+        self.0.lock().unwrap().wallpaper.clone()
+    }
+
     fn apps(&self) -> Result<Vec<App>> {
         let state = self.0.lock().unwrap();
         Ok(state

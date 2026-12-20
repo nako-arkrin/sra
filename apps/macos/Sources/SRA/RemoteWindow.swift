@@ -223,6 +223,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     init(
         surface: RemoteSurface,
+        wallpaper: Data? = nil,
         deliver: @escaping (RemoteInput) -> Void,
         onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
         localIME: Bool = false,
@@ -237,7 +238,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             : Self.contentSize(surface.bounds, synchronized: requestResize != nil)
         self.requestResize = isChild ? nil : requestResize
         hostContentSize = size
-        canvas = RemoteCanvas(id: surface.id, localIME: localIME, waitingForFrame: true,
+        canvas = RemoteCanvas(id: surface.id, localIME: localIME, waitingForFrame: true, wallpaper: wallpaper,
                               onDropFiles: onDropFiles, deliver: deliver)
         let style: NSWindow.StyleMask = isChild
             ? [.borderless]
@@ -700,26 +701,51 @@ final class RemoteWindowControls: NSView {
 
 @MainActor
 final class WaitingFrameIndicator: NSView {
-    private let icon = CALayer()
-    private let rings = [CALayer(), CALayer(), CALayer()]
+    private let background = CAGradientLayer()
+    private let wallpaper = CALayer()
+    private let shade = CAGradientLayer()
+    private let screens = [CALayer(), CALayer()]
+    private let highlights = [CAShapeLayer(), CAShapeLayer()]
+    private(set) var showing = false
 
-    init() {
+    init(preview: Data?) {
         super.init(frame: .zero)
         wantsLayer = true
-        // Each proxy runs from its own bundle with the remote app's Dock icon.
-        let image = Bundle.main.url(forResource: "Remote", withExtension: "icns")
-            .flatMap { NSImage(contentsOf: $0) } ?? NSApp.applicationIconImage
-        icon.contents = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        icon.contentsGravity = .resizeAspect
-        for ring in rings {
-            ring.borderWidth = 1.25
-            ring.opacity = 0
-            layer?.addSublayer(ring)
+        layer?.masksToBounds = true
+        background.colors = [NSColor(srgbRed: 0.18, green: 0.27, blue: 0.49, alpha: 1).cgColor,
+                             NSColor(srgbRed: 0.28, green: 0.58, blue: 0.66, alpha: 1).cgColor,
+                             NSColor(srgbRed: 0.45, green: 0.38, blue: 0.62, alpha: 1).cgColor]
+        background.startPoint = CGPoint(x: 0, y: 1)
+        background.endPoint = CGPoint(x: 1, y: 0)
+        layer?.addSublayer(background)
+        wallpaper.contents = WallpaperPreview.image(preview)
+        wallpaper.contentsGravity = .resizeAspectFill
+        wallpaper.magnificationFilter = .linear
+        background.addSublayer(wallpaper)
+        shade.colors = [0.23, 0.43, 0.32].map { NSColor(white: 0, alpha: $0).cgColor }
+        layer?.addSublayer(shade)
+        for (index, screen) in screens.enumerated() {
+            screen.cornerCurve = .continuous
+            screen.backgroundColor = NSColor(white: index == 0 ? 1 : 0.2, alpha: index == 0 ? 0.1 : 0.46).cgColor
+            screen.borderWidth = 1.5
+            screen.borderColor = NSColor(white: 1, alpha: index == 0 ? 0.5 : 0.85).cgColor
+            layer?.addSublayer(screen)
+            let light = highlights[index]
+            light.fillColor = nil
+            light.strokeColor = NSColor.white.cgColor
+            light.lineCap = .round
+            light.lineWidth = 2
+            light.shadowColor = NSColor.white.cgColor
+            light.shadowRadius = 6
+            light.shadowOffset = .zero
+            light.shadowOpacity = 0.85
+            light.strokeEnd = 0
+            screen.addSublayer(light)
         }
-        layer?.addSublayer(icon)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel(RemoteCanvas.waitingForFrameText())
+        isHidden = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -729,23 +755,41 @@ final class WaitingFrameIndicator: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let side = min(bounds.width, bounds.height)
-        for item in rings + [icon] {
-            let size = side * (item === icon ? 0.4 : 1)
-            item.bounds = CGRect(x: 0, y: 0, width: size, height: size)
-            item.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            if item !== icon {
-                item.cornerRadius = size / 2
-                item.borderColor = NSColor.controlAccentColor.cgColor
-            }
+        background.frame = bounds
+        wallpaper.frame = background.bounds
+        shade.frame = bounds
+        let unit = min(1, bounds.width / 140, bounds.height / 110)
+        for (index, screen) in screens.enumerated() {
+            let sign: CGFloat = index == 0 ? -1 : 1
+            screen.bounds = CGRect(x: 0, y: 0, width: 60 * unit, height: 40 * unit)
+            screen.position = CGPoint(x: bounds.midX + sign * 10 * unit, y: bounds.midY - sign * 7 * unit)
+            screen.cornerRadius = 8 * unit
+            highlights[index].frame = screen.bounds
+            highlights[index].path = CGPath(roundedRect: screen.bounds.insetBy(dx: 0.8, dy: 0.8),
+                                            cornerWidth: 7 * unit, cornerHeight: 7 * unit, transform: nil)
         }
         CATransaction.commit()
     }
 
-    func show(_ visible: Bool) {
-        guard isHidden == visible else { return }
-        isHidden = !visible
+    func show(_ visible: Bool, revealFrame: Bool = false) {
+        guard showing != visible else { return }
+        showing = visible
         updateMotion()
+        if !visible, revealFrame, window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                animator().alphaValue = 0
+            } completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self, !self.showing else { return }
+                    self.isHidden = true
+                }
+            }
+        } else {
+            isHidden = !visible
+            alphaValue = 1
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -754,33 +798,22 @@ final class WaitingFrameIndicator: NSView {
     }
 
     private func updateMotion() {
-        icon.removeAllAnimations()
-        rings.forEach { $0.removeAllAnimations() }
-        guard window != nil, !isHidden, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        let pulse = CABasicAnimation(keyPath: "transform.scale")
-        pulse.fromValue = 0.92
-        pulse.toValue = 1.06
-        pulse.duration = 1.6
-        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        pulse.autoreverses = true
-        pulse.repeatCount = .infinity
-        icon.add(pulse, forKey: "pulse")
-
-        let expand = CABasicAnimation(keyPath: "transform.scale")
-        expand.fromValue = 0.36
-        expand.toValue = 0.99
-        let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = [0, 0.32, 0]
-        fade.keyTimes = [0, 0.18, 1]
-        let wave = CAAnimationGroup()
-        wave.duration = 3.2
-        expand.duration = wave.duration
-        fade.duration = wave.duration
-        wave.animations = [expand, fade]
-        wave.repeatCount = .infinity
-        for (index, ring) in rings.enumerated() {
-            wave.timeOffset = Double(index) * wave.duration / Double(rings.count)
-            ring.add(wave, forKey: "ripple")
+        highlights.forEach { $0.removeAllAnimations() }
+        guard window != nil, showing, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        // Pass a single glint between the two display outlines.
+        for (index, light) in highlights.enumerated() {
+            let head = CAKeyframeAnimation(keyPath: "strokeEnd")
+            head.values = [0, 1, 1, 1]
+            let tail = CAKeyframeAnimation(keyPath: "strokeStart")
+            tail.values = [0, 0, 1, 1]
+            head.keyTimes = [0, 0.45, 0.58, 1]
+            tail.keyTimes = [0, 0.13, 0.58, 1]
+            for animation in [head, tail] {
+                animation.duration = 2.8
+                animation.repeatCount = .infinity
+                animation.timeOffset = Double(index) * 1.4
+                light.add(animation, forKey: animation.keyPath)
+            }
         }
     }
 }
@@ -791,7 +824,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let deliver: (RemoteInput) -> Void
     var localIME: Bool
     private let composition = NSTextField(labelWithString: "")
-    private let indicator = WaitingFrameIndicator()
+    private let indicator: WaitingFrameIndicator
     private var latencyHUD: StageLatencyHUD?
 
     static func waitingForFrameText(bundle: Bundle = .main) -> String {
@@ -799,12 +832,12 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     private(set) var isWaitingForFrame: Bool
-    var showsWaitingForFrame: Bool { !indicator.isHidden }
+    var showsWaitingForFrame: Bool { indicator.showing }
     var acceptsRemoteInteraction: Bool { !isWaitingForFrame && !reconnecting }
 
     func setWaitingForFrame(_ waiting: Bool) {
         isWaitingForFrame = waiting
-        indicator.show(waiting && !reconnecting)
+        indicator.show(waiting && !reconnecting, revealFrame: !waiting)
     }
     var stageLatency: StageLatency? {
         didSet {
@@ -918,10 +951,11 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
-    init(id: UInt64, localIME: Bool = false, waitingForFrame: Bool = false,
+    init(id: UInt64, localIME: Bool = false, waitingForFrame: Bool = false, wallpaper: Data? = nil,
          onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
          deliver: @escaping (RemoteInput) -> Void) {
         self.id = id
+        indicator = WaitingFrameIndicator(preview: wallpaper)
         self.isWaitingForFrame = waitingForFrame
         self.deliver = deliver
         self.localIME = localIME
@@ -943,15 +977,11 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         indicator.translatesAutoresizingMaskIntoConstraints = false
         indicator.show(waitingForFrame)
         addSubview(indicator, positioned: .below, relativeTo: composition)
-        let preferred = indicator.widthAnchor.constraint(equalToConstant: 200)
-        preferred.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            indicator.centerXAnchor.constraint(equalTo: centerXAnchor),
-            indicator.centerYAnchor.constraint(equalTo: centerYAnchor),
-            indicator.heightAnchor.constraint(equalTo: indicator.widthAnchor),
-            indicator.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.9),
-            indicator.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, multiplier: 0.9),
-            preferred,
+            indicator.leadingAnchor.constraint(equalTo: leadingAnchor),
+            indicator.trailingAnchor.constraint(equalTo: trailingAnchor),
+            indicator.topAnchor.constraint(equalTo: topAnchor),
+            indicator.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         registerForDraggedTypes([.fileURL])
     }

@@ -239,6 +239,7 @@ final class CoreSession: ObservableObject {
     private var context: UnsafeMutableRawPointer?
     private var generation = UUID()
     private var trust: CoreTrust?
+    private var wallpapers: [String: Data] = [:]
     private var publishedTrustSnapshot: Data?
     private var addresses: [String: String] = [:]
     @Published private(set) var preferredHostPort: UInt16?
@@ -1605,7 +1606,7 @@ final class CoreSession: ObservableObject {
             let channel = proxy.channel
             channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
                                paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay,
-                               syncSize: remoteWindowResize))
+                               syncSize: remoteWindowResize, wallpaper: wallpapers[app.device.id]))
             if let frame = pendingFrame {
                 recordFirstFrame(id)
                 channel.display(frame, id: id)
@@ -1863,6 +1864,7 @@ final class CoreSession: ObservableObject {
             return
         }
         automaticHosts.forget(device.id)
+        wallpapers.removeValue(forKey: device.id)
         tailscaleAddresses.forget(device.id)
         directAddresses.removeValue(forKey: device.id)
         defaults.set(directAddresses, forKey: "crossNetworkDirectAddresses")
@@ -2140,6 +2142,7 @@ final class CoreSession: ObservableObject {
             closeSignalingBridges(includeActive: false)
             if result == SRA_ERR_NOT_PAIRED {
                 automaticHosts.forget(device.id)
+                wallpapers.removeValue(forKey: device.id)
                 tailscaleAddresses.forget(device.id)
             } else if automaticRemembered {
                 automaticHosts.triedTailscale(device.id)
@@ -2528,6 +2531,7 @@ final class CoreSession: ObservableObject {
             if let id = connected, !disconnecting, sra_peer_is_trusted_for(handle, id, false),
                let list = payload["AppList"] as? [String: Any],
                let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))) {
+                wallpapers[id] = WallpaperPreview.decode(list["wallpaper_rgba"])
                 tailscaleAddresses.record(list["tailscale_address"] as? String, for: id, trusted: true)
                 if catalog != activeApplications || !library.availablePeers.contains(id) {
                     activeApplications = catalog
@@ -2676,6 +2680,7 @@ final class CoreSession: ObservableObject {
 
     private func publishPaired(_ trusted: Set<String>, clients: Set<String>) {
         lastEndpoints = trust?.lastEndpoints ?? [:]
+        wallpapers = wallpapers.filter { trusted.contains($0.key) }
         tailscaleAddresses.retain(trusted)
         library.retainPaired(trusted)
         catalogRefresh = catalogRefresh.filter { trusted.contains($0.key) }

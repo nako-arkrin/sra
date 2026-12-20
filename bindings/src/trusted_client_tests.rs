@@ -173,6 +173,7 @@ fn fetch_catalogs_from_two_paired_hosts_without_repairing() -> anyhow::Result<()
                 let peer = identity.id();
                 let trust = Trust::default();
                 let platform = Arc::new(MockPlatform::default());
+                platform.set_wallpaper_preview(vec![125; 32 * 20 * 4]);
                 platform.add_app("editor", label);
                 platform.add_app("private", "Not shared");
                 let host = Host::new(identity.clone(), trust.clone(), platform);
@@ -232,6 +233,7 @@ fn fetch_catalogs_from_two_paired_hosts_without_repairing() -> anyhow::Result<()
             let event = events.recv_timeout(Duration::from_secs(6))?;
             assert_eq!(event["event"], "catalog");
             assert_eq!(event["data"]["list"]["response"], true);
+            assert!(event["data"]["list"].get("wallpaper_rgba").is_none());
             let apps = event["data"]["list"]["apps"].as_array().unwrap();
             assert_eq!(apps.len(), 1);
             assert_eq!(apps[0]["app"]["value"], "editor");
