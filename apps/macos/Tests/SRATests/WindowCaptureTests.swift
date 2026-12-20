@@ -105,11 +105,12 @@ final class WindowCaptureTests: XCTestCase {
             XCTAssertEqual(CVPixelBufferCreate(nil, size.width, size.height,
                                                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                                attributes, &pixel), kCVReturnSuccess)
-            output.receiveVideo(try XCTUnwrap(pixel))
+            output.receiveVideo(try XCTUnwrap(pixel), mediaUs: 123456)
         }
         let first = await output.readFrame(refresh: false, bitratePercent: 100)
         guard case .frame(let bytes) = first else { return XCTFail("Expected a video frame") }
-        XCTAssertGreaterThan(bytes.count, 15)
+        XCTAssertGreaterThan(bytes.count, 23)
+        XCTAssertEqual(bytes[15..<23].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }, 123456)
         XCTAssertEqual(bytes[2], 1)
         XCTAssertEqual(output.frame(refresh: false), .unchanged)
         let refreshed = await output.readFrame(refresh: true, bitratePercent: 60)

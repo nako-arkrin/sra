@@ -1,0 +1,5 @@
+[env]
+# Build the pinned Opus sources for each target (including both macOS slices).
+OPUS_STATIC = "1"
+OPUS_NO_PKG = "1"
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

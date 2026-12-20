@@ -160,13 +160,13 @@ impl WindowCapture for NativePlatform {
         }
         // Raw RGBA headers start with big-endian u32 width <= 4096 (0x00001000), so byte 0 is always 0x00.
         // Prefix 0x01 marks a hardware-encoded full-window video frame:
-        // [0x01][codec: u8][keyframe: u8][width: u32 BE][height: u32 BE][encode_us: u32 BE][annex_b...]
+        // [0x01][codec: u8][keyframe: u8][width: u32 BE][height: u32 BE][encode_us: u32 BE][media_us: u64 BE][annex_b...]
         if bytes[0] == 1 {
             ensure!(
                 allow_video,
                 "unexpected encoded video frame without video capability"
             );
-            ensure!(bytes.len() > 15, "invalid platform encoded video header");
+            ensure!(bytes.len() > 23, "invalid platform encoded video header");
             let codec = VideoCodec::try_from(i32::from(bytes[1]))
                 .ok()
                 .filter(|codec| *codec != VideoCodec::Unspecified)
@@ -181,9 +181,10 @@ impl WindowCapture for NativePlatform {
                 video: EncodedVideo {
                     codec,
                     keyframe,
-                    data: bytes[15..].to_vec(),
+                    data: bytes[23..].to_vec(),
                 },
                 encode_us,
+                media_us: u64::from_be_bytes(bytes[15..23].try_into().unwrap()),
             });
         }
         ensure!(bytes.len() >= 8, "invalid platform RGBA image header");
@@ -372,7 +373,11 @@ impl ClipboardProvider for NativePlatform {
 }
 
 impl AudioCapture for NativePlatform {
-    fn audio_blocks(&self, peer: &[u8; 32], windows: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
+    fn audio_blocks(
+        &self,
+        peer: &[u8; 32],
+        windows: &[u64],
+    ) -> Result<Vec<sra_platform_api::CapturedAudio>> {
         let bytes = self.request(
             "audio",
             &serde_json::json!({
@@ -380,18 +385,17 @@ impl AudioCapture for NativePlatform {
                 "windows": windows,
             }),
         )?;
-        let size = 8 + AUDIO_PCM_BYTES;
+        let size = 16 + AUDIO_PCM_BYTES;
         ensure!(
             bytes.len().is_multiple_of(size) && bytes.len() <= size * 24,
             "invalid audio blocks"
         );
         Ok(bytes
             .chunks_exact(size)
-            .map(|block| {
-                (
-                    u64::from_le_bytes(block[..8].try_into().unwrap()),
-                    block[8..].to_vec(),
-                )
+            .map(|block| sra_platform_api::CapturedAudio {
+                instance: u64::from_le_bytes(block[..8].try_into().unwrap()),
+                media_us: u64::from_le_bytes(block[8..16].try_into().unwrap()),
+                pcm: block[16..].to_vec(),
             })
             .collect())
     }

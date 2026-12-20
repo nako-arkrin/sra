@@ -20,6 +20,7 @@ message DevicePair {
   optional bool known = 7;
   bool known_only = 8;
   bool host_approval_only = 9;
+  uint32 protocol_version = 10;
 }
 message SessionOpen { SessionId session = 1; }
 message SessionResume { SessionId session = 1; }
@@ -94,6 +95,8 @@ message FrameUpdate {
   optional uint32 encode_us = 11;
   // Completed frame waiting for the graphics writer, before QUIC writes.
   optional uint32 send_queue_us = 12;
+  // Host monotonic timeline shared with Opus audio. Zero is reserved.
+  uint64 media_us = 13;
 }
 message Stream { WindowId window = 1; StreamId stream = 2; }
 message InputEvent {
@@ -125,7 +128,12 @@ message AudioSubscription { bool enabled = 1; }
 message AudioBlock {
   AppInstanceId instance = 1;
   uint64 sequence = 2;
-  bytes pcm = 3;
+  reserved 3;
+  // Timed media uses 5 ms stereo CBR Opus. Parity 1/2 use the first
+  // sequence and timestamp of their four-packet group.
+  bytes opus = 4;
+  uint64 media_us = 5;
+  uint32 parity = 6;
 }
 message FilePermission { bool allowed = 1; }
 enum FileTransferAction {

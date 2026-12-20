@@ -15,6 +15,7 @@ final class RemotePCMQueue: @unchecked Sendable {
     private let lock = NSLock()
     private let capacity: Int
     private var bytes = Data()
+    private var firstUs: UInt64 = 0
 
     init(capacity: Int = 10) {
         self.capacity = capacity
@@ -48,19 +49,35 @@ final class RemotePCMQueue: @unchecked Sendable {
         }
     }
 
+    // ScreenCaptureKit delivers variable-sized buffers. Retain the timestamp
+    // of the partial tail until the next complete 240-frame block is ready.
+    func beginSample(_ pts: UInt64) {
+        lock.withLock {
+            let duration = UInt64(bytes.count / 4) * 1_000_000 / 48_000
+            if bytes.isEmpty || abs(Int64(firstUs + duration) - Int64(pts)) > 30_000 {
+                bytes.removeAll(keepingCapacity: true)
+                firstUs = pts
+            }
+        }
+    }
+
     func append(_ pcm: Data) {
         lock.withLock {
             bytes.append(pcm)
             let excess = (bytes.count / RemotePCM.byteCount - capacity) * RemotePCM.byteCount
-            if excess > 0 { bytes.removeFirst(excess) }
+            if excess > 0 {
+                bytes.removeFirst(excess)
+                firstUs += UInt64(excess / RemotePCM.byteCount) * 5_000
+            }
         }
     }
 
-    func take() -> [Data] {
+    func takeTimed() -> [(UInt64, Data)] {
         lock.withLock {
-            var blocks: [Data] = []
+            var blocks: [(UInt64, Data)] = []
             while blocks.count < 3, bytes.count >= RemotePCM.byteCount {
-                blocks.append(Data(bytes.prefix(RemotePCM.byteCount)))
+                blocks.append((firstUs, Data(bytes.prefix(RemotePCM.byteCount))))
+                firstUs += 5_000
                 bytes.removeFirst(RemotePCM.byteCount)
             }
             return blocks
@@ -90,6 +107,7 @@ private final class AppAudioOutput: NSObject, SCStreamDelegate, SCStreamOutput, 
               description.mChannelsPerFrame == UInt32(RemotePCM.channels),
               description.mSampleRate == Double(RemotePCM.sampleRate) else { return }
         let nonInterleaved = description.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+        queue.beginSample(MediaCaptureTime.microseconds(sampleBuffer.presentationTimeStamp))
         try? sampleBuffer.withAudioBufferList { list, _ in
             if nonInterleaved {
                 guard list.count >= 2, description.mBytesPerFrame == 4,
@@ -158,19 +176,19 @@ final class AppAudioCapture {
         Task { try? await stream.stopCapture() }
     }
 
-    func take() -> [Data] {
+    func take() -> [(UInt64, Data)] {
         guard running else { return [] }
         if output.isFailed {
             if retryAfter == nil { retryAfter = .now.advanced(by: .seconds(3)) }
             return []
         }
-        return output.queue.take()
+        return output.queue.takeTimed()
     }
 }
 
 final class RemoteAudioInbox: @unchecked Sendable {
     enum Packet {
-        case pcm(Data)
+        case pcm(Data, deadline: UInt64)
         case stop
     }
 
@@ -186,7 +204,7 @@ final class RemoteAudioInbox: @unchecked Sendable {
                 pending[instance] = [.stop]
             case .pcm:
                 var packets = pending[instance] ?? []
-                if packets.count == 4 {
+                if packets.count >= 32 {
                     if case .stop = packets[0] { packets.remove(at: 1) } else { packets.removeFirst() }
                 }
                 packets.append(packet)
@@ -209,29 +227,88 @@ final class RemoteAudioInbox: @unchecked Sendable {
     }
 
     func clear() {
-        lock.withLock { pending.removeAll() }
+        lock.withLock { pending.removeAll(); scheduled = false }
     }
 }
 
-@MainActor
-final class RemoteAudioPlayer {
-    @MainActor
+// Schedule contiguous PCM, adjusting by a few samples to follow slow changes
+// in the common playout clock without gaps between adjacent 5 ms blocks.
+struct AudioSchedule {
+    var nextNs: Int64 = 0
+    mutating func plan(deadline: UInt64, now: UInt64) -> (start: UInt64?, frames: Int)? {
+        let target = Int64(deadline)
+        let current = Int64(now)
+        guard target > current - 50_000_000 else { return nil }
+        let restart = nextNs <= current || abs(target - nextNs) > 40_000_000
+        if restart { nextNs = max(current + 8_000_000, target) }
+        let start = restart ? UInt64(nextNs) : nil
+        let correction = max(-5, min(5, Int((target - nextNs) / 200_000)))
+        let frames = RemotePCM.frames + correction
+        nextNs += Int64(frames) * 1_000_000_000 / Int64(RemotePCM.sampleRate)
+        return (start, frames)
+    }
+}
+
+final class RemoteAudioPlayer: @unchecked Sendable {
+    private let worker = DispatchQueue(label: "SRA.Audio.Playout", qos: .userInteractive)
+    private let inbox = RemoteAudioInbox()
+    private let lock = NSLock()
+    private var enabled = false
     private final class Track {
         let node = AVAudioPlayerNode()
-        var queued = 0
+        var schedule = AudioSchedule()
     }
 
     private let format = AVAudioFormat(standardFormatWithSampleRate: Double(RemotePCM.sampleRate),
                                        channels: AVAudioChannelCount(RemotePCM.channels))!
     private let engine = AVAudioEngine()
     private var tracks: [UInt64: Track] = [:]
+    private var restarts = 0
+    private var late = 0
 
-    func play(_ pcm: Data, instance: UInt64) {
-        guard pcm.count == RemotePCM.byteCount,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(RemotePCM.frames)),
-              let channels = buffer.floatChannelData else { return }
-        let left = channels[0]
-        let right = channels[1]
+    func setEnabled(_ value: Bool) {
+        lock.withLock {
+            enabled = value
+            if !value {
+                inbox.clear()
+                worker.async {
+                    for instance in Array(self.tracks.keys) { self.stop(instance) }
+                    self.restarts = 0
+                    self.late = 0
+                }
+            }
+        }
+    }
+
+    func append(instance: UInt64, packet: RemoteAudioInbox.Packet) {
+        lock.withLock {
+            guard enabled, inbox.append(instance: instance, packet: packet) else { return }
+            worker.async {
+                for (id, packets) in self.inbox.drain() {
+                    for p in packets {
+                        switch p {
+                        case .pcm(let bytes, let target): self.play(bytes, instance: id, deadline: target)
+                        case .stop: self.stop(id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func report(_ stats: AudioFlow) {
+        worker.async {
+            var result = stats
+            result.restarts = self.restarts
+            result.expired = self.late
+            self.late = 0
+            self.restarts = 0
+            StageDiagnostics.buffer.append(.client, .audioFlow, audio: result)
+        }
+    }
+
+    private func play(_ pcm: Data, instance: UInt64, deadline: UInt64) {
+        guard pcm.count == RemotePCM.byteCount else { return }
         let track: Track
         if let existing = tracks[instance] {
             track = existing
@@ -245,31 +322,43 @@ final class RemoteAudioPlayer {
         if !engine.isRunning {
             do { try engine.start() } catch { return }
         }
-        guard track.queued < 6 else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let hadAudio = track.schedule.nextNs != 0
+        guard let plan = track.schedule.plan(deadline: deadline, now: now),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(plan.frames)),
+              let channels = buffer.floatChannelData else { late += 1; return }
+        if plan.start != nil {
+            if hadAudio { restarts += 1 }
+            track.node.stop()
+        }
         buffer.frameLength = buffer.frameCapacity
         pcm.withUnsafeBytes { bytes in
-            for i in 0 ..< RemotePCM.frames {
-                let l = bytes.loadUnaligned(fromByteOffset: 4 * i, as: Int16.self)
-                let r = bytes.loadUnaligned(fromByteOffset: 4 * i + 2, as: Int16.self)
-                left[i] = Float(Int16(littleEndian: l)) / 32768
-                right[i] = Float(Int16(littleEndian: r)) / 32768
+            func sample(_ i: Int, _ channel: Int) -> Float {
+                let raw = bytes.loadUnaligned(fromByteOffset: 4 * i + channel * 2, as: Int16.self)
+                return Float(Int16(littleEndian: raw)) / 32768
+            }
+            for i in 0 ..< plan.frames {
+                let pos = Float(i * (RemotePCM.frames - 1)) / Float(plan.frames - 1)
+                let j = min(Int(pos), RemotePCM.frames - 1)
+                let fraction = pos - Float(j)
+                for channel in 0 ..< 2 {
+                    let a = sample(j, channel)
+                    let b = sample(min(j + 1, RemotePCM.frames - 1), channel)
+                    channels[channel][i] = a + (b - a) * fraction
+                }
             }
         }
-        track.queued += 1
-        track.node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak track] _ in
-            DispatchQueue.main.async { track?.queued -= 1 }
+        track.node.scheduleBuffer(buffer)
+        if let start = plan.start {
+            let host = AVAudioTime.hostTime(forSeconds: Double(start) / 1_000_000_000)
+            track.node.play(at: AVAudioTime(hostTime: host))
         }
-        if !track.node.isPlaying { track.node.play() }
     }
 
-    func stop(instance: UInt64) {
+    private func stop(_ instance: UInt64) {
         guard let track = tracks.removeValue(forKey: instance) else { return }
         track.node.stop()
         engine.detach(track.node)
         if tracks.isEmpty { engine.stop() }
-    }
-
-    func stopAll() {
-        for instance in Array(tracks.keys) { stop(instance: instance) }
     }
 }

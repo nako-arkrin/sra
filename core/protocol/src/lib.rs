@@ -16,10 +16,10 @@ impl InputEvent {
         )
     }
 }
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAX_MESSAGE: usize = 48 * 1024 * 1024;
 pub const AUDIO_PCM_BYTES: usize = 960;
-pub const MAX_AUDIO_DATAGRAM: usize = 1024;
+pub const MAX_AUDIO_DATAGRAM: usize = 160;
 
 pub fn decode_audio(datagram: &[u8]) -> Option<AudioBlock> {
     if datagram.len() > MAX_AUDIO_DATAGRAM {
@@ -31,7 +31,11 @@ pub fn decode_audio(datagram: &[u8]) -> Option<AudioBlock> {
             if envelope.sequence == 0
                 && block.sequence != 0
                 && block.instance.is_some_and(|instance| instance.value != 0)
-                && block.pcm.len() == AUDIO_PCM_BYTES =>
+                && block.opus.len() == 100
+                && block.media_us > 0
+                && block.media_us < u64::MAX / 1000
+                && block.sequence < u64::MAX - 16
+                && (block.parity == 0 || (block.parity <= 2 && block.sequence % 4 == 1)) =>
         {
             Some(block)
         }
@@ -197,11 +201,13 @@ mod tests {
     }
 
     #[test]
-    fn bounded_pcm_datagram() {
+    fn bounded_opus_datagram() {
         let mut block = AudioBlock {
             instance: Some(AppInstanceId { value: 42 }),
             sequence: 1,
-            pcm: vec![7; AUDIO_PCM_BYTES],
+            opus: vec![7; 100],
+            media_us: 1234,
+            ..Default::default()
         };
         let frame = |block: &AudioBlock| {
             encode(&Envelope {
@@ -212,9 +218,9 @@ mod tests {
         };
         assert_eq!(decode_audio(&frame(&block)[4..]), Some(block.clone()));
         assert!(decode_audio(&[0; MAX_AUDIO_DATAGRAM + 1]).is_none());
-        block.pcm.pop();
+        block.opus.pop();
         assert!(decode_audio(&frame(&block)[4..]).is_none());
-        block.pcm.push(7);
+        block.opus.push(7);
         block.sequence = 0;
         assert!(decode_audio(&frame(&block)[4..]).is_none());
     }
@@ -243,8 +249,8 @@ mod tests {
             negotiate(
                 &local,
                 &CapabilitiesExchange {
-                    min_version: 2,
-                    max_version: 2,
+                    min_version: 1,
+                    max_version: 1,
                     ..peer
                 }
             )

@@ -16,6 +16,7 @@ enum StageDiagnostics {
         case windowEnumerationError = "window_enumeration_error", windowCandidate = "window_candidate"
         case windowCreate = "window_create", windowCreateSent = "window_create_sent"
         case windowPolicyRejected = "window_session_policy_rejected", windowClosed = "window_closed"
+        case audioFlow = "audio_flow"
         case videoSend = "video_send"
         case videoFlow = "video_flow", dragFlow = "drag_flow"
         case bitrateRejected = "bitrate_rejected"
@@ -164,7 +165,7 @@ final class DiagnosticBuffer: @unchecked Sendable {
     func append(_ side: StageDiagnostics.Side, _ event: StageDiagnostics.Event, _ detail: StageDiagnostics.Detail? = nil,
                 window: UInt64? = nil, code: Int? = nil, count: Int? = nil, elapsedMs: Int? = nil,
                 phase: StageDiagnostics.ConnectionPhase? = nil, flow: FrameFlow? = nil,
-                send: VideoSendStats? = nil) -> String {
+                send: VideoSendStats? = nil, audio: AudioFlow? = nil) -> String {
         lock.lock()
         defer { lock.unlock() }
         let time = started.duration(to: .now).components
@@ -185,6 +186,7 @@ final class DiagnosticBuffer: @unchecked Sendable {
         if let elapsedMs { line += " elapsed_ms=\(elapsedMs)" }
         if let flow { line += flow.fields }
         if let send { line += send.fields }
+        if let audio { line += audio.fields }
         entries[next] = line
         next = (next + 1) % entries.count
         return line
@@ -261,5 +263,26 @@ struct LaunchStageWatch {
     mutating func keepFrameWaits(for windows: Set<UInt64>) {
         launches.removeAll()
         frames = frames.filter { windows.contains($0.key) }
+    }
+}
+
+struct AudioFlow {
+    let received, recovered, concealed, late, resets, bufferMs, lateVideo: Int
+    var restarts = 0
+    var expired = 0
+
+    init(_ values: [String: Any], bufferMs: Int, lateVideo: Int) {
+        received = values["received"] as? Int ?? 0
+        recovered = values["recovered"] as? Int ?? 0
+        concealed = values["concealed"] as? Int ?? 0
+        late = values["late"] as? Int ?? 0
+        resets = values["resets"] as? Int ?? 0
+        self.bufferMs = bufferMs
+        self.lateVideo = lateVideo
+    }
+
+    var fields: String {
+        " received=\(received) recovered=\(recovered) concealed=\(concealed) late=\(late) resets=\(resets)"
+        + " target_ms=\(bufferMs) restarts=\(restarts) expired=\(expired) video_late=\(lateVideo)"
     }
 }

@@ -390,7 +390,13 @@ impl Node {
                     .await;
                     match result {
                         Ok(Ok(client)) => return Ok(client),
-                        Ok(Err(error)) if error.is::<NotPaired>() => return Err(error),
+                        Ok(Err(error))
+                            if error.is::<NotPaired>()
+                                || crate::connection_failure_reason(&error)
+                                    == "protocol_mismatch" =>
+                        {
+                            return Err(error);
+                        }
                         _ => {}
                     }
                 }
@@ -411,8 +417,8 @@ impl Node {
                     elapsed = Some(duration);
                 }
                 result => {
-                    let reason = if result.is_err() {
-                        "unpaired"
+                    let reason = if let Err(error) = &result {
+                        crate::connection_failure_reason(error)
                     } else if Instant::now() >= deadline {
                         "timeout"
                     } else {
@@ -452,7 +458,10 @@ impl Node {
                 .contains(&(Capability::Audio as i32));
         let mut audio_enabled = false;
         let mut window_instances = BTreeMap::new();
-        let mut audio_sequences = BTreeMap::new();
+        let mut media = sra_session::media::Receiver::default();
+        let mut audio_timer = tokio::time::interval(Duration::from_millis(4));
+        audio_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut report_at = Instant::now();
         let mut files_allowed = false;
         let rtt = client.rtt_sampler();
         let rtt_us = || rtt().as_micros().min(u32::MAX as u128) as u32;
@@ -506,7 +515,7 @@ impl Node {
                                     if let Some(instance) = window_instances.remove(&id.value)
                                         && !window_instances.values().any(|value| *value == instance)
                                     {
-                                        audio_sequences.remove(&instance);
+                                        media.remove(instance);
                                         self.callbacks.audio(instance, &[]);
                                     }
                                 }
@@ -623,6 +632,7 @@ impl Node {
                             Command::Audio { enabled } => {
                                 if audio_cap {
                                     audio_enabled = enabled;
+                                    if !enabled { media = Default::default(); }
                                     control.send(Body::AudioSubscription(AudioSubscription { enabled })).await?;
                                 }
                             }
@@ -657,15 +667,20 @@ impl Node {
                             Command::Disconnect => return Ok(()),
                         }
                     }
+                    _ = audio_timer.tick(), if audio_enabled && media.pending() => {
+                        media.drain(std::time::Instant::now(), |id, pts, pcm| {
+                            crate::with_media_time(pts, || self.callbacks.audio(id, pcm));
+                        });
+                        if report_at.elapsed() >= Duration::from_secs(5) {
+                            self.callbacks.event("audio_flow", json!(std::mem::take(&mut media.stats)));
+                            report_at = Instant::now();
+                        }
+                    }
                     block = audio.receive(), if audio_cap => {
                         if let Some(block) = block? && audio_enabled {
                             let instance = block.instance.unwrap().value;
                             if window_instances.values().any(|value| *value == instance) {
-                                let sequence = audio_sequences.entry(instance).or_insert(0);
-                                if block.sequence > *sequence {
-                                    *sequence = block.sequence;
-                                    self.callbacks.audio(instance, &block.pcm);
-                                }
+                                media.push(block, std::time::Instant::now());
                             }
                         }
                     }
@@ -805,14 +820,16 @@ impl Node {
             match status {
                 FrameStatus::Applied => {
                     if let Some(video) = frame.video {
-                        self.callbacks.video(
-                            window_id,
-                            frame.width,
-                            frame.height,
-                            video.codec as u8,
-                            video.keyframe,
-                            video.data,
-                        );
+                        crate::with_media_time(frame.media_us, || {
+                            self.callbacks.video(
+                                window_id,
+                                frame.width,
+                                frame.height,
+                                video.codec as u8,
+                                video.keyframe,
+                                video.data,
+                            )
+                        });
                     }
                     self.callbacks.event(
                         "latency",

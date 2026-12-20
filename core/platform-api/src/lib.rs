@@ -87,6 +87,7 @@ pub enum CaptureUpdate {
         height: u32,
         video: EncodedVideo,
         encode_us: u32,
+        media_us: u64,
     },
     Unchanged,
     Unavailable,
@@ -228,8 +229,14 @@ pub trait FileHandler: Send + Sync {
     fn open_file(&self, file: &IncomingFile, peer: &[u8; 32]) -> Result<LaunchResult>;
 }
 
+pub struct CapturedAudio {
+    pub instance: u64,
+    pub media_us: u64,
+    pub pcm: Vec<u8>,
+}
+
 pub trait AudioCapture: Send + Sync {
-    fn audio_blocks(&self, peer: &[u8; 32], windows: &[u64]) -> Result<Vec<(u64, Vec<u8>)>>;
+    fn audio_blocks(&self, peer: &[u8; 32], windows: &[u64]) -> Result<Vec<CapturedAudio>>;
 }
 
 pub trait PermissionManager: Send + Sync {
@@ -565,7 +572,7 @@ impl ClipboardProvider for MockPlatform {
 }
 
 impl AudioCapture for MockPlatform {
-    fn audio_blocks(&self, _peer: &[u8; 32], windows: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
+    fn audio_blocks(&self, _peer: &[u8; 32], windows: &[u64]) -> Result<Vec<CapturedAudio>> {
         let mut state = self.0.lock().unwrap();
         Ok(state
             .audio
@@ -578,6 +585,11 @@ impl AudioCapture for MockPlatform {
                         .and_then(|window| window.window.instance)
                         .is_some_and(|id| id.value == *instance)
                 })
+            })
+            .map(|(instance, pcm)| CapturedAudio {
+                instance,
+                media_us: 1,
+                pcm,
             })
             .into_iter()
             .collect())

@@ -42,6 +42,8 @@ The client receives `{"StreamResync":{…}}` as a `protocol` event when capture 
 See [relay setup](../relay/README.md) for operator-side configuration.
 
 To play audio, register `sra_set_audio_callback` before connecting, then send `{"command":"audio","enabled":true}` after each `connected` event. The callback borrows a 960-byte PCM block for the given app instance, or a zero-length buffer when its last shared window closes. Send `enabled:false` to unsubscribe, and clear local playback on disconnect or reconnect.
+Protocol v2 requires both endpoints to update. Call `sra_media_time_us()` synchronously inside the audio or compressed video callback to obtain the shared host capture time in microseconds. Audio on the wire uses 5 ms stereo Opus with two parity packets per four source packets. The callback still receives decoded PCM.
+
 ## Native host callback
 
 Client commands other than `disconnect` return `-1` during setup or reconnection. Wait for the `connected` event before sending them.
@@ -58,11 +60,11 @@ Requests use operation names below and JSON arguments. Call the provided sink sy
 | `activate`, `terminate` | app-instance ID | no response |
 | `is_running` | app-instance ID | boolean, independent of window count; an unavailable response is treated as still running |
 | `focus` | window ID | no response |
-| `capture` | `{"window":1,"refresh":false}` (`window`: u64 ID; `refresh`: boolean). If `refresh` is true, return the latest frame even if already delivered, when available. | Empty for unavailable; a single byte `0x00` for no new frame; otherwise two big-endian u32 values (width and height), then tightly packed RGBA8. |
+| `capture` | `{"window":1,"refresh":false}` (`window`: u64 ID; `refresh`: boolean). If `refresh` is true, return the latest frame even if already delivered, when available. | Empty for unavailable; a single byte `0x00` for no new frame; otherwise two big-endian u32 values (width and height), then tightly packed RGBA8. For hardware video, return prefix 0x01, u8 codec, u8 keyframe, big-endian u32 width, height and encode duration in microseconds, big-endian u64 capture time in microseconds, then Annex B bytes. |
 | `stop_capture` | window ID (u64) | No bytes. Release any capture resources for that window. |
 | `input`, `reset_input` | input event, or keys/modifiers/buttons state to release | no response |
 | `read_clipboard` | null | ClipboardSync or null |
-| `audio` | `{"peer":"<device ID hex>","windows":[1,2]}` | Zero or more records of a little-endian uint64 app-instance ID followed by 960 PCM bytes. An empty window list stops capture. |
+| `audio` | `{"peer":"<device ID hex>","windows":[1,2]}` | Zero or more records of a little-endian uint64 app-instance ID and little-endian uint64 capture time in microseconds followed by 960 PCM bytes. An empty window list stops capture. |
 | `write_clipboard` | ClipboardSync | no response |
 
 The current library sends the object form of `capture` only. When upgrading from a library that sent a bare window ID, update the callback alongside the library; a callback supporting both may treat the bare ID as `refresh: true`.

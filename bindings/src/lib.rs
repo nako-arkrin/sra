@@ -123,6 +123,27 @@ struct Callbacks {
     video: VideoDelivery,
 }
 
+thread_local! {
+    static MEDIA_TIME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// Keep existing C callback signatures compatible. Only synchronous callbacks
+// can observe the current sample, even when two sessions run concurrently.
+fn with_media_time(time: u64, callback: impl FnOnce()) {
+    MEDIA_TIME.with(|slot| {
+        let previous = slot.replace(time);
+        callback();
+        slot.set(previous);
+    });
+}
+
+/// Read inside an audio or video callback, before dispatching to another queue.
+/// Returns host media microseconds, or zero outside a media callback.
+#[unsafe(no_mangle)]
+pub extern "C" fn sra_media_time_us() -> u64 {
+    MEDIA_TIME.with(std::cell::Cell::get)
+}
+
 impl Callbacks {
     fn event(self, kind: &str, payload: Value) {
         self.emit(json!({ "event": kind, "data": payload }));

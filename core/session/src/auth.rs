@@ -59,6 +59,7 @@ pub(crate) async fn authenticate(
                         value: identity.id().to_vec(),
                     }),
                     public_key: key.to_vec(),
+                    protocol_version: sra_protocol::VERSION,
                     nonce: nonce.to_vec(),
                     signature: identity.sign(&proof(binding, &nonce, is_host)).to_vec(),
                     ..Default::default()
@@ -97,6 +98,9 @@ pub(crate) async fn authenticate(
                 &peer.signature.as_slice().try_into()?,
             )?;
             ensure!(peer_id != identity.id(), "cannot connect to own identity");
+            // Reject an old endpoint before presenting a pairing prompt or
+            // persisting trust. Version 1 hellos omit this field (zero).
+            check_version(&peer)?;
 
             let direction = if is_host { Direction::Inbound } else { Direction::Outbound };
             let (attempt, trusted) = trust.attempt(peer_key, epoch, direction)?;
@@ -192,4 +196,33 @@ async fn receive_approval(
     };
     ensure!(peer.approved == Some(true), PairingFailure::Declined);
     Ok(())
+}
+
+fn check_version(peer: &DevicePair) -> Result<()> {
+    if peer.protocol_version != sra_protocol::VERSION {
+        return Err(sra_protocol::ProtocolError::Version.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_legacy_hello_before_trust() {
+    for version in [0, 1, sra_protocol::VERSION + 1] {
+        let hello = DevicePair {
+            protocol_version: version,
+            ..Default::default()
+        };
+        let error = check_version(&hello).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<sra_protocol::ProtocolError>(),
+            Some(sra_protocol::ProtocolError::Version)
+        ));
+    }
+    assert!(
+        check_version(&DevicePair {
+            protocol_version: sra_protocol::VERSION,
+            ..Default::default()
+        })
+        .is_ok()
+    );
 }

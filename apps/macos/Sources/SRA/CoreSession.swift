@@ -116,7 +116,8 @@ private final class EventContext {
     let trust: CoreTrust
     private let frameLock = NSLock()
     private var frameInbox = RemoteFrameInbox()
-    let audio = RemoteAudioInbox()
+    let audio = RemoteAudioPlayer()
+    let mediaClock = MediaClock()
     let videoCodec = VideoToolboxCodec()
 
     init(_ session: CoreSession, generation: UUID, trust: CoreTrust) {
@@ -206,7 +207,9 @@ final class CoreSession: ObservableObject {
     private var summaryLatencyThrottle = LatencyThrottle()
     weak var model: AppModel?
     private var hostBackend: MacHostBackend?
-    private lazy var audioPlayer = RemoteAudioPlayer()
+    private var mediaContext: EventContext? {
+        context.map { Unmanaged<EventContext>.fromOpaque($0).takeUnretainedValue() }
+    }
     @Published var shareAppAudio: Bool {
         didSet {
             defaults.set(shareAppAudio, forKey: "shareAppAudio")
@@ -223,7 +226,7 @@ final class CoreSession: ObservableObject {
     @Published var playAppAudio: Bool {
         didSet {
             defaults.set(playAppAudio, forKey: "playAppAudio")
-            if !playAppAudio { stopRemoteAudio() }
+            mediaContext?.audio.setEnabled(playAppAudio && connected != nil && !disconnecting)
             if connected != nil { sendRemoteCommand(["command": "audio", "enabled": playAppAudio]) }
         }
     }
@@ -320,6 +323,7 @@ final class CoreSession: ObservableObject {
     @Published var pendingOpenFileURL: URL?
     @Published var fileTransferStatus: String?
     private var nextTransferID: UInt64 = 1
+    private var incompatibleHosts = Set<String>()
     private var automaticHosts: AutomaticHostSelection {
         didSet {
             if oldValue.manualHosts != automaticHosts.manualHosts {
@@ -474,6 +478,7 @@ final class CoreSession: ObservableObject {
                     }
                     let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
                     let receivedNs = DispatchTime.now().uptimeNanoseconds
+                    let deadline = owner.mediaClock.deadline(pts: sra_media_time_us(), arrivalNs: receivedNs, video: window)
                     // The proxy writer may outlive the session. The final Data owner releases Rust memory.
                     let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: data), count: Int(count),
                                        deallocator: .custom { pointer, length in
@@ -482,34 +487,17 @@ final class CoreSession: ObservableObject {
                     DispatchQueue.main.async {
                         guard let session = owner.session, session.generation == owner.generation else { return }
                         session.displayRemoteVideo(payload, window: window, width: Int(width), height: Int(height),
-                                                   codec: codec, keyframe: keyframe, receivedNs: receivedNs)
+                                                   codec: codec, keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
                     }
                 }
                 sra_set_audio_callback(handle) { context, instance, pcm, count in
                     guard let context, count == 0 || count == UInt(RemotePCM.byteCount) else { return }
                     let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
-                    let packet: RemoteAudioInbox.Packet
                     if count == 0 {
-                        packet = .stop
+                        owner.audio.append(instance: instance, packet: .stop)
                     } else if let pcm {
-                        packet = .pcm(Data(bytes: pcm, count: Int(count)))
-                    } else {
-                        return
-                    }
-                    if owner.audio.append(instance: instance, packet: packet) {
-                        DispatchQueue.main.async {
-                            let pending = owner.audio.drain()
-                            guard let session = owner.session, session.generation == owner.generation,
-                                  session.connected != nil, !session.disconnecting, session.playAppAudio else { return }
-                            for (instance, packets) in pending {
-                                for packet in packets {
-                                    switch packet {
-                                    case .pcm(let data): session.audioPlayer.play(data, instance: instance)
-                                    case .stop: session.audioPlayer.stop(instance: instance)
-                                    }
-                                }
-                            }
-                        }
+                        let target = owner.mediaClock.deadline(pts: sra_media_time_us(), arrivalNs: DispatchTime.now().uptimeNanoseconds)
+                        owner.audio.append(instance: instance, packet: .pcm(Data(bytes: pcm, count: Int(count)), deadline: target))
                     }
                 }
             }
@@ -1541,19 +1529,19 @@ final class CoreSession: ObservableObject {
         }
     }
 
-    private func displayRemoteVideo(_ data: Data, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64) {
+    private func displayRemoteVideo(_ data: Data, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64, deadlineNs deadline: UInt64) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         guard connected != nil, !disconnecting, reconnectSnapshot?.missing.contains(window) != true else { return }
         if let app = remoteWindows[window] {
             if launchWatch.end(window: window) { recordFirstFrame(window) }
             proxies[app]?.proxy.channel.displayVideo(data, id: window, width: width, height: height,
-                                                     codec: codec, keyframe: keyframe, receivedNs: receivedNs)
+                                                     codec: codec, keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
         } else if pendingWindows[window] != nil {
             openPendingWindow(window)
             if let app = remoteWindows[window] {
                 if launchWatch.end(window: window) { recordFirstFrame(window) }
                 proxies[app]?.proxy.channel.displayVideo(data, id: window, width: width, height: height,
-                                                         codec: codec, keyframe: keyframe, receivedNs: receivedNs)
+                                                         codec: codec, keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
             }
         }
         #endif
@@ -1986,8 +1974,8 @@ final class CoreSession: ObservableObject {
 
     private func stopRemoteAudio() {
         guard Self.experimentalRemoteWindows else { return }
-        if let context { Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue().audio.clear() }
-        audioPlayer.stopAll()
+        mediaContext?.audio.setEnabled(false)
+        mediaContext?.mediaClock.reset()
     }
 
     func forget(_ device: RemoteDevice) {
@@ -2435,7 +2423,7 @@ final class CoreSession: ObservableObject {
                 && networkAddresses(for: $0.id, manual: false, trustedOnly: true,
                                     tailscaleAvailable: tailscaleAvailable).hasPath(relay: nil)
         }
-        if let known = automaticHosts.nextHost(in: nearby, trusted: trust?.trustedIDs(for: .outbound) ?? [],
+        if let known = automaticHosts.nextHost(in: nearby, trusted: (trust?.trustedIDs(for: .outbound) ?? []).subtracting(incompatibleHosts),
                                                remembered: remembered,
                                                preferred: lastDisconnectedHost.flatMap {
                                                    let knownEndpoint = lastEndpoints[$0] != nil
@@ -2454,6 +2442,11 @@ final class CoreSession: ObservableObject {
         if let hostGeneration = (payload["host_generation"] as? NSNumber)?.uint64Value,
            hostGeneration != 0, hostGeneration != sra_host_generation(handle) { return }
         switch kind {
+        case "audio_flow":
+            if let owner = mediaContext {
+                let state = owner.mediaClock.report()
+                owner.audio.report(AudioFlow(payload, bufferMs: state.bufferMs, lateVideo: state.late))
+            }
         case "shared_drive":
             guard let connected, !disconnecting else { return }
             sharedDrive.update(payload["url"] as? String, name: displayName(connected))
@@ -2472,6 +2465,9 @@ final class CoreSession: ObservableObject {
             if connected { hostPeers.append(RemoteDevice(id: peer, name: displayName(peer))) }
             hostBackend?.setHostPeers(Set(hostPeers.map(\.id)))
         case "host_connection_error":
+            if payload["reason"] as? String == "protocol_mismatch" {
+                error = String(localized: "Incompatible versions. Update SRA on both Macs.")
+            }
             let phase = (payload["phase"] as? String).flatMap(StageDiagnostics.ConnectionPhase.init(rawValue:))
             StageDiagnostics.record(.host, .hostConnectionError, .init(sanitizing: payload["reason"] as? String),
                                     phase: phase)
@@ -2593,6 +2589,7 @@ final class CoreSession: ObservableObject {
                    sra_peer_is_trusted_for(handle, connected, false) {
                     tailscaleAddresses.record(endpoint, for: connected, trusted: true)
                 }
+                incompatibleHosts.remove(connected)
                 automaticHosts.manualHosts.remove(connected)
                 resumableSessions.record(payload["session"] as? String, for: connected)
                 if let pending = pendingDirectAddress {
@@ -2614,6 +2611,7 @@ final class CoreSession: ObservableObject {
             resetConnectionAttempt(keepReconnecting: reconnecting && Self.experimentalRemoteWindows)
             pollTrust()
             if Self.experimentalRemoteWindows, playAppAudio {
+                mediaContext?.audio.setEnabled(true)
                 sendRemoteCommand(["command": "audio", "enabled": true])
             }
             if Self.experimentalRemoteWindows {
@@ -2791,7 +2789,10 @@ final class CoreSession: ObservableObject {
                 }
             }
             #endif
-            if showAlert {
+            if result == .protocol_mismatch {
+                if let peer = connecting ?? lastDisconnectedHost { incompatibleHosts.insert(peer) }
+                error = String(localized: "Incompatible versions. Update SRA on both Macs.")
+            } else if showAlert {
                 if notPaired {
                     error = String(localized: "The remote Mac requires pairing approval. Choose Pair Again to request it.")
                 } else if hostBusy {

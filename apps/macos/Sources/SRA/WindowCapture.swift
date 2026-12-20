@@ -365,6 +365,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private let frameReady: @Sendable () -> Void
     private var generation: UInt64 = 0
     private var latestPixelBuffer: CVPixelBuffer?
+    private var latestMediaUs: UInt64 = 0
     private var forceNextKeyframe = true
     private var failed = false
     private var waitingSince: ContinuousClock.Instant?
@@ -425,6 +426,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             return bytes.map(WindowCaptureFrame.frame) ?? .unchanged
         }
         let epoch = generation
+        let pts = latestMediaUs
         let force = refresh || forceNextKeyframe
         lock.unlock()
 
@@ -435,17 +437,18 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             guard generation == epoch, !failed else { return .unchanged }
             guard let encoded, !force || encoded.keyframe else { return .failed }
             forceNextKeyframe = false
-            return .frame(Self.packEncodedVideo(encoded, width: size.width, height: size.height))
+            return .frame(Self.packEncodedVideo(encoded, width: size.width, height: size.height, mediaUs: pts))
         }
     }
 
     // Coalesce BEFORE encoding. Discarding already encoded deltas would break
     // the decoder reference chain and force large keyframes during congestion.
-    func receiveVideo(_ pixel: CVPixelBuffer) {
+    func receiveVideo(_ pixel: CVPixelBuffer, mediaUs: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000) {
         let notify = lock.withLock {
             guard !failed, let size, size.useVideo, videoCodec != nil, window != nil,
                   size.width == CVPixelBufferGetWidth(pixel),
                   size.height == CVPixelBufferGetHeight(pixel) else { return false }
+            latestMediaUs = mediaUs
             latestPixelBuffer = pixel
             waitingSince = nil
             defer { fresh = true }
@@ -457,9 +460,9 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private static func packEncodedVideo(
         _ encoded: (codec: UInt8, keyframe: Bool, data: Data, encodeUs: UInt32),
         width: Int,
-        height: Int
+        height: Int, mediaUs: UInt64
     ) -> Data {
-        var packet = Data(capacity: 15 + encoded.data.count)
+        var packet = Data(capacity: 23 + encoded.data.count)
         packet.append(1) // Magic prefix 0x01 = encoded video frame
         packet.append(encoded.codec)
         packet.append(encoded.keyframe ? 1 : 0)
@@ -469,6 +472,8 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         packet.append(Data(bytes: &w, count: 4))
         packet.append(Data(bytes: &h, count: 4))
         packet.append(Data(bytes: &us, count: 4))
+        var pts = mediaUs.bigEndian
+        packet.append(Data(bytes: &pts, count: 8))
         packet.append(encoded.data)
         return packet
     }
@@ -508,7 +513,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         let bufWidth = CVPixelBufferGetWidth(buffer)
         let bufHeight = CVPixelBufferGetHeight(buffer)
         if CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
-            receiveVideo(buffer)
+            receiveVideo(buffer, mediaUs: MediaCaptureTime.microseconds(sampleBuffer.presentationTimeStamp))
             return
         }
         let stripCorners = lock.withLock { self.size?.stripOpaqueCorners == true }

@@ -261,3 +261,5 @@
 "Eject shared drive" = "推出共享磁盘";
 "Retry Mount" = "重新挂载";
 "Mount Shared Folders" = "挂载共享文件夹";
+
+"Incompatible versions. Update SRA on both Macs." = "版本不兼容，请更新两台 Mac 上的 SRA。";

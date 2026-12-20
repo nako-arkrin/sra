@@ -17,12 +17,14 @@ final class VideoCodecTests: XCTestCase {
                 format = VideoToolboxCodec.makeFormatDescription(codec: frame.codec, parameterSets: packet.parameters)
             }
             let skip = !frame.keyframe && index < 9
+            let deadline = UInt64(1_000_000_000 + index * 16_666_667)
             let sample = try XCTUnwrap(VideoToolboxCodec.makeDisplaySampleBuffer(
-                from: packet, format: try XCTUnwrap(format), decodeOnly: skip))
+                from: packet, format: try XCTUnwrap(format), decodeOnly: skip, deadlineNs: deadline))
+            XCTAssertEqual(sample.presentationTimeStamp, CMTime(value: Int64(deadline), timescale: 1_000_000_000))
             let flags = try XCTUnwrap(CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                                       as? [[CFString: Any]])
             XCTAssertEqual(flags.first?[kCMSampleAttachmentKey_DoNotDisplay] as? Bool, skip)
-            XCTAssertEqual(flags.first?[kCMSampleAttachmentKey_DisplayImmediately] as? Bool, !skip)
+            XCTAssertEqual(flags.first?[kCMSampleAttachmentKey_DisplayImmediately] as? Bool, false)
         }
         XCTAssertNil(VideoToolboxCodec.DisplayPacket(Data([0, 1, 2]), codec: 1))
     }

@@ -627,9 +627,11 @@ final class MacHostBackend {
                 Task { await capture.start() }
                 continue
             }
-            for block in capture.take() {
+            for (pts, block) in capture.take() {
                 var instance = id.littleEndian
                 withUnsafeBytes(of: &instance) { bytes.append(contentsOf: $0) }
+                var mediaUs = pts.littleEndian
+                withUnsafeBytes(of: &mediaUs) { bytes.append(contentsOf: $0) }
                 bytes.append(block)
             }
         }

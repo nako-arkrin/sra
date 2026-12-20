@@ -612,14 +612,14 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
 
-    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool) -> Bool {
+    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool, deadlineNs: UInt64) -> Bool {
         guard width > 0, height > 0, width <= 4096, height <= 2160 else { return false }
         let previous = canvas.imageRect
         if requestResize != nil, hostContentSize.width > 0 {
             canvas.layer?.contentsScale = CGFloat(width) / hostContentSize.width
         }
         guard canvas.displayVideo(packet, width: width, height: height, codec: codec, keyframe: keyframe,
-                                  decodeOnly: decodeOnly && !canvas.isWaitingForFrame) else { return false }
+                                  decodeOnly: decodeOnly && !canvas.isWaitingForFrame, deadlineNs: deadlineNs) else { return false }
         pendingImage = nil
         let wasWaiting = canvas.isWaitingForFrame
         canvas.recordDragFrame()
@@ -959,7 +959,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         requestResync?()
     }
 
-    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool) -> Bool {
+    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool, deadlineNs: UInt64) -> Bool {
         if videoLayer.sampleBufferRenderer.status == .failed {
             videoLayer.sampleBufferRenderer.flush()
             videoFormat = nil
@@ -984,7 +984,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         }
         let skip = decodeOnly && hasVideoFrame && !dimensionsChanged && !codecChanged && !keyframe
         guard let activeFormat = videoFormat,
-              let sampleBuffer = VideoToolboxCodec.makeDisplaySampleBuffer(from: packet, format: activeFormat, decodeOnly: skip) else {
+              let sampleBuffer = VideoToolboxCodec.makeDisplaySampleBuffer(from: packet, format: activeFormat, decodeOnly: skip, deadlineNs: deadlineNs) else {
             return false
         }
         videoLayer.sampleBufferRenderer.enqueue(sampleBuffer)

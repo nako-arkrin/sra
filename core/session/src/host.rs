@@ -10,10 +10,10 @@ use sra_graphics::{Encoder, VideoEncoder};
 use sra_input::InputState;
 use sra_platform_api::{CaptureUpdate, FileAction, HostPlatform, ManagedWindow};
 use sra_protocol::{
-    AUDIO_PCM_BYTES, AppId, AppInstanceId, AppList, AppStateChanged, AudioBlock, Body, Capability,
-    ClipboardPermission, ClipboardSync, Compression, Envelope, FilePermission, FileTransfer,
-    FileTransferAction, FileTransferResult, RequestRejected, SessionId, SessionOpen, SessionReady,
-    Stream, StreamId, WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle, input_event,
+    AppId, AppInstanceId, AppList, AppStateChanged, Body, Capability, ClipboardPermission,
+    ClipboardSync, Compression, FilePermission, FileTransfer, FileTransferAction,
+    FileTransferResult, RequestRejected, SessionId, SessionOpen, SessionReady, Stream, StreamId,
+    WindowGeometry, WindowId, WindowParent, WindowRef, WindowTitle, input_event,
 };
 use sra_security::{DeviceId, Direction, Identity, PeerPolicy};
 use sra_transport::{Channels, Sender};
@@ -415,9 +415,10 @@ impl Host {
             window_resize_cap: caps(Capability::WindowResizeSync),
             last_window_context: None,
             window_context_refresh_budget: (Instant::now(), 0),
+            audio_live: Arc::new(Mutex::new(true)),
             audio_cap: caps(Capability::Audio),
+            media: Default::default(),
             audio_enabled: false,
-            audio_sequence: 0,
             files_cap: caps(Capability::Files),
             compression,
         };
@@ -641,9 +642,10 @@ struct Runtime<'a> {
     window_resize_cap: bool,
     last_window_context: Option<Instant>,
     window_context_refresh_budget: (Instant, u8),
+    audio_live: Arc<Mutex<bool>>,
     audio_cap: bool,
+    media: crate::media::Sender,
     audio_enabled: bool,
-    audio_sequence: u64,
     files_cap: bool,
     compression: Compression,
 }
@@ -686,6 +688,7 @@ impl CaptureWork {
         video: Option<&dyn VideoEncoder>,
         compression: Compression,
     ) -> (Self, Result<Option<sra_protocol::FrameUpdate>>) {
+        let media_us = crate::media::now_us();
         let read_start = Instant::now();
         let update = platform.capture_update_with_video(
             self.window,
@@ -706,6 +709,7 @@ impl CaptureWork {
                 )?;
                 let encode_us = encode_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
                 Ok(frame.map(|mut frame| {
+                    frame.media_us = media_us;
                     frame.capture_us = Some(read_us);
                     frame.encode_us = Some(encode_us);
                     frame
@@ -716,8 +720,10 @@ impl CaptureWork {
                 height,
                 video: encoded,
                 encode_us,
+                media_us,
             } => {
                 let mut frame = self.encoder.next_encoded_video(width, height, encoded)?;
+                frame.media_us = media_us;
                 frame.capture_us = Some(read_us.saturating_sub(encode_us));
                 frame.encode_us = Some(encode_us);
                 Ok(Some(frame))
@@ -752,6 +758,7 @@ enum CaptureDisposition {
 
 impl Drop for Runtime<'_> {
     fn drop(&mut self) {
+        *self.audio_live.lock().unwrap_or_else(|e| e.into_inner()) = false;
         if self.audio_enabled {
             let _ = self.host.platform.audio_blocks(&self.peer, &[]);
         }
@@ -807,6 +814,8 @@ impl Runtime<'_> {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut audio_setting = self.host.audio_allowed.subscribe();
         let mut audio_allowed = *audio_setting.borrow_and_update();
+        let mut audio_job: Option<tokio::task::JoinHandle<_>> = None;
+        let mut capturing_audio = false;
         let mut audio_ticks = tokio::time::interval(Duration::from_millis(10));
         audio_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut app_ticks = tokio::time::interval(Duration::from_secs(1));
@@ -834,6 +843,10 @@ impl Runtime<'_> {
             tokio::select! {
                 request = control.rx.receive() => {
                     self.handle_control(request?, &mut control.tx).await?;
+                    if !self.audio_enabled {
+                        audio_job = None;
+                        capturing_audio = false;
+                    }
                 }
                 message = input.rx.receive() => {
                     let policy = self.policy()?;
@@ -919,9 +932,35 @@ impl Runtime<'_> {
                 }
                 _ = audio_setting.changed() => {
                     audio_allowed = *audio_setting.borrow_and_update();
+                    if !audio_allowed {
+                        self.pause_audio();
+                        audio_job = None;
+                        capturing_audio = false;
+                    }
                 }
-                _ = audio_ticks.tick(), if self.audio_enabled && audio_allowed => {
-                    self.send_audio(connection)?;
+                _ = audio_ticks.tick(), if self.audio_enabled && audio_allowed && audio_job.is_none() => {
+                    let targets = self.audio_targets()?;
+                    if targets.is_empty() && !capturing_audio { continue; }
+                    capturing_audio = !targets.is_empty();
+                    let platform = self.host.platform.clone();
+                    let live = self.audio_live.clone();
+                    let peer = self.peer;
+                    // A native permission/stream refresh may need the main thread.
+                    // Keep at most one pull outstanding, independent of graphics.
+                    audio_job = Some(tokio::task::spawn_blocking(move || {
+                        let windows: Vec<_> = targets.iter().map(|&(id, _)| id).collect();
+                        let active = live.lock().unwrap();
+                        if !*active { return None; }
+                        platform.audio_blocks(&peer, &windows).ok().map(|blocks| (targets, blocks))
+                    }));
+                }
+                pulled = async { audio_job.as_mut().unwrap().await }, if audio_job.is_some() => {
+                    audio_job = None;
+                    if let Some((targets, blocks)) = pulled?
+                        && *audio_setting.borrow() && self.audio_enabled && self.audio_targets()? == targets {
+                        let allowed = targets.into_iter().map(|(_, instance)| instance).collect();
+                        self.media.send(connection, &allowed, blocks);
+                    }
                 }
                 message = file.rx.receive() => {
                     let policy = self.policy()?;
@@ -1023,46 +1062,25 @@ impl Runtime<'_> {
         }
     }
 
-    fn send_audio(&mut self, connection: &quinn::Connection) -> Result<()> {
+    fn pause_audio(&mut self) {
+        *self.audio_live.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.audio_live = Arc::new(Mutex::new(true));
+        self.media.pause();
+        let _ = self.host.platform.audio_blocks(&self.peer, &[]);
+    }
+
+    fn audio_targets(&self) -> Result<Vec<(u64, u64)>> {
         let policy = self.policy()?;
         let mut instances = BTreeSet::new();
-        let windows: Vec<_> = self
+        Ok(self
             .windows
             .iter()
             .filter_map(|(&id, window)| {
-                let instance = window.window.instance?;
-                (self.audio_visible(window, &policy) && instances.insert(instance.value))
-                    .then_some(id)
+                let instance = window.window.instance?.value;
+                (self.audio_visible(window, &policy) && instances.insert(instance))
+                    .then_some((id, instance))
             })
-            .collect();
-        let Ok(blocks) = self.host.platform.audio_blocks(&self.peer, &windows) else {
-            return Ok(());
-        };
-        let policy = self.policy()?;
-        if !windows
-            .iter()
-            .all(|id| self.audio_visible(&self.windows[id], &policy))
-        {
-            return Ok(());
-        }
-        for (instance, pcm) in blocks.into_iter().take(MAX_SHARED_WINDOWS * 3) {
-            if !instances.contains(&instance) || pcm.len() != AUDIO_PCM_BYTES {
-                continue;
-            }
-            self.audio_sequence += 1;
-            let Ok(frame) = sra_protocol::encode(&Envelope {
-                sequence: 0,
-                body: Some(Body::AudioBlock(AudioBlock {
-                    instance: Some(AppInstanceId { value: instance }),
-                    sequence: self.audio_sequence,
-                    pcm,
-                })),
-            }) else {
-                continue;
-            };
-            let _ = connection.send_datagram(frame[4..].to_vec().into());
-        }
-        Ok(())
+            .collect())
     }
 
     fn audio_visible(&self, window: &ManagedWindow, policy: &PeerPolicy) -> bool {
@@ -1189,7 +1207,7 @@ impl Runtime<'_> {
         match body {
             Body::AudioSubscription(request) if self.audio_cap => {
                 if self.audio_enabled && !request.enabled {
-                    let _ = self.host.platform.audio_blocks(&self.peer, &[]);
+                    self.pause_audio();
                 }
                 self.audio_enabled = request.enabled;
             }
@@ -2210,9 +2228,10 @@ mod tests {
             window_resize_cap: false,
             last_window_context: None,
             window_context_refresh_budget: (Instant::now(), 0),
+            audio_live: Arc::new(Mutex::new(true)),
             audio_cap: false,
+            media: Default::default(),
             audio_enabled: false,
-            audio_sequence: 0,
             files_cap: false,
             compression: Compression::None,
         }

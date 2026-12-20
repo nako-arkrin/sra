@@ -817,16 +817,26 @@ final class VideoToolboxCodec: @unchecked Sendable {
     }
 
     static func makeDisplaySampleBuffer(
-        from packet: DisplayPacket, format: CMVideoFormatDescription, decodeOnly: Bool
+        from packet: DisplayPacket, format: CMVideoFormatDescription, decodeOnly: Bool, deadlineNs: UInt64
     ) -> CMSampleBuffer? {
-        guard let sampleBuffer = makeSampleBuffer(packet.block, format: format) else { return nil }
+        // AVSampleBufferDisplayLayer uses host time when no timebase is set.
+        var timing = CMSampleTimingInfo(duration: .invalid,
+                                        presentationTimeStamp: CMTime(value: Int64(clamping: deadlineNs), timescale: 1_000_000_000),
+                                        decodeTimeStamp: .invalid)
+        var size = CMBlockBufferGetDataLength(packet.block)
+        var result: CMSampleBuffer?
+        guard CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: packet.block,
+                                        formatDescription: format, sampleCount: 1,
+                                        sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+                                        sampleSizeEntryCount: 1, sampleSizeArray: &size,
+                                        sampleBufferOut: &result) == noErr, let sampleBuffer = result else { return nil }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
            CFArrayGetCount(attachments) > 0 {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(
                 dict,
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(decodeOnly ? kCFBooleanFalse : kCFBooleanTrue).toOpaque()
+                Unmanaged.passUnretained(kCFBooleanFalse).toOpaque()
             )
             CFDictionarySetValue(
                 dict,

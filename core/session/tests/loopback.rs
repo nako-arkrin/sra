@@ -575,7 +575,8 @@ async fn scenario() -> Result<()> {
         .await??
         .expect("audio datagram");
     assert_eq!(block.instance.unwrap().value, instance);
-    assert_eq!(block.pcm, pcm);
+    assert_eq!(block.opus.len(), 100);
+    assert!(block.media_us > 0);
     client
         .channels
         .control
@@ -802,17 +803,23 @@ async fn scenario() -> Result<()> {
     policy.allow_existing_windows = true;
     policy.clipboard = true;
     host.set_policy(client_key.id(), policy.clone());
-    let Body::WindowCreate(window) =
-        until(&mut client, |b| matches!(b, Body::WindowCreate(_))).await?
-    else {
-        unreachable!()
-    };
-    assert_eq!(window.window.unwrap().value, existing);
-    until(
-        &mut client,
-        |body| matches!(body, Body::ClipboardPermission(value) if value.allowed),
-    )
-    .await?;
+    // The permission notification can precede the asynchronous window scan.
+    // Observe both events without discarding either while waiting for the other.
+    tokio::time::timeout(WAIT, async {
+        let (mut created, mut allowed) = (false, false);
+        while !created || !allowed {
+            match client.channels.control.rx.receive().await? {
+                Body::WindowCreate(w) => {
+                    assert_eq!(w.window.unwrap().value, existing);
+                    created = true;
+                }
+                Body::ClipboardPermission(p) => allowed = p.allowed,
+                _ => {}
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
     client
         .channels
         .clipboard
@@ -898,7 +905,9 @@ async fn scenario() -> Result<()> {
             }),
         );
     }
-    assert!(platform.is_running(existing));
+    // Both visible apps accepted quit. The other instance was never targeted.
+    assert!(!platform.is_running(existing));
+    assert!(platform.is_running(hidden));
     assert!(!platform.is_running(instance));
     assert_eq!(
         until(&mut restored, |body| matches!(

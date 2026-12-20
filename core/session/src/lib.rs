@@ -4,6 +4,7 @@ mod auth;
 pub mod drive;
 mod files;
 mod host;
+pub mod media;
 mod trust;
 
 use std::future::Future;

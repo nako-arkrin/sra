@@ -18,6 +18,7 @@ struct ProxyMessage: Codable {
     var keyframe: Bool?
     var payloadLength: Int?
     var receivedNs: UInt64?
+    var deadlineNs: UInt64?
     var localIME: Bool?
     var paused: Bool?
     var context: RemoteWindowContext?
@@ -111,10 +112,10 @@ final class ProxyChannel: @unchecked Sendable {
         }
     }
 
-    func displayVideo(_ data: Data, id: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64) {
+    func displayVideo(_ data: Data, id: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64, deadlineNs: UInt64) {
         writer.async {
             try? self.write(.init(kind: .videoFrame, id: id, width: width, height: height,
-                                  codec: codec, keyframe: keyframe, payloadLength: data.count, receivedNs: receivedNs), data: data)
+                                  codec: codec, keyframe: keyframe, payloadLength: data.count, receivedNs: receivedNs, deadlineNs: deadlineNs), data: data)
         }
     }
 
@@ -455,9 +456,11 @@ enum RemoteProxyHelper {
                 let now = DispatchTime.now().uptimeNanoseconds
                 let arrival = min(now, message.receivedNs ?? now)
                 window.videoQueueUs = UInt32(clamping: (now - arrival) / 1_000)
-                let behind = ProxyChannel.shouldCatchUp(queuedUs: window.videoQueueUs ?? 0, hasNewer: hasNewer)
+                let deadline = message.deadlineNs ?? arrival
+                let lateUs = UInt32(clamping: (now - min(now, deadline)) / 1_000)
+                let behind = ProxyChannel.shouldCatchUp(queuedUs: lateUs, hasNewer: hasNewer)
                 let submitted = window.displayVideo(packet, width: w, height: h, codec: codec,
-                                                    keyframe: message.keyframe == true, decodeOnly: behind)
+                                                    keyframe: message.keyframe == true, decodeOnly: behind, deadlineNs: deadline)
                 if let report = window.videoMeter.sample(arrival: arrival, now: now, submitted: submitted,
                                                          latency: window.stageLatency) {
                     window.reportFlow?(report)
