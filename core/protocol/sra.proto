@@ -33,6 +33,7 @@ enum Capability {
   AUDIO = 6; FILES = 7; VIRTUAL_DISPLAY = 8; HARDWARE_VIDEO = 9;
   WINDOW_CONTEXT = 10;
   WINDOW_RESIZE_SYNC = 11;
+  SHARED_DRIVE = 12;
 }
 message App {
   AppId app = 1;

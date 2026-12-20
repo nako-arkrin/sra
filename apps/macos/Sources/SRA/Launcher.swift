@@ -260,6 +260,7 @@ struct Launcher: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        SharedDriveButton(drive: core.sharedDrive).disabled(core.reconnecting || core.disconnecting)
                         Button("Disconnect") { core.disconnect() }
                             .disabled(core.disconnecting)
                     }

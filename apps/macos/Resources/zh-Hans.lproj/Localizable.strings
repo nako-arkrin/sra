@@ -246,3 +246,18 @@
 "No picture received. Check Screen Recording permission on the remote Mac." = "未收到画面，请检查被控 Mac 的屏幕录制权限。";
 "Cannot reach the remote Mac. Check its network and sharing settings." = "无法连接到被控 Mac。请检查网络和共享设置。";
 "Connection interrupted. Check that the remote Mac is awake and sharing." = "连接已中断。请确认被控 Mac 已唤醒并开启共享。";
+
+"Share folders in Finder" = "在访达中共享文件夹";
+"Access" = "访问权限";
+"Read only" = "只读";
+"Read, write and delete" = "读写和删除";
+"Stop sharing this folder" = "停止共享此文件夹";
+"Add Folder…" = "添加文件夹…";
+"Only this paired Mac can mount the folders. Access starts read-only and lasts until you turn it off or stop hosting. Changing access remounts the drive." = "仅允许这台已配对的 Mac 挂载所选文件夹。默认只读，关闭共享或停止被控服务后授权失效。修改权限时将重新挂载。";
+"Can't share this folder" = "无法共享此文件夹";
+"Choose a visible folder inside your home folder or an external volume. Avoid Library, duplicate names and overlapping folders." = "请选择个人目录或外接磁盘内的可见文件夹。请避开资源库、重名及相互包含的文件夹。";
+"Mounting shared folders…" = "正在挂载共享文件夹…";
+"Open in Finder" = "在访达中打开";
+"Eject shared drive" = "推出共享磁盘";
+"Retry Mount" = "重新挂载";
+"Mount Shared Folders" = "挂载共享文件夹";

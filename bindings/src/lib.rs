@@ -3,6 +3,8 @@ mod network;
 mod platform;
 #[cfg(test)]
 mod trusted_client_tests;
+#[cfg(unix)]
+mod webdav;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -1075,6 +1077,8 @@ fn start_client(
     let (tx, rx) = client::Commands::new(host, addresses.discovered_tailscale);
     *current = Some(tx);
     let node = client::Node {
+        #[cfg(unix)]
+        drive_activity: Default::default(),
         identity: handle.identity.clone(),
         trust: handle.trust.clone(),
         allow_pairing: !trusted_only,
@@ -1267,6 +1271,40 @@ pub unsafe extern "C" fn sra_set_peer_policy(
     };
     host.host.set_policy(peer, policy);
     0
+}
+
+/// Replace a paired incoming peer's in-memory folder grants. An empty list revokes access.
+/// # Safety
+/// Handle must be live and both strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_set_shared_folders(
+    handle: *const SraHandle,
+    peer_hex: *const c_char,
+    folders: *const c_char,
+) -> i32 {
+    #[cfg(unix)]
+    {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let Some(peer) = (unsafe { string(peer_hex) }).and_then(parse_id) else {
+            return -1;
+        };
+        let Some(json) = (unsafe { string(folders) }) else {
+            return -1;
+        };
+        let current = handle.host.lock().unwrap();
+        let Some(service) = current.as_ref() else {
+            return -1;
+        };
+        if !handle.trust.knows_for(&peer, Direction::Inbound) {
+            return -1;
+        }
+        if service.host.drive.replace(peer, json).is_ok() {
+            return 0;
+        }
+    }
+    -1
 }
 
 /// Emit "peer_policy" immediately on the calling thread.

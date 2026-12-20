@@ -174,6 +174,8 @@ impl CommandReceiver {
 }
 
 pub(crate) struct Node {
+    #[cfg(unix)]
+    pub drive_activity: sra_session::drive::Activity,
     pub identity: Identity,
     pub trust: Trust,
     pub allow_pairing: bool,
@@ -250,6 +252,8 @@ impl Node {
             Capability::Audio,
             Capability::Files,
         ];
+        #[cfg(unix)]
+        caps.push(Capability::SharedDrive);
         if self.video_decoder.is_some() {
             caps.push(Capability::HardwareVideo);
         }
@@ -299,6 +303,8 @@ impl Node {
         .await
     }
     pub async fn run(&self, mut commands: CommandReceiver) -> Result<()> {
+        #[cfg(unix)]
+        let mut drive = crate::webdav::Drive::default();
         let mut addresses = self.addresses.clone();
         let mut requested = self.resume.clone().filter(|_| !self.allow_pairing);
         let start = Instant::now();
@@ -329,12 +335,23 @@ impl Node {
             );
             // Interrupt even an in-flight write when the user disconnects.
             let mut stop = commands.disconnect.clone();
+            #[cfg(unix)]
+            let drive_link = drive.follow(
+                client.drive_connection(),
+                self.callbacks,
+                self.drive_activity.clone(),
+            );
+            #[cfg(not(unix))]
+            let drive_link = std::future::pending::<()>();
             let reason = tokio::select! {
                 biased;
                 _ = stop.changed() => None,
+                _ = drive_link => unreachable!(),
                 result = self.interact(&mut client, &mut commands) => result.as_ref().err().map(crate::connection_failure_reason),
                 _ = path.closed() => Some("relay"),
             };
+            #[cfg(unix)]
+            drive.pause();
             commands.set_connected(false);
             if reason.is_none() {
                 client.channels.control.tx.finish_control().await;
@@ -587,7 +604,11 @@ impl Node {
                             }
                             Command::Input { event } if !window_context && event.requires_window_context() => {}
                             Command::Input { event } => match sra_input::validate(&event) {
-                                Ok(()) => input.tx.send(Body::InputEvent(event)).await?,
+                                Ok(()) => {
+                                    #[cfg(unix)]
+                                    self.drive_activity.input();
+                                    input.tx.send(Body::InputEvent(event)).await?
+                                },
                                 Err(error) => self.callbacks.error(error),
                             },
                             Command::Clipboard { text } => {
@@ -770,6 +791,13 @@ impl Node {
         control: &mut sra_transport::Sender,
         rtt_us: u32,
     ) -> Result<()> {
+        #[cfg(unix)]
+        if frame.video.is_some() {
+            self.drive_activity.video(
+                Duration::from_micros(frame.send_queue_us.unwrap_or_default().into()),
+                frame.number,
+            );
+        }
         let window_id = frame.window.unwrap().value;
         if self.callbacks.video.callback.is_some()
             && let Some(status) = decoder.accept_passthrough_video(&frame)?

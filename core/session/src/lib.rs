@@ -1,5 +1,7 @@
 mod adaptive_bitrate;
 mod auth;
+#[cfg(unix)]
+pub mod drive;
 mod files;
 mod host;
 mod trust;
@@ -374,6 +376,14 @@ impl Client {
 
     pub fn rtt(&self) -> Duration {
         self.connection.rtt()
+    }
+
+    #[cfg(unix)]
+    pub fn drive_connection(&self) -> Option<quinn::Connection> {
+        self.negotiated
+            .capabilities
+            .contains(&(Capability::SharedDrive as i32))
+            .then(|| self.connection.clone())
     }
 
     pub fn rtt_sampler(&self) -> impl Fn() -> Duration + use<> {

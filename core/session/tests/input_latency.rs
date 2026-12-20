@@ -33,6 +33,16 @@ async fn until(client: &mut Client, predicate: impl Fn(&Body) -> bool) -> Result
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn input_to_frame_latency() -> Result<()> {
+    measure(false).await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_during_shared_drive_download() -> Result<()> {
+    measure(true).await
+}
+
+async fn measure(with_drive: bool) -> Result<()> {
     let samples: usize = std::env::var("SRA_LATENCY_SAMPLES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -70,7 +80,15 @@ async fn input_to_frame_latency() -> Result<()> {
     });
     let endpoint = sra_transport::client(local)?;
     let trust = Trust::default();
-    let mut client = Client::connect(
+    let mut caps = vec![
+        sra_protocol::Capability::Qoi,
+        sra_protocol::Capability::Lz4,
+        sra_protocol::Capability::Input,
+    ];
+    if with_drive {
+        caps.push(sra_protocol::Capability::SharedDrive);
+    }
+    let mut client = Client::connect_with_capabilities(
         &endpoint,
         address,
         host_id,
@@ -78,6 +96,7 @@ async fn input_to_frame_latency() -> Result<()> {
         &trust,
         Arc::new(|_, _| {}),
         None,
+        &caps,
     )
     .await?;
     until(&mut client, |b| matches!(b, Body::SessionReady(_))).await?;
@@ -125,6 +144,59 @@ async fn input_to_frame_latency() -> Result<()> {
         }
     });
 
+    #[cfg(unix)]
+    let transfer = if with_drive {
+        use sra_session::drive::{self, Activity, BLOCK, Entry, Op, Request};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::write(root.join("sample"), vec![55u8; BLOCK])?;
+        host.drive.replace(
+            client_key.id(),
+            &serde_json::json!([{"name":"Docs","path":root,"writable":false}]).to_string(),
+        )?;
+        let conn = client.drive_connection().expect("drive negotiated");
+        conn.set_max_concurrent_uni_streams(1u32.into());
+        let mut permissions = tokio::time::timeout(WAIT, conn.accept_uni()).await??;
+        let mut tag = [0; 16];
+        while tag == [0; 16] {
+            tokio::time::timeout(WAIT, permissions.read_exact(&mut tag)).await??;
+        }
+        let request = move |op| Request {
+            grant: hex::encode(tag),
+            path: vec!["Docs".into(), "sample".into()],
+            op,
+        };
+        let activity = Activity::default();
+        let (_, entries) = drive::call(&conn, &activity, &request(Op::Info(false)), &[]).await?;
+        let version = serde_json::from_slice::<Vec<Entry>>(&entries)?[0]
+            .version
+            .clone();
+        let finished = stop.clone();
+        Some(tokio::spawn(async move {
+            let _dir = dir;
+            let mut count = 0;
+            loop {
+                let (code, data) = drive::call(
+                    &conn,
+                    &activity,
+                    &request(Op::Read {
+                        offset: 0,
+                        length: BLOCK,
+                        version: version.clone(),
+                    }),
+                    &[],
+                )
+                .await?;
+                anyhow::ensure!(code == 200 && data == vec![55; BLOCK]);
+                count += data.len();
+                if finished.load(Ordering::Relaxed) {
+                    return anyhow::Ok(count);
+                }
+            }
+        }))
+    } else {
+        None
+    };
     let mut decoder = Decoder::default();
     let mut latencies = Vec::with_capacity(samples);
     let mut stages: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(samples));
@@ -175,6 +247,11 @@ async fn input_to_frame_latency() -> Result<()> {
     }
     stop.store(true, Ordering::Relaxed);
     app.join().unwrap();
+    #[cfg(unix)]
+    if let Some(task) = transfer {
+        let bytes = tokio::time::timeout(WAIT, task).await???;
+        println!("SRA_DRIVE verified bytes={bytes}");
+    }
     let mut sorted = latencies.clone();
     sorted.sort_by(f64::total_cmp);
     let pct =

@@ -116,6 +116,8 @@ fn interactive_send_window(cwnd: u64) -> u64 {
 }
 
 pub struct Host {
+    #[cfg(unix)]
+    pub drive: crate::drive::Shares,
     identity: Identity,
     trust: Trust,
     platform: Arc<dyn HostPlatform>,
@@ -152,6 +154,8 @@ impl Host {
             identity,
             trust,
             platform,
+            #[cfg(unix)]
+            drive: Default::default(),
             policies: Mutex::default(),
             active: Semaphore::new(1),
             frame_ready: tokio::sync::Notify::new(),
@@ -195,6 +199,8 @@ impl Host {
 
     /// Discard the peer's resumable session, e.g. when its trust is revoked.
     pub fn forget_session(&self, peer: &DeviceId) {
+        #[cfg(unix)]
+        self.drive.revoke(peer);
         self.suspended.lock().unwrap().remove(peer);
     }
 
@@ -280,6 +286,7 @@ impl Host {
                                 | Capability::WindowResizeSync
                                 | Capability::Audio
                                 | Capability::Files
+                                | Capability::SharedDrive
                         ) || (*cap == Capability::HardwareVideo && has_video)
                     })
                     .collect::<Vec<_>>(),
@@ -435,7 +442,17 @@ impl Host {
         .context(HostSessionPhase::SessionSetup)?;
         self.consume_resume(peer, &id);
         status(peer, true);
+        #[cfg(unix)]
+        let drive = self.drive.serve(
+            connection,
+            peer,
+            self.trust.clone(),
+            caps(Capability::SharedDrive),
+        );
+        #[cfg(not(unix))]
+        let drive = std::future::pending::<()>();
         let result = tokio::select! {
+            _ = drive => unreachable!(),
             result = runtime.run(connection, &mut channels.control, &mut channels.input, &mut channels.clipboard, &mut channels.file) => result,
             result = graphics => result,
             error = connection.closed() => Err(error.into()),
@@ -831,6 +848,8 @@ impl Runtime<'_> {
                         _ => anyhow::bail!("not an input event"),
                     };
                     sra_input::validate(&event)?;
+                    #[cfg(unix)]
+                    self.host.drive.activity.input();
                     if event.requires_window_context()
                         && (!self.window_context_cap || !event.window.is_some_and(|id| self.active_input_windows.contains(&id.value)))
                     {
@@ -965,7 +984,10 @@ impl Runtime<'_> {
                         // subsequent capture trying to reserve the next slot.
                         let mut feedback = self.feedback.lock().unwrap();
                         let wait = std::mem::take(&mut feedback.peak_wait);
-                        rate.sample(path, wait.max(std::mem::take(&mut blocked)));
+                        let pressure = wait.max(std::mem::take(&mut blocked));
+                        #[cfg(unix)]
+                        self.host.drive.activity.video(pressure, feedback.stats.frames);
+                        rate.sample(path, pressure);
                         last_sample = Instant::now();
                         if report_start.elapsed() >= Duration::from_secs(5) {
                             let mut stats = std::mem::take(&mut feedback.stats);

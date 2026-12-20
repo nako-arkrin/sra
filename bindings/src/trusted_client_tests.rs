@@ -346,7 +346,9 @@ extern "C" fn mac_window_snapshot(
 ) -> i32 {
     let operation = unsafe { std::slice::from_raw_parts(operation, operation_len) };
     let response: &[u8] = match operation {
-        b"capabilities" => br#"["Qoi","Lz4","Input","WindowContext","WindowResizeSync","Files"]"#,
+        b"capabilities" => {
+            br#"["Qoi","Lz4","Input","WindowContext","WindowResizeSync","Files","SharedDrive"]"#
+        }
         b"windows" => unsafe { *context.cast::<&[u8]>() },
         b"remote_input_allowed" => b"false",
         _ => return 0,
@@ -1348,6 +1350,296 @@ fn check_saved_session(force_close: bool) -> anyhow::Result<()> {
         assert_eq!(fresh["data"]["resumed"], false);
         assert_ne!(fresh["data"]["session"], session.as_str());
         disconnect()?;
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_drive_over_paired_quic() -> anyhow::Result<()> {
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpStream,
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::write(root.join("sample.txt"), b"example")?;
+    std::os::unix::fs::symlink("/", &root.join("outside"))?;
+    with_event_handle(|host, he| {
+        with_event_handle(|client, ce| {
+            static SNAPSHOT: &[u8] = b"[]";
+            assert_eq!(
+                unsafe {
+                    sra_start_host(
+                        host,
+                        0,
+                        c"Disk".as_ptr(),
+                        Some(mac_window_snapshot),
+                        std::ptr::from_ref(&SNAPSHOT).cast_mut().cast(),
+                    )
+                },
+                0
+            );
+            let addr = CString::new(format!(
+                "127.0.0.1:{}",
+                until(&he, "host_started")?["data"]["port"]
+            ))?;
+            let peer = CString::new(hex::encode(unsafe { (*host).identity.id() }))?;
+            let id = CString::new(hex::encode(unsafe { (*client).identity.id() }))?;
+            assert_eq!(
+                unsafe { sra_start_client(client, addr.as_ptr(), peer.as_ptr()) },
+                0
+            );
+            let token = until(&he, "pairing")?["data"]["token"].as_u64().unwrap();
+            until(&ce, "pairing")?;
+            assert_eq!(unsafe { sra_pair_approve(host, token, true) }, 0);
+            until(&ce, "connected")?;
+            until(&he, "host_peer")?;
+            let grant = |writable| -> anyhow::Result<String> {
+                let cfg = CString::new(
+                    json!([{"name":"Docs","path":root,"writable":writable}]).to_string(),
+                )?;
+                assert_eq!(
+                    unsafe { sra_set_shared_folders(host, id.as_ptr(), cfg.as_ptr()) },
+                    0
+                );
+                loop {
+                    let v = until(&ce, "shared_drive")?;
+                    if let Some(url) = v["data"]["url"].as_str() {
+                        return Ok(url.to_string());
+                    }
+                }
+            };
+            let dav = |url: &str,
+                       method: &str,
+                       path: &str,
+                       extra: &str,
+                       body: &[u8],
+                       expected: u16|
+             -> anyhow::Result<Vec<u8>> {
+                let (addr, prefix) = url
+                    .strip_prefix("http://")
+                    .unwrap()
+                    .split_once('/')
+                    .unwrap();
+                let mut tcp = TcpStream::connect(addr)?;
+                tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+                write!(
+                    tcp,
+                    "{method} /{prefix}{path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Content-Length: {}\r\n\r\n",
+                    body.len()
+                )?;
+                tcp.write_all(body)?;
+                let mut response = vec![];
+                tcp.read_to_end(&mut response)?;
+                let header = String::from_utf8_lossy(&response[..response.len().min(200)]);
+                anyhow::ensure!(
+                    header.starts_with(&format!("HTTP/1.1 {expected} ")),
+                    "{method} {path}: {header}"
+                );
+                Ok(response)
+            };
+            let ro = grant(false)?;
+            let listing = dav(&ro, "PROPFIND", "Docs/", "Depth: 1\r\n", b"", 207)?;
+            assert!(String::from_utf8_lossy(&listing).contains("sample.txt"));
+            assert!(!String::from_utf8_lossy(&listing).contains("outside"));
+            assert!(
+                dav(
+                    &ro,
+                    "GET",
+                    "Docs/sample.txt",
+                    "Range: bytes=1-3\r\n",
+                    b"",
+                    206
+                )?
+                .ends_with(b"xam")
+            );
+            dav(&ro, "GET", "Docs/%2e%2e/outside", "", b"", 404)?;
+            dav(&ro, "GET", "Docs/outside/etc/hosts", "", b"", 403)?;
+            dav(&ro, "PUT", "Docs/no", "", b"x", 403)?;
+            let rw = grant(true)?;
+            let bytes = vec![42; 320_000];
+            dav(&rw, "MKCOL", "Docs/sub", "", b"", 201)?;
+            dav(&rw, "PUT", "Docs/sub/a", "", &bytes, 201)?;
+            assert!(dav(&rw, "GET", "Docs/sub/a", "", b"", 200)?.ends_with(&bytes));
+            dav(
+                &rw,
+                "MOVE",
+                "Docs/sub/a",
+                &format!("Destination: {rw}Docs/b\r\n"),
+                b"",
+                201,
+            )?;
+            dav(&rw, "DELETE", "Docs/b", "", b"", 204)?;
+            dav(&rw, "DELETE", "Docs/sub", "", b"", 204)?;
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("SRA_TEST_MOUNT").is_some() {
+                use std::process::Command;
+                let m = tempfile::tempdir()?;
+                let status = Command::new("/sbin/mount_webdav")
+                    .args(["-S", "-o", "nosuid,nodev,noexec", "-v", "SRA Test", &rw])
+                    .arg(m.path())
+                    .status()?;
+                anyhow::ensure!(status.success(), "mount failed: {status}");
+                let (done, timeout) = std::sync::mpsc::channel::<()>();
+                let location = m.path().to_owned();
+                std::thread::spawn(move || {
+                    if timeout.recv_timeout(Duration::from_secs(18)).is_err() {
+                        let _ = Command::new("/sbin/umount")
+                            .arg("-f")
+                            .arg(location)
+                            .status();
+                    }
+                });
+                let test = (|| -> anyhow::Result<()> {
+                    let folder = m.path().join("Docs");
+                    anyhow::ensure!(fs::read(folder.join("sample.txt"))? == b"example");
+                    fs::create_dir(folder.join("Network"))?;
+                    let payload = vec![7u8; 376_832];
+                    fs::write(folder.join("Network/demo.bin"), &payload)?;
+                    anyhow::ensure!(fs::read(root.join("Network/demo.bin"))? == payload);
+                    fs::remove_file(folder.join("Network/demo.bin"))?;
+                    fs::remove_dir(folder.join("Network"))?;
+                    fs::write(folder.join("write.txt"), b"file contents")?;
+                    fs::rename(folder.join("write.txt"), folder.join("renamed.txt"))?;
+                    anyhow::ensure!(fs::read(root.join("renamed.txt"))? == b"file contents");
+                    fs::remove_file(folder.join("renamed.txt"))?;
+                    Ok(())
+                })();
+                let _ = done.send(());
+                let status = Command::new("/sbin/umount")
+                    .arg("-f")
+                    .arg(m.path())
+                    .status()?;
+                if !status.success() {
+                    let _ = m.keep();
+                    anyhow::bail!("unmount failed")
+                }
+                test?;
+            }
+            assert_eq!(
+                unsafe { sra_set_shared_folders(host, id.as_ptr(), c"[]".as_ptr()) },
+                0
+            );
+            assert!(until(&ce, "shared_drive")?["data"].get("url").is_none());
+            assert_eq!(fs::read(root.join("sample.txt"))?, b"example");
+            Ok(())
+        })
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_drive_resumes_upload_and_download_after_transport_loss() -> anyhow::Result<()> {
+    use sra_session::drive::BLOCK;
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpStream,
+    };
+    static SNAPSHOT: &[u8] = b"[]";
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let file = root.join("resume.bin");
+    fs::write(&file, b"old")?;
+    with_event_handle(|handle, events| {
+        let client = unsafe { &*handle };
+        let key = Identity::generate();
+        let peer = CString::new(hex::encode(key.id()))?;
+        let (connections, active) = tokio::sync::watch::channel(None);
+        let platform = Arc::new(crate::platform::NativePlatform::new(
+            Some(mac_window_snapshot),
+            std::ptr::from_ref(&SNAPSHOT) as usize,
+        ));
+        let host = Arc::new(Host::new(key.clone(), Trust::default(), platform));
+        let addr = client.runtime.block_on(async {
+            let ep = sra_transport::listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &key)?;
+            let addr = ep.local_addr()?;
+            let server = host.clone();
+            tokio::spawn(async move {
+                let approve: Approval = Arc::new(|_| Box::pin(async { true }));
+                while let Some(incoming) = ep.accept().await {
+                    if let Ok(c) = incoming.await {
+                        connections.send_replace(Some(c.clone()));
+                        let _ = server.serve(c, approve.clone()).await;
+                    }
+                }
+            });
+            anyhow::Ok(addr)
+        })?;
+        let addr = CString::new(addr.to_string())?;
+        assert_eq!(
+            unsafe { sra_start_client(handle, addr.as_ptr(), peer.as_ptr()) },
+            0
+        );
+        until(&events, "connected")?;
+        host.drive.replace(
+            client.identity.id(),
+            &json!([{"name":"Folder","path":root,"writable":true}]).to_string(),
+        )?;
+        let mounted = until(&events, "shared_drive")?;
+        let (server, path) = mounted["data"]["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        let close = || -> anyhow::Result<()> {
+            active
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .close(0u32.into(), b"interrupt a file transfer");
+            until(&events, "reconnecting")?;
+            Ok(())
+        };
+        let data: Vec<u8> = (0..(4 * BLOCK + 9)).map(|v| (v % 251) as u8).collect();
+        let mut put = TcpStream::connect(server)?;
+        put.set_read_timeout(Some(Duration::from_secs(12)))?;
+        write!(
+            put,
+            "PUT /{path}Folder/resume.bin HTTP/1.1\r\nHost: {server}\r\nContent-Length: {}\r\n\r\n",
+            data.len()
+        )?;
+        put.write_all(&data[..BLOCK])?;
+        let staged = || {
+            fs::read_dir(&root).unwrap().flatten().any(|e| {
+                e.file_name().to_string_lossy().ends_with(".part")
+                    && e.metadata().is_ok_and(|m| m.len() >= BLOCK as u64)
+            })
+        };
+        for _ in 0..200 {
+            if staged() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        anyhow::ensure!(staged() && fs::read(&file)? == b"old");
+        close()?;
+        put.write_all(&data[BLOCK..])?;
+        let mut response = String::new();
+        put.read_to_string(&mut response)?;
+        anyhow::ensure!(
+            response.starts_with("HTTP/1.1 204") && fs::read(&file)? == data && !staged(),
+            "upload did not resume: {response}"
+        );
+        let mut get = TcpStream::connect(server)?;
+        get.set_read_timeout(Some(Duration::from_secs(12)))?;
+        write!(
+            get,
+            "GET /{path}Folder/resume.bin HTTP/1.1\r\nHost: {server}\r\n\r\n"
+        )?;
+        let mut received = vec![0; BLOCK];
+        get.read_exact(&mut received)?;
+        close()?;
+        get.read_to_end(&mut received)?;
+        anyhow::ensure!(
+            received.ends_with(&data),
+            "download length {}",
+            received.len()
+        );
         Ok(())
     })
 }

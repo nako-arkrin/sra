@@ -345,7 +345,7 @@ final class MacHostBackend {
         }
         switch operation {
         case "capabilities":
-            var capabilities = ["Qoi", "Lz4", "Input", "Clipboard", "WindowContext", "WindowResizeSync", "Files"]
+            var capabilities = ["Qoi", "Lz4", "Input", "Clipboard", "WindowContext", "WindowResizeSync", "Files", "SharedDrive"]
             if screenRecordingAllowed() { capabilities.append("Audio") }
             if VideoToolboxCodec.isAvailable { capabilities.append("HardwareVideo") }
             return (try? JSONEncoder().encode(capabilities)) ?? Data()

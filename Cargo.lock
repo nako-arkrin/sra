@@ -1455,6 +1455,7 @@ dependencies = [
  "anyhow",
  "cbindgen",
  "hex",
+ "libc",
  "quinn",
  "serde",
  "serde_json",
@@ -1467,6 +1468,7 @@ dependencies = [
  "sra-security",
  "sra-session",
  "sra-transport",
+ "tempfile",
  "tokio",
 ]
 
@@ -1552,7 +1554,12 @@ name = "sra-session"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hex",
+ "libc",
  "quinn",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
  "sra-discovery",
  "sra-graphics",
  "sra-input",
@@ -1560,6 +1567,7 @@ dependencies = [
  "sra-protocol",
  "sra-security",
  "sra-transport",
+ "tempfile",
  "tokio",
 ]
 

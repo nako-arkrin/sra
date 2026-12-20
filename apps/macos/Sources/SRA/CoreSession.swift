@@ -149,6 +149,17 @@ final class CoreSession: ObservableObject {
     private let hostTeardownQueue = DispatchQueue(label: "io.github.nako-arkrin.sra.host-teardown", qos: .utility)
     private var pendingHostTeardowns = 0
     var isHostStopping: Bool { pendingHostTeardowns > 0 }
+    let sharedDrive = SharedDriveMount()
+    @Published private(set) var sharedFolders: [String: [SharedFolder]] = [:]
+
+    func setSharedFolders(_ folders: [SharedFolder], for peer: String) -> Bool {
+        guard let handle, hosting, pairedClients.contains(where: { $0.id == peer }),
+              let data = try? JSONEncoder().encode(folders) else { return false }
+        let ok = sra_set_shared_folders(handle, peer, String(decoding: data, as: UTF8.self)) == 0
+        sharedFolders[peer] = ok && !folders.isEmpty ? folders : nil
+        return ok
+    }
+
     @Published private(set) var hostPeers: [RemoteDevice] = []
     @Published private(set) var paired: [RemoteDevice] = []
     @Published private(set) var pairedClients: [RemoteDevice] = []
@@ -625,6 +636,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func stopHost(_ handle: OpaquePointer) {
+        sharedFolders.removeAll()
         stopPresenceMonitor()
         stopRouterPortMapper()
         stopHostSignalingDaemon()
@@ -932,6 +944,7 @@ final class CoreSession: ObservableObject {
             return
         }
         disconnecting = true
+        sharedDrive.stop()
         stageLatency = nil
         stopRemoteAudio()
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
@@ -2441,6 +2454,9 @@ final class CoreSession: ObservableObject {
         if let hostGeneration = (payload["host_generation"] as? NSNumber)?.uint64Value,
            hostGeneration != 0, hostGeneration != sra_host_generation(handle) { return }
         switch kind {
+        case "shared_drive":
+            guard let connected, !disconnecting else { return }
+            sharedDrive.update(payload["url"] as? String, name: displayName(connected))
         case "host_started":
             StageDiagnostics.record(.host, .hostStarted)
             hosting = true
@@ -2711,6 +2727,7 @@ final class CoreSession: ObservableObject {
         case "reconnect_attempt":
             StageDiagnostics.record(.client, .reconnectAttempt, count: payload["count"] as? Int)
         case "disconnected":
+            sharedDrive.stop()
             StageDiagnostics.record(.client, .disconnected,
                                     disconnecting ? .manual : .init(sanitizing: payload["reason"] as? String),
                                     count: payload["count"] as? Int, elapsedMs: payload["elapsed_ms"] as? Int)
@@ -2839,6 +2856,7 @@ final class CoreSession: ObservableObject {
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }
         paired = devices(for: trusted)
+        sharedFolders = sharedFolders.filter { clients.contains($0.key) }
         pairedClients = devices(for: clients)
         updateHostPolicies()
         for peer in clients { approvedHostPeers.removeValue(forKey: peer) }
@@ -2856,6 +2874,8 @@ final class CoreSession: ObservableObject {
     }
 
     private func stop() {
+        sharedDrive.stop()
+        sharedFolders.removeAll()
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         clearInterruptedWindows()
         #endif

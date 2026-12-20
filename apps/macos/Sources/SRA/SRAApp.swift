@@ -179,14 +179,15 @@ final class SRAApplicationDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if awaitingDisconnect { return .terminateLater }
-        guard let core, core.connected != nil else { return .terminateNow }
+        core?.sharedDrive.stop()
+        guard let core, core.connected != nil || core.sharedDrive.busy else { return .terminateNow }
         core.disconnectForTermination()
-        guard core.disconnecting else { return .terminateNow }
+        guard core.disconnecting || core.sharedDrive.busy else { return .terminateNow }
         awaitingDisconnect = true
         // Keep the signaling bridge alive long enough for the control FIN.
         Task { @MainActor in
-            for _ in 0..<30 {
-                if !core.disconnecting { break }
+            for step in 0..<100 {
+                if !core.sharedDrive.busy && (!core.disconnecting || step >= 30) { break }
                 try? await Task.sleep(for: .milliseconds(20))
             }
             self.awaitingDisconnect = false
@@ -834,6 +835,7 @@ struct SettingsView: View {
                                 Text("Off by default. Lets this device drop local files onto shared windows or open them with shared apps.")
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
+                                SharedFolderSettings(core: core, peer: device.id)
                             } else if role.hosts {
                                 Text("Incoming access requires local pairing approval.")
                                     .font(.callout)

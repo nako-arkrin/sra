@@ -617,6 +617,8 @@ impl PermissionManager for MockPlatform {
             Capability::Input,
             Capability::Clipboard,
             Capability::Files,
+            #[cfg(unix)]
+            Capability::SharedDrive,
         ];
         if self.0.lock().unwrap().audio_supported {
             capabilities.push(Capability::Audio);
