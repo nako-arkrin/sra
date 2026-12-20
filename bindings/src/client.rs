@@ -459,8 +459,12 @@ impl Node {
 
         let main_loop = async {
             loop {
+                // Give input and audio a fair turn even when an ordered graphics
+                // stream releases a burst of frames after retransmission.
+                if commands.disconnect.has_changed().unwrap_or(true) {
+                    return Ok(());
+                }
                 tokio::select! {
-                    biased;
                     _ = commands.disconnect.changed() => return Ok(()),
                     event = control.rx.receive() => {
                         let event = event?;

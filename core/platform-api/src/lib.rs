@@ -115,6 +115,19 @@ pub trait WindowCapture: Send + Sync {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+pub struct VideoSendStats {
+    pub duration_ms: u64,
+    pub frames: u64,
+    pub bytes: u64,
+    pub largest_frame: u64,
+    pub peak_write_us: u64,
+    pub peak_queue_us: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub bitrate_percent: u8,
+}
+
 pub trait WindowManager: Send + Sync {
     fn windows(&self) -> Result<Vec<ManagedWindow>>;
     fn focus(&self, window: u64) -> Result<()>;
@@ -127,6 +140,7 @@ pub trait WindowManager: Send + Sync {
     ) -> Result<Option<Rect>> {
         Ok(None)
     }
+    fn video_send_stats(&self, _stats: &VideoSendStats) {}
     fn window_stage(&self, _stage: &'static str, _window: u64) {}
     fn set_client_display(&self, _width: u32, _height: u32, _scale: u32) {}
 }

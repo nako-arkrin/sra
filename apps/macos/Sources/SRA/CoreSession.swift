@@ -584,6 +584,12 @@ final class CoreSession: ObservableObject {
             guard bodySize <= 64 * 1024 else { return -1 }
             let request = Data(bytes: body, count: Int(bodySize))
             // Diagnostic events have no response payload. Never block the QUIC loop on logging.
+            if operation == "video_send_stats" {
+                if let stats = VideoSendStats.decode(request) {
+                    StageDiagnostics.buffer.append(.host, .videoSend, send: stats)
+                }
+                return 0
+            }
             if operation == "window_stage" {
                 Task { @MainActor in
                     guard let session = eventContext.session, session.generation == eventContext.generation else { return }

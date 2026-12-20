@@ -16,6 +16,7 @@ enum StageDiagnostics {
         case windowEnumerationError = "window_enumeration_error", windowCandidate = "window_candidate"
         case windowCreate = "window_create", windowCreateSent = "window_create_sent"
         case windowPolicyRejected = "window_session_policy_rejected", windowClosed = "window_closed"
+        case videoSend = "video_send"
         case videoFlow = "video_flow", dragFlow = "drag_flow"
         case bitrateRejected = "bitrate_rejected"
         case streamStarted = "scstream_start_ok", streamError = "scstream_failed", streamStopped = "scstream_stopped"
@@ -86,6 +87,23 @@ struct FrameFlow: Codable {
     }
 }
 
+struct VideoSendStats: Decodable {
+    let durationMs, frames, bytes, largestFrame, peakWriteUs, peakQueueUs: UInt64
+    let sentPackets, lostPackets, bitratePercent: UInt64
+
+    static func decode(_ data: Data) -> Self? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(Self.self, from: data)
+    }
+
+    var fields: String {
+        " duration_ms=\(durationMs) frames=\(frames) bytes=\(bytes) largest_frame=\(largestFrame)"
+            + " peak_write_us=\(peakWriteUs) peak_queue_us=\(peakQueueUs)"
+            + " sent_packets=\(sentPackets) lost_packets=\(lostPackets) bitrate_percent=\(bitratePercent)"
+    }
+}
+
 struct VideoFlowMeter {
     private var start: UInt64?
     private var lastArrival: UInt64?
@@ -145,7 +163,8 @@ final class DiagnosticBuffer: @unchecked Sendable {
     @discardableResult
     func append(_ side: StageDiagnostics.Side, _ event: StageDiagnostics.Event, _ detail: StageDiagnostics.Detail? = nil,
                 window: UInt64? = nil, code: Int? = nil, count: Int? = nil, elapsedMs: Int? = nil,
-                phase: StageDiagnostics.ConnectionPhase? = nil, flow: FrameFlow? = nil) -> String {
+                phase: StageDiagnostics.ConnectionPhase? = nil, flow: FrameFlow? = nil,
+                send: VideoSendStats? = nil) -> String {
         lock.lock()
         defer { lock.unlock() }
         let time = started.duration(to: .now).components
@@ -165,6 +184,7 @@ final class DiagnosticBuffer: @unchecked Sendable {
         if let count { line += " count=\(count)" }
         if let elapsedMs { line += " elapsed_ms=\(elapsedMs)" }
         if let flow { line += flow.fields }
+        if let send { line += send.fields }
         entries[next] = line
         next = (next + 1) % entries.count
         return line

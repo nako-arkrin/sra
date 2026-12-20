@@ -231,6 +231,10 @@ impl WindowManager for NativePlatform {
         )
     }
 
+    fn video_send_stats(&self, stats: &sra_platform_api::VideoSendStats) {
+        let _ = self.request("video_send_stats", stats);
+    }
+
     fn window_stage(&self, stage: &'static str, window: u64) {
         let _ = self.request("window_stage", &(stage, window));
     }

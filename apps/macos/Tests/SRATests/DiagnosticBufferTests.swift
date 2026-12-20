@@ -3,6 +3,21 @@ import XCTest
 @testable import SRA
 
 final class DiagnosticBufferTests: XCTestCase {
+    func testVideoSendStatsReportOnlyNumericFields() throws {
+        let json = #"{"duration_ms":5100,"frames":210,"bytes":3000000,"largest_frame":120000,"peak_write_us":84000,"peak_queue_us":44000,"sent_packets":2750,"lost_packets":3,"bitrate_percent":80,"extra":"private"}"#
+        let stats = try XCTUnwrap(VideoSendStats.decode(Data(json.utf8)))
+        let line = DiagnosticBuffer().append(.host, .videoSend, send: stats)
+        XCTAssertTrue(line.contains("peak_write_us=84000 peak_queue_us=44000"))
+        XCTAssertTrue(line.contains("sent_packets=2750 lost_packets=3 bitrate_percent=80"))
+        XCTAssertFalse(line.contains("private"))
+    }
+
+    func testVideoCatchUpAlwaysPresentsTheNewestFrame() {
+        XCTAssertFalse(ProxyChannel.shouldCatchUp(queuedUs: 63_519, hasNewer: false))
+        XCTAssertTrue(ProxyChannel.shouldCatchUp(queuedUs: 20_000, hasNewer: true))
+        XCTAssertFalse(ProxyChannel.shouldCatchUp(queuedUs: 9_000, hasNewer: true))
+    }
+
     func testFlowSeparatesNetworkArrivalFromClientBacklogAndIgnoresIdle() throws {
         var meter = VideoFlowMeter()
         XCTAssertNil(meter.sample(arrival: 0, now: 0, submitted: true, latency: nil))

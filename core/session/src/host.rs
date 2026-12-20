@@ -336,6 +336,8 @@ impl Host {
         };
         let (frames, mut frame_queue) = mpsc::channel::<PendingFrame>(1);
         let mut graphics_tx = channels.graphics.tx;
+        let feedback = Arc::new(Mutex::new(VideoFeedback::default()));
+        let sender_feedback = feedback.clone();
         let platform = &self.platform;
         let graphics = async move {
             while let Some(mut frame) = frame_queue.recv().await {
@@ -347,7 +349,19 @@ impl Host {
                     Body::FrameUpdate(frame) if frame.number == 1 => frame.window,
                     _ => None,
                 };
+                let video_bytes = match &frame.body {
+                    Body::FrameUpdate(frame) => frame.video.as_ref().map(|v| v.data.len()),
+                    _ => None,
+                };
+                let started = Instant::now();
                 graphics_tx.send(frame.body).await?;
+                if let Some(bytes) = video_bytes {
+                    sender_feedback.lock().unwrap().record(
+                        bytes,
+                        started.duration_since(frame.queued_at),
+                        started.elapsed(),
+                    );
+                }
                 if let Some(refreshed) = frame.refreshed {
                     refreshed.store(true, Ordering::Release);
                 }
@@ -383,6 +397,7 @@ impl Host {
             files_enabled: false,
             file_staging: FileStaging::new(&id),
             frames,
+            feedback,
             qoi: caps(Capability::Qoi),
             video_encoder: caps(Capability::HardwareVideo)
                 .then(|| self.platform.video_encoder())
@@ -599,6 +614,7 @@ struct Runtime<'a> {
     files_enabled: bool,
     file_staging: FileStaging,
     frames: mpsc::Sender<PendingFrame>,
+    feedback: Arc<Mutex<VideoFeedback>>,
     stale: BTreeMap<u64, Option<Arc<AtomicBool>>>,
     qoi: bool,
     video_encoder: Option<Arc<dyn VideoEncoder>>,
@@ -613,6 +629,23 @@ struct Runtime<'a> {
     audio_sequence: u64,
     files_cap: bool,
     compression: Compression,
+}
+
+#[derive(Default)]
+struct VideoFeedback {
+    stats: sra_platform_api::VideoSendStats,
+    peak_wait: Duration,
+}
+
+impl VideoFeedback {
+    fn record(&mut self, bytes: usize, queue: Duration, write: Duration) {
+        self.peak_wait = self.peak_wait.max(queue).max(write);
+        self.stats.frames += 1;
+        self.stats.bytes += bytes as u64;
+        self.stats.largest_frame = self.stats.largest_frame.max(bytes as u64);
+        self.stats.peak_queue_us = self.stats.peak_queue_us.max(queue.as_micros() as u64);
+        self.stats.peak_write_us = self.stats.peak_write_us.max(write.as_micros() as u64);
+    }
 }
 
 struct PendingFrame {
@@ -772,6 +805,8 @@ impl Runtime<'_> {
         }
         let mut rate = crate::adaptive_bitrate::AdaptiveBitrate::new(path);
         let mut last_sample = next_capture;
+        let mut report_start = next_capture;
+        let mut report_path = path;
         let mut blocked = Duration::ZERO;
         let mut waiting_for_slot: Option<Instant> = None;
         let mut capture_order = VecDeque::new();
@@ -926,8 +961,23 @@ impl Runtime<'_> {
                     if self.video_encoder.is_some() && last_sample.elapsed() >= Duration::from_millis(500) {
                         let path = connection.stats().path;
                         connection.set_send_window(interactive_send_window(path.cwnd));
-                        rate.sample(path, std::mem::take(&mut blocked));
+                        // A queued frame may wait on QUIC even if there is no
+                        // subsequent capture trying to reserve the next slot.
+                        let mut feedback = self.feedback.lock().unwrap();
+                        let wait = std::mem::take(&mut feedback.peak_wait);
+                        rate.sample(path, wait.max(std::mem::take(&mut blocked)));
                         last_sample = Instant::now();
+                        if report_start.elapsed() >= Duration::from_secs(5) {
+                            let mut stats = std::mem::take(&mut feedback.stats);
+                            drop(feedback);
+                            stats.duration_ms = report_start.elapsed().as_millis() as u64;
+                            stats.sent_packets = path.sent_packets.saturating_sub(report_path.sent_packets);
+                            stats.lost_packets = path.lost_packets.saturating_sub(report_path.lost_packets);
+                            stats.bitrate_percent = rate.percent();
+                            report_path = path;
+                            report_start = last_sample;
+                            if stats.frames != 0 { self.host.platform.video_send_stats(&stats); }
+                        }
                     }
                     let policy = self.policy()?;
                     let allowed = self.input_cap && self.host.platform.remote_input_allowed();
@@ -2014,6 +2064,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_feedback_tracks_writes_even_without_a_waiting_capture() {
+        let mut feedback = VideoFeedback::default();
+        feedback.record(800, Duration::ZERO, Duration::from_millis(84));
+        feedback.record(200, Duration::from_millis(4), Duration::from_millis(2));
+        assert_eq!(feedback.stats.frames, 2);
+        assert_eq!(feedback.stats.bytes, 1000);
+        assert_eq!(feedback.stats.peak_queue_us, 4000);
+        assert_eq!(feedback.stats.peak_write_us, 84000);
+        assert_eq!(
+            std::mem::take(&mut feedback.peak_wait),
+            Duration::from_millis(84)
+        );
+        assert_eq!(feedback.peak_wait, Duration::ZERO);
+    }
+
+    #[test]
     fn interactive_window_bounds_the_backlog() {
         assert_eq!(interactive_send_window(0), 128 * 1024);
         assert_eq!(interactive_send_window(256 * 1024), 320 * 1024);
@@ -2113,6 +2179,7 @@ mod tests {
             files_enabled: false,
             file_staging: FileStaging::new(&SessionId { value: vec![1; 32] }),
             frames,
+            feedback: Arc::default(),
             qoi: true,
             video_encoder: None,
             input_cap: false,

@@ -63,6 +63,12 @@ final class ProxyChannel: @unchecked Sendable {
         startReader(prepareVideo: false, receive: { message, data, _, _ in receive(message, data) }, ended: ended)
     }
 
+    // The most recent waiting frame still needs to be presented. Earlier
+    // frames are decoded for references but need not occupy another refresh.
+    static func shouldCatchUp(queuedUs: UInt32, hasNewer: Bool) -> Bool {
+        hasNewer && queuedUs >= 16_667
+    }
+
     private let videoLock = NSLock()
     private var queued: [UInt64: Int] = [:]
 
@@ -449,7 +455,7 @@ enum RemoteProxyHelper {
                 let now = DispatchTime.now().uptimeNanoseconds
                 let arrival = min(now, message.receivedNs ?? now)
                 window.videoQueueUs = UInt32(clamping: (now - arrival) / 1_000)
-                let behind = hasNewer && (window.videoQueueUs ?? 0) > 33_333
+                let behind = ProxyChannel.shouldCatchUp(queuedUs: window.videoQueueUs ?? 0, hasNewer: hasNewer)
                 let submitted = window.displayVideo(packet, width: w, height: h, codec: codec,
                                                     keyframe: message.keyframe == true, decodeOnly: behind)
                 if let report = window.videoMeter.sample(arrival: arrival, now: now, submitted: submitted,
