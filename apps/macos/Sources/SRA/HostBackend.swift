@@ -328,6 +328,8 @@ final class MacHostBackend {
             if screenRecordingAllowed() { capabilities.append("Audio") }
             if VideoToolboxCodec.isAvailable { capabilities.append("HardwareVideo") }
             return (try? JSONEncoder().encode(capabilities)) ?? Data()
+        case "host_model":
+            return try? JSONEncoder().encode(MacDeviceModel.local)
         case "wallpaper_preview":
             prepareWallpaper()
             guard let preview = await wallpaperTask?.value, !stopped, !connectedPeers.isEmpty,

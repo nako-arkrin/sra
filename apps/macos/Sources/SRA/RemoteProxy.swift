@@ -5,7 +5,7 @@ import CryptoKit
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
         case open, close, frame, videoFrame, resync, launching, stopLaunching, quitApp, syncClipboard, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
-        case latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
+        case frameFailed, retryFrame, latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
     }
     let kind: Kind
     let id: UInt64
@@ -27,6 +27,10 @@ struct ProxyMessage: Codable {
     var syncSize: Bool?
     var resizeRequestID: UInt64?
     var wallpaper: Data?
+    var hostName: String?
+    var hostModel: String?
+    var appName: String?
+    var animateEntry: Bool?
 }
 
 final class ProxyChannel: @unchecked Sendable {
@@ -331,7 +335,9 @@ enum RemoteProxyHelper {
             case .open:
                 stopLaunchBounce()
                 guard let surface = message.surface, surface.id == message.id, windows[surface.id] == nil else { return }
-                let window = RemoteWindow(surface: surface, wallpaper: message.wallpaper, deliver: { input in
+                let window = RemoteWindow(surface: surface, wallpaper: message.wallpaper,
+                                          hostName: message.hostName ?? "", hostModel: message.hostModel,
+                                          appName: message.appName ?? "", animateEntry: message.animateEntry == true, deliver: { input in
                     channel.send(.init(kind: .input, id: surface.id, input: input))
                 }, onDropFiles: { drop in
                     channel.send(.init(kind: .dropFiles, id: surface.id, fileDrop: drop))
@@ -460,6 +466,10 @@ enum RemoteProxyHelper {
                     for child in windows.values where child.surface.parent?.value == message.id {
                         child.positionRelative(to: window)
                     }
+                }
+            case .frameFailed:
+                windows[message.id]?.showFrameFailure {
+                    channel.send(.init(kind: .retryFrame, id: message.id))
                 }
             case .reconnecting:
                 let reconnecting = message.paused == true

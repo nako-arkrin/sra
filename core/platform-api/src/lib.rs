@@ -138,6 +138,9 @@ pub trait WindowRenderer: Send + Sync {
 
 pub trait AppDiscovery: Send + Sync {
     fn apps(&self) -> Result<Vec<App>>;
+    fn host_model(&self) -> Option<String> {
+        None
+    }
     fn wallpaper_preview(&self) -> Vec<u8> {
         Vec::new()
     }

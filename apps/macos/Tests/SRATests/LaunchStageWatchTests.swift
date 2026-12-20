@@ -71,7 +71,6 @@ final class LaunchStageWatchTests: XCTestCase {
                                       requestResize: { bounds, _ in resize.append(bounds) })
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
-        let badge = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteReconnectBadge }.first)
         let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: .init(x: 100, y: 150),
                                                     modifierFlags: [], timestamp: 0, windowNumber: 0,
                                                     context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
@@ -88,15 +87,12 @@ final class LaunchStageWatchTests: XCTestCase {
         }
 
         XCTAssertTrue(canvas.showsWaitingForFrame)
-        XCTAssertTrue(badge.isHidden)
         tryInteraction()
         controller.setReconnecting(true)
-        XCTAssertFalse(canvas.showsWaitingForFrame)
-        XCTAssertFalse(badge.isHidden)
+        XCTAssertTrue(canvas.showsWaitingForFrame)
         tryInteraction()
         controller.setReconnecting(false)
         XCTAssertTrue(canvas.showsWaitingForFrame)
-        XCTAssertTrue(badge.isHidden)
         tryInteraction()
 
         var watch = LaunchStageWatch()
@@ -137,11 +133,17 @@ final class LaunchStageWatchTests: XCTestCase {
         XCTAssertEqual(indicator.frame, canvas.bounds)
         let layers = try XCTUnwrap(indicator.layer?.sublayers)
         XCTAssertNotNil(layers.first?.sublayers?.first?.contents)
-        let glints = layers.flatMap { $0.sublayers ?? [] }.compactMap { $0 as? CAShapeLayer }
-        XCTAssertEqual(glints.count, 2)
+        let scan = indicator.subviews.compactMap { $0.layer?.mask }.first
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            XCTAssertTrue(glints.allSatisfy { $0.animation(forKey: "strokeEnd") != nil })
+            XCTAssertNotNil(scan?.animation(forKey: "scan"))
         }
+        var retries = 0
+        window.showFrameFailure { retries += 1 }
+        XCTAssertTrue(indicator.failed)
+        let retry = try XCTUnwrap(indicator.subviews.compactMap { $0 as? NSButton }.first)
+        retry.performClick(nil)
+        XCTAssertEqual(retries, 1)
+        XCTAssertFalse(indicator.failed)
 
         let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 100, y: 100),
                                                      modifierFlags: [], timestamp: 1, windowNumber: 0,
@@ -160,9 +162,52 @@ final class LaunchStageWatchTests: XCTestCase {
         window.display(validFrame, width: 2, height: 2)
         XCTAssertFalse(window.isWaitingForFrame)
         XCTAssertTrue(indicator.isHidden)
-        XCTAssertTrue(glints.allSatisfy { $0.animationKeys()?.isEmpty ?? true })
+        XCTAssertNil(scan?.animation(forKey: "scan"))
         canvas.mouseDown(with: click)
         XCTAssertEqual(delivered.count, 1)
+    }
+
+    @MainActor
+    func testOnlyFirstMainWindowClaimsEntryAndLabelsUseRemoteNames() throws {
+        var transition = FirstWindowTransition()
+        XCTAssertFalse(transition.claim(isChild: true))
+        XCTAssertTrue(transition.claim(isChild: false))
+        XCTAssertFalse(transition.claim(isChild: false))
+        XCTAssertFalse(transition.claim(isChild: true))
+        XCTAssertNil(MacDeviceModel.validated("../Mac16,10"))
+        XCTAssertEqual(MacDeviceModel.validated("Mac16,10"), "Mac16,10")
+        let view = WaitingFrameIndicator(preview: nil, name: "Office Mac", model: "Mac16,10", appName: "Maps")
+        view.frame = NSRect(x: 0, y: 0, width: 440, height: 340)
+        view.show(true)
+        view.layoutSubtreeIfNeeded()
+        let labels = view.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+        let caption = try XCTUnwrap(labels.first { $0.stringValue == "Office Mac" })
+        let app = try XCTUnwrap(labels.first { $0.stringValue == "Maps" })
+        XCTAssertGreaterThan(caption.frame.midY, app.frame.midY)
+        XCTAssertGreaterThan(try XCTUnwrap(app.font).pointSize, try XCTUnwrap(caption.font).pointSize)
+        view.fail("Timeout") {}
+        XCTAssertNotNil(view.subviews.compactMap { $0 as? NSImageView }.first?.image)
+    }
+
+    @MainActor
+    func testRapidDragKeepsFinalPositionBeforeRelease() throws {
+        var sent: [RemoteInput] = []
+        let canvas = RemoteCanvas(id: 1, deliver: { sent.append($0) })
+        canvas.frame = CGRect(x: 0, y: 0, width: 500, height: 400)
+        func mouse(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: 100), modifierFlags: [],
+                                            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0,
+                                            clickCount: 1, pressure: 1))
+        }
+        canvas.mouseDown(with: try mouse(.leftMouseDown, x: 10))
+        for x in 20...100 { canvas.mouseDragged(with: try mouse(.leftMouseDragged, x: CGFloat(x))) }
+        canvas.mouseUp(with: try mouse(.leftMouseUp, x: 110))
+        let points = sent.compactMap { $0.event.pointer }
+        XCTAssertLessThan(points.count, 83)
+        XCTAssertEqual(points.first?.buttons, 1)
+        XCTAssertEqual(points.dropLast().last?.x, 0.2)
+        XCTAssertEqual(points.last?.buttons, 0)
+        XCTAssertEqual(points.last?.x, 0.22)
     }
 
     func testWallpaperPreviewIsBoundedAndBlursBeforeTransmission() throws {

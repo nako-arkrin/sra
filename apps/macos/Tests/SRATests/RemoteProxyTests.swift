@@ -436,8 +436,8 @@ final class RemoteProxyTests: XCTestCase {
         let window = try XCTUnwrap(controller.window)
         let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
         let controls = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteWindowControls }.first)
-        let badge = try XCTUnwrap(canvas.subviews.compactMap { $0 as? RemoteReconnectBadge }.first)
-        XCTAssertTrue(badge.isHidden)
+        let badge = try XCTUnwrap(canvas.subviews.compactMap { $0 as? WaitingFrameIndicator }.first)
+        XCTAssertFalse(badge.isHidden)
         controller.display(Data(count: 5 * 3 * 4), width: 5, height: 3)
         let image = try XCTUnwrap(canvas.layer?.contents as AnyObject?)
         let mouseDown = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: .init(x: 20, y: 20),

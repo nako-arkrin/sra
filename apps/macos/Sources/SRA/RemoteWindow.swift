@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import CoreMedia
+import OSLog
 
 final class RemoteFrameInbox: @unchecked Sendable {
     struct Frame {
@@ -195,7 +196,6 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     private let canvas: RemoteCanvas
-    private let reconnectBadge = RemoteReconnectBadge()
     private(set) var surface: RemoteSurface
     private let isFloatingChild: Bool
     private let requestResize: ((RemoteSurface.Bounds, UInt64) -> Void)?
@@ -224,6 +224,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     init(
         surface: RemoteSurface,
         wallpaper: Data? = nil,
+        hostName: String = "", hostModel: String? = nil, appName: String = "", animateEntry: Bool = false,
         deliver: @escaping (RemoteInput) -> Void,
         onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
         localIME: Bool = false,
@@ -239,6 +240,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         self.requestResize = isChild ? nil : requestResize
         hostContentSize = size
         canvas = RemoteCanvas(id: surface.id, localIME: localIME, waitingForFrame: true, wallpaper: wallpaper,
+                              hostName: hostName, hostModel: hostModel, appName: appName, animateEntry: animateEntry,
                               onDropFiles: onDropFiles, deliver: deliver)
         let style: NSWindow.StyleMask = isChild
             ? [.borderless]
@@ -293,11 +295,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
                 controls.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
                 controls.heightAnchor.constraint(equalToConstant: 46)
             ])
-            canvas.addSubview(reconnectBadge)
-            NSLayoutConstraint.activate([
-                reconnectBadge.topAnchor.constraint(equalTo: controls.bottomAnchor),
-                reconnectBadge.centerXAnchor.constraint(equalTo: canvas.centerXAnchor)
-            ])
+
         }
         window.acceptsMouseMovedEvents = true
         if !isChild {
@@ -350,7 +348,6 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     func setReconnecting(_ reconnecting: Bool) {
-        reconnectBadge.isHidden = !reconnecting
         if reconnecting {
             liveResizeStart = nil
             lastResizeRequest = nil
@@ -497,6 +494,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         canvas.caret = context.caret
         canvas.applyTextContext(editable: context.editableText == true, requestID: context.requestID)
     }
+    func showFrameFailure(retry: @escaping () -> Void) {
+        guard canvas.isWaitingForFrame, !canvas.reconnecting else { return }
+        canvas.indicator.fail(String(localized: "No picture received. Check Screen Recording permission on the remote Mac."), retry: retry)
+    }
+
     func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
 
     var videoQueueUs: UInt32?
@@ -546,6 +548,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             window?.invalidateShadow()
         }
         let wasWaiting = canvas.isWaitingForFrame
+        canvas.recordDragFrame()
         canvas.setWaitingForFrame(false)
         if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
@@ -560,39 +563,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         guard canvas.displayVideo(data, width: width, height: height, codec: codec, keyframe: keyframe) else { return }
         pendingImage = nil
         let wasWaiting = canvas.isWaitingForFrame
+        canvas.recordDragFrame()
         canvas.setWaitingForFrame(false)
         if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
-}
-
-@MainActor
-final class RemoteReconnectBadge: NSVisualEffectView {
-    init() {
-        super.init(frame: .zero)
-        material = .hudWindow
-        blendingMode = .withinWindow
-        state = .active
-        wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.masksToBounds = true
-        isHidden = true
-        translatesAutoresizingMaskIntoConstraints = false
-
-        let label = NSTextField(labelWithString: String(localized: "Reconnecting…"))
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6)
-        ])
-    }
-
-    required init?(coder: NSCoder) { nil }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 @MainActor
@@ -700,131 +675,13 @@ final class RemoteWindowControls: NSView {
 }
 
 @MainActor
-final class WaitingFrameIndicator: NSView {
-    private let background = CAGradientLayer()
-    private let wallpaper = CALayer()
-    private let shade = CAGradientLayer()
-    private let screens = [CALayer(), CALayer()]
-    private let highlights = [CAShapeLayer(), CAShapeLayer()]
-    private(set) var showing = false
-
-    init(preview: Data?) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.masksToBounds = true
-        background.colors = [NSColor(srgbRed: 0.18, green: 0.27, blue: 0.49, alpha: 1).cgColor,
-                             NSColor(srgbRed: 0.28, green: 0.58, blue: 0.66, alpha: 1).cgColor,
-                             NSColor(srgbRed: 0.45, green: 0.38, blue: 0.62, alpha: 1).cgColor]
-        background.startPoint = CGPoint(x: 0, y: 1)
-        background.endPoint = CGPoint(x: 1, y: 0)
-        layer?.addSublayer(background)
-        wallpaper.contents = WallpaperPreview.image(preview)
-        wallpaper.contentsGravity = .resizeAspectFill
-        wallpaper.magnificationFilter = .linear
-        background.addSublayer(wallpaper)
-        shade.colors = [0.23, 0.43, 0.32].map { NSColor(white: 0, alpha: $0).cgColor }
-        layer?.addSublayer(shade)
-        for (index, screen) in screens.enumerated() {
-            screen.cornerCurve = .continuous
-            screen.backgroundColor = NSColor(white: index == 0 ? 1 : 0.2, alpha: index == 0 ? 0.1 : 0.46).cgColor
-            screen.borderWidth = 1.5
-            screen.borderColor = NSColor(white: 1, alpha: index == 0 ? 0.5 : 0.85).cgColor
-            layer?.addSublayer(screen)
-            let light = highlights[index]
-            light.fillColor = nil
-            light.strokeColor = NSColor.white.cgColor
-            light.lineCap = .round
-            light.lineWidth = 2
-            light.shadowColor = NSColor.white.cgColor
-            light.shadowRadius = 6
-            light.shadowOffset = .zero
-            light.shadowOpacity = 0.85
-            light.strokeEnd = 0
-            screen.addSublayer(light)
-        }
-        setAccessibilityElement(true)
-        setAccessibilityRole(.image)
-        setAccessibilityLabel(RemoteCanvas.waitingForFrameText())
-        isHidden = true
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        background.frame = bounds
-        wallpaper.frame = background.bounds
-        shade.frame = bounds
-        let unit = min(1, bounds.width / 140, bounds.height / 110)
-        for (index, screen) in screens.enumerated() {
-            let sign: CGFloat = index == 0 ? -1 : 1
-            screen.bounds = CGRect(x: 0, y: 0, width: 60 * unit, height: 40 * unit)
-            screen.position = CGPoint(x: bounds.midX + sign * 10 * unit, y: bounds.midY - sign * 7 * unit)
-            screen.cornerRadius = 8 * unit
-            highlights[index].frame = screen.bounds
-            highlights[index].path = CGPath(roundedRect: screen.bounds.insetBy(dx: 0.8, dy: 0.8),
-                                            cornerWidth: 7 * unit, cornerHeight: 7 * unit, transform: nil)
-        }
-        CATransaction.commit()
-    }
-
-    func show(_ visible: Bool, revealFrame: Bool = false) {
-        guard showing != visible else { return }
-        showing = visible
-        updateMotion()
-        if !visible, revealFrame, window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.18
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                animator().alphaValue = 0
-            } completionHandler: { [weak self] in
-                Task { @MainActor in
-                    guard let self, !self.showing else { return }
-                    self.isHidden = true
-                }
-            }
-        } else {
-            isHidden = !visible
-            alphaValue = 1
-        }
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        updateMotion()
-    }
-
-    private func updateMotion() {
-        highlights.forEach { $0.removeAllAnimations() }
-        guard window != nil, showing, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        // Pass a single glint between the two display outlines.
-        for (index, light) in highlights.enumerated() {
-            let head = CAKeyframeAnimation(keyPath: "strokeEnd")
-            head.values = [0, 1, 1, 1]
-            let tail = CAKeyframeAnimation(keyPath: "strokeStart")
-            tail.values = [0, 0, 1, 1]
-            head.keyTimes = [0, 0.45, 0.58, 1]
-            tail.keyTimes = [0, 0.13, 0.58, 1]
-            for animation in [head, tail] {
-                animation.duration = 2.8
-                animation.repeatCount = .infinity
-                animation.timeOffset = Double(index) * 1.4
-                light.add(animation, forKey: animation.keyPath)
-            }
-        }
-    }
-}
-
-@MainActor
 final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let id: UInt64
     let deliver: (RemoteInput) -> Void
     var localIME: Bool
     private let composition = NSTextField(labelWithString: "")
-    private let indicator: WaitingFrameIndicator
+    let indicator: WaitingFrameIndicator
+    private var animateEntry: Bool
     private var latencyHUD: StageLatencyHUD?
 
     static func waitingForFrameText(bundle: Bundle = .main) -> String {
@@ -836,8 +693,10 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var acceptsRemoteInteraction: Bool { !isWaitingForFrame && !reconnecting }
 
     func setWaitingForFrame(_ waiting: Bool) {
+        guard waiting != isWaitingForFrame else { return }
         isWaitingForFrame = waiting
-        indicator.show(waiting && !reconnecting, revealFrame: !waiting)
+        indicator.show(waiting || reconnecting, revealFrame: !waiting && animateEntry)
+        if !waiting { animateEntry = false }
     }
     var stageLatency: StageLatency? {
         didSet {
@@ -883,8 +742,9 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var requestTextContext: ((String) -> Void)?
     var reconnecting = false {
         didSet {
-            indicator.show(isWaitingForFrame && !reconnecting)
+            indicator.show(isWaitingForFrame || reconnecting)
             if reconnecting {
+                flushDrag(discard: true)
                 discardHeldKeys()
                 cancelComposition()
                 forwardedKeys.removeAll()
@@ -896,6 +756,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var inputPaused = false {
         didSet {
             if inputPaused {
+                flushDrag(discard: true)
                 discardHeldKeys()
                 cancelComposition()
             }
@@ -952,10 +813,12 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     init(id: UInt64, localIME: Bool = false, waitingForFrame: Bool = false, wallpaper: Data? = nil,
+         hostName: String = "", hostModel: String? = nil, appName: String = "", animateEntry: Bool = false,
          onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
          deliver: @escaping (RemoteInput) -> Void) {
         self.id = id
-        indicator = WaitingFrameIndicator(preview: wallpaper)
+        indicator = WaitingFrameIndicator(preview: wallpaper, name: hostName, model: hostModel, appName: appName)
+        self.animateEntry = animateEntry
         self.isWaitingForFrame = waitingForFrame
         self.deliver = deliver
         self.localIME = localIME
@@ -1065,9 +928,79 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         return true
     }
 
+    // Keep only the latest position between samples. Button/key transitions
+    // flush it first so the final drag still arrives before mouse-up.
+    private var bufferedDrag: RemoteInput?
+    private var dragDeadline: DispatchTime = .now()
+    private var dragTimer: DispatchWorkItem?
+    private var dragStart: UInt64 = 0
+    private var dragEvents = 0, dragSent = 0, dragFrames = 0
+    private var lastFrameNs: UInt64 = 0, maxGapNs: UInt64 = 0
+    private static let dragLog = Logger(subsystem: "io.github.nako-arkrin.sra", category: "drag")
+
+    func recordDragFrame() {
+        guard dragStart != 0 else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        maxGapNs = max(maxGapNs, now - lastFrameNs)
+        lastFrameNs = now
+        dragFrames += 1
+    }
+
+    private func flushDrag(discard: Bool = false) {
+        dragTimer?.cancel()
+        dragTimer = nil
+        let input = bufferedDrag
+        bufferedDrag = nil
+        if discard { dragStart = 0; return }
+        guard let input, acceptsRemoteInteraction else { return }
+        dragDeadline = .now() + .milliseconds(8)
+        dragSent += 1
+        deliver(input)
+    }
+
+    private func finishDrag() {
+        guard dragStart != 0 else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsed = (now - dragStart) / 1_000_000
+        dragStart = 0
+        guard elapsed >= 250 else { return }
+        let gap = max(maxGapNs, now - lastFrameNs) / 1_000_000
+        let latency = stageLatency
+        let report = "duration_ms=\(elapsed) events=\(dragEvents) sent=\(dragSent) frames=\(dragFrames) max_gap_ms=\(gap)"
+            + " rtt_us=\(latency.map { Int($0.rttUs) } ?? -1) capture_us=\(latency?.captureUs.map(Int.init) ?? -1)"
+            + " encode_us=\(latency?.encodeUs.map(Int.init) ?? -1) send_queue_us=\(latency?.sendQueueUs.map(Int.init) ?? -1)"
+            + " client_queue_us=\(latency?.clientQueueUs.map(Int.init) ?? -1)"
+        Self.dragLog.notice("\(report, privacy: .public)")
+    }
+
     private func send(_ event: RemoteInput.Event, source: NSEvent) {
         guard acceptsRemoteInteraction else { return }
-        deliver(RemoteInput(window: WireID(value: id), modifiers: RemoteInput.modifiers(source.modifierFlags), event: event))
+        let input = RemoteInput(window: WireID(value: id), modifiers: RemoteInput.modifiers(source.modifierFlags), event: event)
+        if let point = event.pointer, point.buttons != 0, point.clickCount == nil {
+            if dragStart == 0 {
+                dragStart = DispatchTime.now().uptimeNanoseconds
+                lastFrameNs = dragStart
+                maxGapNs = 0
+                dragFrames = 0
+                dragEvents = 0
+                dragSent = 0
+                dragDeadline = .now()
+            }
+            dragEvents += 1
+            if let pending = bufferedDrag, pending.modifiers != input.modifiers { flushDrag() }
+            bufferedDrag = input
+            if DispatchTime.now() >= dragDeadline {
+                flushDrag()
+            } else if dragTimer == nil {
+                let work = DispatchWorkItem { [weak self] in self?.flushDrag() }
+                dragTimer = work
+                DispatchQueue.main.asyncAfter(deadline: dragDeadline, execute: work)
+            }
+            return
+        }
+        flushDrag()
+        deliver(input)
+        if event.pointer?.buttons == 0 { finishDrag() }
     }
 
     private func key(_ event: NSEvent, pressed: Bool) {

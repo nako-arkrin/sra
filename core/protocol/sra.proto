@@ -47,6 +47,7 @@ message AppList {
     optional string tailscale_address = 3;
     // Active sessions only. Blurred 32x20 sRGB pixels, 4 bytes per pixel.
     bytes wallpaper_rgba = 4;
+    optional string host_model = 5;
 }
 message AppLaunch { AppId app = 1; }
 message AppInstance { AppInstanceId instance = 1; }

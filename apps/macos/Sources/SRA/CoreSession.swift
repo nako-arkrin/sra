@@ -232,6 +232,7 @@ final class CoreSession: ObservableObject {
     private var remoteWindowContext = false
     private var remoteWindowResize = false
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
+    private var firstWindowTransition = FirstWindowTransition()
     private var launchingProxyApps: Set<String> = []
     private var pendingQuitApps: [UInt64: String] = [:]
     #endif
@@ -239,6 +240,12 @@ final class CoreSession: ObservableObject {
     private var context: UnsafeMutableRawPointer?
     private var generation = UUID()
     private var trust: CoreTrust?
+    private var hostModels: [String: String] = [:] {
+        didSet {
+            if oldValue != hostModels { defaults.set(hostModels, forKey: "pairedHostModels") }
+        }
+    }
+    private var connectionPanel: NSWindow?
     private var wallpapers: [String: Data] = [:]
     private var publishedTrustSnapshot: Data?
     private var addresses: [String: String] = [:]
@@ -329,6 +336,7 @@ final class CoreSession: ObservableObject {
         shareAppAudio = defaults.bool(forKey: "shareAppAudio")
         useVirtualDisplay = defaults.bool(forKey: "useVirtualDisplay")
         playAppAudio = defaults.bool(forKey: "playAppAudio")
+        hostModels = defaults.dictionary(forKey: "pairedHostModels") as? [String: String] ?? [:]
         names = defaults.dictionary(forKey: "pairedDeviceNames") as? [String: String] ?? [:]
         automaticHosts = AutomaticHostSelection(manualHosts: Set(defaults.stringArray(forKey: "requiresManualPairing") ?? []))
         resumableSessions = ResumableSessions(defaults.dictionary(forKey: "resumableSessions") as? [String: String] ?? [:])
@@ -355,6 +363,7 @@ final class CoreSession: ObservableObject {
                 tailscaleAddresses = PairedTailscaleAddresses()
                 automaticHosts = AutomaticHostSelection(manualHosts: [])
                 resumableSessions = ResumableSessions()
+                hostModels = [:]
                 defaults.removeObject(forKey: "pairedDeviceNames")
                 defaults.removeObject(forKey: "crossNetworkDirectAddresses")
                 model?.openWindowPeers = []
@@ -770,6 +779,37 @@ final class CoreSession: ObservableObject {
     private func configureRelay(_ configuration: RelayConfiguration?, on handle: OpaquePointer) -> Bool {
         if let configuration { return sra_set_relay(handle, configuration.address, configuration.id) == 0 }
         return sra_set_relay(handle, nil, nil) == 0
+    }
+
+    private func dismissConnectionPanel() {
+        connectionPanel?.close()
+        connectionPanel = nil
+    }
+
+    private func presentConnection(_ peer: String, failure: String? = nil) {
+        let panel = connectionPanel ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 340),
+                                                styleMask: [.titled, .closable, .fullSizeContentView],
+                                                backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.titlebarAppearsTransparent = true
+        panel.titleVisibility = .hidden
+        panel.isMovableByWindowBackground = true
+        panel.appearance = NSAppearance(named: .darkAqua)
+        let view = WaitingFrameIndicator(preview: wallpapers[peer], name: displayName(peer), model: hostModels[peer])
+        panel.contentView = view
+        if let failure {
+            let directAddress = pendingDirectAddress?.address
+            view.fail(failure) { [weak self] in
+                guard let self else { return }
+                self.dismissConnectionPanel()
+                self.connectManually(to: RemoteDevice(id: peer, name: self.displayName(peer)), directAddress: directAddress)
+            }
+        } else {
+            view.show(true)
+        }
+        if connectionPanel == nil { panel.center() }
+        connectionPanel = panel
+        panel.makeKeyAndOrderFront(nil)
     }
 
     func connectManually(to device: RemoteDevice, directAddress: String? = nil, allowsLocalNetwork: Bool = true) {
@@ -1273,6 +1313,18 @@ final class CoreSession: ObservableObject {
         return sra_client_send(handle, String(decoding: data, as: UTF8.self)) == 0
     }
 
+    private func sendInput(_ input: RemoteInput) {
+        struct Command: Encodable {
+            let command = "input"
+            let event: RemoteInput
+        }
+        guard let handle, connected != nil, !disconnecting, !reconnecting,
+              let data = try? JSONEncoder().encode(Command(event: input)) else { return }
+        if sra_client_send(handle, String(decoding: data, as: UTF8.self)) != 0 {
+            StageDiagnostics.record(.client, .inputRejected, .blocked)
+        }
+    }
+
     private func applyWindowEvent(_ payload: [String: Any]) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         if let state = payload["AppStateChanged"] as? [String: Any], let running = state["running"] as? Bool,
@@ -1552,7 +1604,9 @@ final class CoreSession: ObservableObject {
                   self.activeProxyWindows.contains(id) else { return }
             self.launchWatch.reportFrameTimeout(window: id, token: token) {
                 StageDiagnostics.record(.client, .firstFrameTimeout, .timeout, window: id)
-                self.error = String(localized: "A window was found, but no picture has arrived yet.")
+                if let app = self.remoteWindows[id] {
+                    self.proxies[app]?.proxy.channel.send(.init(kind: .frameFailed, id: id))
+                }
             }
         }
     }
@@ -1606,7 +1660,9 @@ final class CoreSession: ObservableObject {
             let channel = proxy.channel
             channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
                                paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay,
-                               syncSize: remoteWindowResize, wallpaper: wallpapers[app.device.id]))
+                               syncSize: remoteWindowResize, wallpaper: wallpapers[app.device.id],
+                               hostName: app.device.name, hostModel: hostModels[app.device.id], appName: app.name,
+                               animateEntry: firstWindowTransition.claim(isChild: surface.parent != nil)))
             if let frame = pendingFrame {
                 recordFirstFrame(id)
                 channel.display(frame, id: id)
@@ -1743,6 +1799,10 @@ final class CoreSession: ObservableObject {
         }
         guard remoteWindows[message.id] == appID else { return }
         switch message.kind {
+        case .retryFrame:
+            guard !reconnecting, launchWatch.isWaiting(for: message.id), activeProxyWindows.contains(message.id) else { return }
+            watchFirstFrame(window: message.id, instance: windowSurfaces[message.id]?.instance?.value)
+            sendRemoteCommand(["command": "resync", "window": message.id])
         case .resync:
             guard !reconnecting else { return }
             _ = sendRemoteCommand(["command": "resync", "window": message.id])
@@ -1764,9 +1824,7 @@ final class CoreSession: ObservableObject {
         case .input:
             guard !reconnecting, !launchWatch.isWaiting(for: message.id),
                   let input = message.input, input.window.value == message.id,
-                  !input.event.requiresWindowContext || (remoteWindowContext && !remoteInputPaused),
-                  let data = try? JSONEncoder().encode(input),
-                  let event = try? JSONSerialization.jsonObject(with: data) else { return }
+                  !input.event.requiresWindowContext || (remoteWindowContext && !remoteInputPaused) else { return }
             if let key = input.event.key, key.usage == 0x19, (input.modifiers & 8) != 0,
                let delayUntil = clipboardSyncDelayUntil, ContinuousClock.now < delayUntil {
                 let remaining = ContinuousClock.now.duration(to: delayUntil)
@@ -1774,10 +1832,10 @@ final class CoreSession: ObservableObject {
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: remaining)
                     guard let self, self.generation == currentGeneration, !self.reconnecting else { return }
-                    _ = self.sendRemoteCommand(["command": "input", "event": event])
+                    self.sendInput(input)
                 }
             } else {
-                sendRemoteCommand(["command": "input", "event": event])
+                sendInput(input)
             }
         case .requestContext:
             guard !reconnecting, !launchWatch.isWaiting(for: message.id),
@@ -1827,6 +1885,7 @@ final class CoreSession: ObservableObject {
         summaryLatencyThrottle = LatencyThrottle()
         stopRemoteAudio()
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        firstWindowTransition = FirstWindowTransition()
         launchingProxyApps.removeAll()
         pendingQuitApps.removeAll()
         #endif
@@ -1864,6 +1923,7 @@ final class CoreSession: ObservableObject {
             return
         }
         automaticHosts.forget(device.id)
+        hostModels.removeValue(forKey: device.id)
         wallpapers.removeValue(forKey: device.id)
         tailscaleAddresses.forget(device.id)
         directAddresses.removeValue(forKey: device.id)
@@ -2133,6 +2193,7 @@ final class CoreSession: ObservableObject {
             automaticTailscaleAttempt = automaticRemembered ? device.id : nil
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
+            if manual, pairedHost, trustedOnly { presentConnection(device.id) }
             allowsPairing = !trustedOnly
             let resolvedSet = Set((resolvedDirect ?? []).filter { $0 != pendingSignalingBridge?.localEndpoint })
             pendingDirectAddress = directAddress.map { ($0, routes.lan, reauthorize && routes.direct.count > 1, resolvedSet) }
@@ -2391,6 +2452,7 @@ final class CoreSession: ObservableObject {
             guard let token = (payload["token"] as? NSNumber)?.uint64Value else { return }
             clearPairingPrompt(.host(token))
         case "connected":
+            dismissConnectionPanel()
             let resumed = payload["resumed"] as? Bool == true
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             let capabilities = (payload["capabilities"] as? [String: Any])?["capabilities"] as? [Int]
@@ -2531,6 +2593,7 @@ final class CoreSession: ObservableObject {
             if let id = connected, !disconnecting, sra_peer_is_trusted_for(handle, id, false),
                let list = payload["AppList"] as? [String: Any],
                let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))) {
+                hostModels[id] = MacDeviceModel.validated(list["host_model"] as? String)
                 wallpapers[id] = WallpaperPreview.decode(list["wallpaper_rgba"])
                 tailscaleAddresses.record(list["tailscale_address"] as? String, for: id, trusted: true)
                 if catalog != activeApplications || !library.availablePeers.contains(id) {
@@ -2583,6 +2646,11 @@ final class CoreSession: ObservableObject {
             StageDiagnostics.record(.client, .disconnected,
                                     disconnecting ? .manual : .init(sanitizing: payload["reason"] as? String),
                                     count: payload["count"] as? Int, elapsedMs: payload["elapsed_ms"] as? Int)
+            if reconnecting, !disconnecting, let peer = connecting {
+                presentConnection(peer, failure: String(localized: "Connection interrupted. Check that the remote Mac is awake and sharing."))
+            } else if disconnecting {
+                dismissConnectionPanel()
+            }
             finishFailedTailscaleAttempt()
             closeRemoteWindows()
             filesAllowed = false
@@ -2628,7 +2696,15 @@ final class CoreSession: ObservableObject {
                 finishFailedTailscaleAttempt()
             }
             if manualConnection && !disconnecting {
-                if notPaired {
+                dismissConnectionPanel()
+                let pairingFailure = notPaired || code == SRA_ERR_PAIRING_DECLINED ||
+                    code == SRA_ERR_PAIRING_EXPIRED || code == SRA_ERR_PAIRING_INCOMPATIBLE
+                if let peer = connecting, !pairingFailure,
+                   (hostBusy || result == .transport || result == .timeout || result == .failed) {
+                    presentConnection(peer, failure: hostBusy
+                        ? String(localized: "The Host is already sharing with another client. Try again after it disconnects.")
+                        : String(localized: "Cannot reach the remote Mac. Check its network and sharing settings."))
+                } else if notPaired {
                     error = String(localized: "The remote Mac requires pairing approval. Choose Pair Again to request it.")
                 } else if hostBusy {
                     error = String(localized: "The Host is already sharing with another client. Try again after it disconnects.")
@@ -2680,6 +2756,7 @@ final class CoreSession: ObservableObject {
 
     private func publishPaired(_ trusted: Set<String>, clients: Set<String>) {
         lastEndpoints = trust?.lastEndpoints ?? [:]
+        hostModels = hostModels.filter { trusted.contains($0.key) }
         wallpapers = wallpapers.filter { trusted.contains($0.key) }
         tailscaleAddresses.retain(trusted)
         library.retainPaired(trusted)
@@ -2706,6 +2783,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func stop() {
+        dismissConnectionPanel()
         pairingExpiry?.cancel()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)

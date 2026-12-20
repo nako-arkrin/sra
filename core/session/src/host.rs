@@ -479,6 +479,11 @@ impl Host {
                     .is_some_and(|id| policy.apps.allows(&id.value))
             })
             .collect();
+        let host_model = if active_session {
+            self.platform.host_model().filter(|model| model.len() <= 48)
+        } else {
+            None
+        };
         let mut wallpaper_rgba = Vec::new();
         if active_session && !apps.is_empty() {
             let preview = self.platform.wallpaper_preview();
@@ -488,6 +493,7 @@ impl Host {
         }
         ensure!(self.trust.knows_for(&peer, Direction::Inbound), NotPaired);
         tx.send(Body::AppList(AppList {
+            host_model,
             wallpaper_rgba,
             response: true,
             apps,

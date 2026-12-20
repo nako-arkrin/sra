@@ -248,6 +248,10 @@ impl AppDiscovery for NativePlatform {
         self.json("apps", &())
     }
 
+    fn host_model(&self) -> Option<String> {
+        self.json("host_model", &()).ok()
+    }
+
     fn wallpaper_preview(&self) -> Vec<u8> {
         self.request("wallpaper_preview", &()).unwrap_or_default()
     }
