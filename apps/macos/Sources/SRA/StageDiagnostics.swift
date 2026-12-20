@@ -16,6 +16,7 @@ enum StageDiagnostics {
         case windowEnumerationError = "window_enumeration_error", windowCandidate = "window_candidate"
         case windowCreate = "window_create", windowCreateSent = "window_create_sent"
         case windowPolicyRejected = "window_session_policy_rejected", windowClosed = "window_closed"
+        case videoFlow = "video_flow", dragFlow = "drag_flow"
         case bitrateRejected = "bitrate_rejected"
         case streamStarted = "scstream_start_ok", streamError = "scstream_failed", streamStopped = "scstream_stopped"
         case streamFallback = "scstream_fallback", screenshotError = "fallback_screenshot_error"
@@ -61,6 +62,73 @@ enum StageDiagnostics {
     }
 }
 
+// Only numeric timings and counts cross from the proxy into exported diagnostics.
+struct FrameFlow: Codable {
+    var durationMs: UInt64 = 0
+    var received = 0
+    var submitted = 0
+    var maxArrivalMs: UInt64 = 0
+    var maxGapMs: UInt64 = 0
+    var dragSent: Int?
+    var peak = StageLatency(captureUs: nil, encodeUs: nil, rttUs: 0, decodeUs: nil)
+
+    var fields: String {
+        var text = " duration_ms=\(durationMs) submitted=\(submitted) max_gap_ms=\(maxGapMs)"
+        if let dragSent { text += " drag_sent=\(dragSent)" }
+        else { text += " received=\(received) max_arrival_gap_ms=\(maxArrivalMs)" }
+        let prefix = dragSent == nil ? "peak_" : ""
+        for (key, value) in [("rtt", Optional(peak.rttUs)), ("capture", peak.captureUs),
+                             ("encode", peak.encodeUs), ("send_queue", peak.sendQueueUs),
+                             ("client_queue", peak.clientQueueUs)] {
+            if let value { text += " \(prefix)\(key)_us=\(value)" }
+        }
+        return text
+    }
+}
+
+struct VideoFlowMeter {
+    private var start: UInt64?
+    private var lastArrival: UInt64?
+    private var lastSubmission: UInt64?
+    private var flow = FrameFlow()
+
+    mutating func sample(arrival: UInt64, now: UInt64, submitted: Bool, latency: StageLatency?) -> FrameFlow? {
+        guard now >= arrival else { return nil }
+        if let previous = lastArrival, arrival < previous || arrival - previous > 2_000_000_000 {
+            self = Self() // A static window produces no frames.
+        }
+        if start == nil { start = now }
+        flow.received += 1
+        flow.maxArrivalMs = max(flow.maxArrivalMs, (arrival - (lastArrival ?? arrival)) / 1_000_000)
+        lastArrival = arrival
+        flow.maxGapMs = max(flow.maxGapMs, (now - (lastSubmission ?? start ?? now)) / 1_000_000)
+        if submitted {
+            lastSubmission = now
+            flow.submitted += 1
+        }
+        func maximum(_ previous: UInt32?, _ sample: UInt32?) -> UInt32? {
+            guard let sample else { return previous }
+            return max(previous ?? 0, sample)
+        }
+        var peak = flow.peak
+        peak.clientQueueUs = max(peak.clientQueueUs ?? 0, UInt32(clamping: (now - arrival) / 1_000))
+        if let latency {
+            peak = StageLatency(captureUs: maximum(peak.captureUs, latency.captureUs),
+                                encodeUs: maximum(peak.encodeUs, latency.encodeUs),
+                                rttUs: max(peak.rttUs, latency.rttUs), decodeUs: nil,
+                                sendQueueUs: maximum(peak.sendQueueUs, latency.sendQueueUs),
+                                clientQueueUs: peak.clientQueueUs)
+        }
+        flow.peak = peak
+        flow.durationMs = (now - (start ?? now)) / 1_000_000
+        guard flow.durationMs >= 5_000 else { return nil }
+        let report = flow
+        flow = FrameFlow()
+        start = now
+        return report
+    }
+}
+
 final class DiagnosticBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private let started = ContinuousClock.now
@@ -77,7 +145,7 @@ final class DiagnosticBuffer: @unchecked Sendable {
     @discardableResult
     func append(_ side: StageDiagnostics.Side, _ event: StageDiagnostics.Event, _ detail: StageDiagnostics.Detail? = nil,
                 window: UInt64? = nil, code: Int? = nil, count: Int? = nil, elapsedMs: Int? = nil,
-                phase: StageDiagnostics.ConnectionPhase? = nil) -> String {
+                phase: StageDiagnostics.ConnectionPhase? = nil, flow: FrameFlow? = nil) -> String {
         lock.lock()
         defer { lock.unlock() }
         let time = started.duration(to: .now).components
@@ -96,6 +164,7 @@ final class DiagnosticBuffer: @unchecked Sendable {
         if let code { line += " code=\(code)" }
         if let count { line += " count=\(count)" }
         if let elapsedMs { line += " elapsed_ms=\(elapsedMs)" }
+        if let flow { line += flow.fields }
         entries[next] = line
         next = (next + 1) % entries.count
         return line

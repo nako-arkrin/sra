@@ -365,6 +365,8 @@ impl Host {
             encoders: BTreeMap::new(),
             capture_cursor: None,
             capture_job: None,
+            window_scan: None,
+            scan_live: Arc::new(Mutex::new(true)),
             capture_live: Arc::new(Mutex::new(true)),
             retired_video: BTreeSet::new(),
             capture_refresh: BTreeSet::new(),
@@ -569,6 +571,8 @@ impl Host {
     }
 }
 
+type WindowScan = tokio::task::JoinHandle<Result<Vec<ManagedWindow>>>;
+
 struct Runtime<'a> {
     host: &'a Host,
     peer: DeviceId,
@@ -577,6 +581,8 @@ struct Runtime<'a> {
     encoders: BTreeMap<u64, Encoder>,
     capture_cursor: Option<u64>,
     capture_job: Option<CaptureJob>,
+    window_scan: Option<WindowScan>,
+    scan_live: Arc<Mutex<bool>>,
     capture_live: Arc<Mutex<bool>>,
     retired_video: BTreeSet<u64>,
     capture_refresh: BTreeSet<u64>,
@@ -700,6 +706,8 @@ impl Drop for Runtime<'_> {
             let _ = self.host.platform.audio_blocks(&self.peer, &[]);
         }
         self.release_input();
+        // Keep the native platform context alive through the last in-flight scan.
+        *self.scan_live.lock().unwrap_or_else(|err| err.into_inner()) = false;
         // Stop queued work and let any running platform callback return before resetting codecs.
         *self
             .capture_live
@@ -765,7 +773,7 @@ impl Runtime<'_> {
         let mut rate = crate::adaptive_bitrate::AdaptiveBitrate::new(path);
         let mut last_sample = next_capture;
         let mut blocked = Duration::ZERO;
-        let mut waiting_for_slot = next_capture;
+        let mut waiting_for_slot: Option<Instant> = None;
         let mut capture_order = VecDeque::new();
         let mut input_during_capture = false;
         let frames = self.frames.clone();
@@ -877,13 +885,15 @@ impl Runtime<'_> {
                 {
                     round_started = Instant::now();
                     capture_order = self.capture_order().into();
-                    waiting_for_slot = Instant::now();
+                    waiting_for_slot = (frames.capacity() == 0).then(Instant::now);
                 }
                 slot = frames.clone().reserve_owned(), if self.capture_job.is_none() && !capture_order.is_empty() => {
                     let slot = slot.context("graphics sender closed")?;
                     while let Some(window) = capture_order.pop_front() {
                         if self.can_capture(window) {
-                            blocked = blocked.max(waiting_for_slot.elapsed());
+                            if let Some(start) = waiting_for_slot.take() {
+                                blocked = blocked.max(start.elapsed());
+                            }
                             let mut work = self.capture_work(window, slot);
                             work.bitrate_percent = rate.percent();
                             self.start_capture(work);
@@ -898,7 +908,7 @@ impl Runtime<'_> {
                     self.finish_capture(captured, job.disposition);
                     self.reset_retired_video();
                     let now = Instant::now();
-                    waiting_for_slot = now;
+                    waiting_for_slot = (frames.capacity() == 0).then_some(now);
                     if capture_order.is_empty() {
                         earliest_capture = now + MIN_CAPTURE_INTERVAL;
                         let interval = cadence.after_round(round_changed || input_during_capture);
@@ -906,6 +916,11 @@ impl Runtime<'_> {
                         next_capture = if input_during_capture { earliest_capture } else { now + interval };
                         input_during_capture = false;
                     }
+                }
+                snapshot = async { self.window_scan.as_mut().unwrap().await }, if self.window_scan.is_some() => {
+                    self.window_scan = None;
+                    let windows = snapshot.context("window worker stopped")?.context(WindowSnapshotFailed)?;
+                    self.apply_windows(windows, &self.policy()?, &mut control.tx).await?;
                 }
                 _ = ticks.tick() => {
                     if self.video_encoder.is_some() && last_sample.elapsed() >= Duration::from_millis(500) {
@@ -922,8 +937,7 @@ impl Runtime<'_> {
                     } else if !allowed {
                         self.release_input();
                     }
-                    self.sync_windows(&policy, &mut control.tx).await?;
-                    let policy = self.policy()?;
+                    self.schedule_window_scan();
                     self.set_local_input_pause(local, &policy, &mut control.tx).await?;
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
                     self.update_file_permission(policy.files, &mut control.tx, false).await?;
@@ -1235,6 +1249,7 @@ impl Runtime<'_> {
                 self.send_window_context(reference.window, None, tx).await?;
             }
             Body::WindowResizeRequest(request) if self.window_resize_cap => {
+                self.discard_previous_scan().await;
                 self.resize_window(request, &policy, tx).await?;
             }
             Body::ClientDisplayMetrics(metrics) => {
@@ -1423,12 +1438,41 @@ impl Runtime<'_> {
         }
     }
 
+    // A native window enumeration can wait for WindowServer. Keep at most
+    // one in flight so the session can still serve input, audio and frames.
+    fn schedule_window_scan(&mut self) {
+        if self.window_scan.is_some() {
+            return;
+        }
+        let platform = self.host.platform.clone();
+        let live = self.scan_live.clone();
+        self.window_scan = Some(tokio::task::spawn_blocking(move || {
+            let active = live.lock().unwrap();
+            ensure!(*active, "window scan cancelled");
+            platform.windows()
+        }));
+    }
+
+    // An explicit launch or resize supersedes an earlier geometry snapshot.
+    async fn discard_previous_scan(&mut self) {
+        if let Some(scan) = self.window_scan.take() {
+            let _ = scan.await;
+        }
+    }
+
     async fn sync_windows(&mut self, policy: &PeerPolicy, tx: &mut Sender) -> Result<()> {
-        let mut updated: BTreeMap<_, _> = self
-            .host
-            .platform
-            .windows()
-            .context(WindowSnapshotFailed)?
+        self.discard_previous_scan().await;
+        let windows = self.host.platform.windows().context(WindowSnapshotFailed)?;
+        self.apply_windows(windows, policy, tx).await
+    }
+
+    async fn apply_windows(
+        &mut self,
+        windows: Vec<ManagedWindow>,
+        policy: &PeerPolicy,
+        tx: &mut Sender,
+    ) -> Result<()> {
+        let mut updated: BTreeMap<_, _> = windows
             .into_iter()
             .filter(|entry| {
                 let visible = self.visible(entry, policy);
@@ -2051,6 +2095,8 @@ mod tests {
                 .collect(),
             capture_cursor: None,
             capture_job: None,
+            window_scan: None,
+            scan_live: Arc::new(Mutex::new(true)),
             capture_live: Arc::new(Mutex::new(true)),
             retired_video: BTreeSet::new(),
             capture_refresh: BTreeSet::new(),
@@ -2150,6 +2196,15 @@ mod tests {
             video: Option<Arc<dyn VideoEncoder>>,
             initial: Image,
         ) -> Result<Self> {
+            Self::start_with_scan(platform, video, initial, None).await
+        }
+
+        async fn start_with_scan(
+            platform: Arc<MockPlatform>,
+            video: Option<Arc<dyn VideoEncoder>>,
+            initial: Image,
+            scan: Option<WindowScan>,
+        ) -> Result<Self> {
             let identity = Identity::generate();
             let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
             let listener = sra_transport::listen(local, &identity)?;
@@ -2177,6 +2232,7 @@ mod tests {
                 if let Some(entry) = host.platform.windows().unwrap().into_iter().next() {
                     runtime.windows.insert(window, entry);
                 }
+                runtime.window_scan = scan;
                 runtime.video_encoder = video;
                 runtime.input_cap = true;
                 runtime.window_resize_cap = true;
@@ -2268,6 +2324,50 @@ mod tests {
             .bounds
             .context("missing platform bounds")?;
         assert_eq!((bounds.width, bounds.height), (640, 480));
+        harness.stop().await
+    }
+
+    #[tokio::test]
+    async fn blocked_window_scan_does_not_stall_input_or_video() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let (release, waiting) = oneshot::channel();
+        let source = platform.clone();
+        let scan = tokio::spawn(async move {
+            waiting.await?;
+            source.windows()
+        });
+        let mut harness = CaptureHarness::start_with_scan(
+            platform.clone(),
+            None,
+            Image::new(1, 1, vec![0; 4])?,
+            Some(scan),
+        )
+        .await?;
+        assert!(harness.next_frame().await?.full);
+        let event = sra_protocol::InputEvent {
+            window: Some(WindowId {
+                value: harness.window,
+            }),
+            modifiers: 0,
+            event: Some(input_event::Event::Key(sra_protocol::Key {
+                usage: 4,
+                pressed: true,
+            })),
+        };
+        harness
+            .channels
+            .input
+            .tx
+            .send(Body::InputEvent(event.clone()))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while platform.inputs().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        assert_eq!(platform.inputs(), [event]);
+        release.send(()).unwrap();
         harness.stop().await
     }
 

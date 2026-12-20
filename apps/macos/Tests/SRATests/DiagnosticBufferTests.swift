@@ -3,6 +3,29 @@ import XCTest
 @testable import SRA
 
 final class DiagnosticBufferTests: XCTestCase {
+    func testFlowSeparatesNetworkArrivalFromClientBacklogAndIgnoresIdle() throws {
+        var meter = VideoFlowMeter()
+        XCTAssertNil(meter.sample(arrival: 0, now: 0, submitted: true, latency: nil))
+        let latency = StageLatency(captureUs: 900, encodeUs: 5_000, rttUs: 35_000, decodeUs: nil, sendQueueUs: 150)
+        var report: FrameFlow?
+        for i in 0...50 {
+            let time = UInt64(10_000_000_000 + i * 100_000_000)
+            report = meter.sample(arrival: time, now: time + (i == 7 ? 60_000_000 : 0),
+                                  submitted: i != 7, latency: i == 7 ? latency : nil)
+        }
+        let flow = try XCTUnwrap(report)
+        XCTAssertEqual(flow.received, 51)
+        XCTAssertEqual(flow.submitted, 50)
+        XCTAssertEqual(flow.maxArrivalMs, 100)
+        XCTAssertEqual(flow.maxGapMs, 200)
+        let buffer = DiagnosticBuffer()
+        buffer.append(.client, .videoFlow, window: 987654321, flow: flow)
+        let text = buffer.report(role: .client)
+        XCTAssertTrue(text.contains("peak_client_queue_us=60000"))
+        XCTAssertTrue(text.contains("peak_rtt_us=35000"))
+        XCTAssertFalse(text.contains("987654321"))
+    }
+
     func testNewestEventsRemainInOrderWhenBufferWraps() {
         let buffer = DiagnosticBuffer(capacity: 3)
         buffer.append(.client, .connectAttempt)

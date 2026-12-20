@@ -186,7 +186,19 @@ final class MacHostBackend {
         menuSnapshot = nil
     }
     private var audioDisplays: [SCDisplay] = []
-    private var shareableWindows: [SCWindow] = []
+    private struct DisplayFilter {
+        let display: CGDirectDisplayID
+        let target: CGWindowID
+        let backdrops: Set<CGWindowID>
+        let excluded: Set<CGWindowID>
+        let filter: SCContentFilter
+    }
+    private var displayFilters: [UInt64: DisplayFilter] = [:]
+    // The exclusion list and composited children come from the same scan.
+    // Never reuse a filter across snapshots, even for an unchanged target.
+    private var shareableWindows: [SCWindow] = [] {
+        didSet { displayFilters.removeAll(keepingCapacity: true) }
+    }
     private var shareableApplications: [SCRunningApplication] = []
     private var captureDisplayIDs: [UInt64: CGDirectDisplayID?] = [:]
     private var captureExcludedIDs: [UInt64: Set<CGWindowID>] = [:]
@@ -420,6 +432,7 @@ final class MacHostBackend {
 
     func stop() {
         stopped = true
+        displayFilters.removeAll()
         clearMenuSnapshot()
         HostLocalInput.stopMonitoring()
         stopAudio()
@@ -447,6 +460,7 @@ final class MacHostBackend {
         connectedPeers = peers
         if !peers.isEmpty { prepareWallpaper() }
         if peers.isEmpty {
+            displayFilters.removeAll()
             clearMenuSnapshot()
             windowGrace = .init()
             wallpaperTask = nil
@@ -1249,16 +1263,26 @@ final class MacHostBackend {
             // display:includingWindows: (both style == .window), so macOS does not replace the window's traffic
             // lights with the [📺👤] per-window sharing pill.
             let backdropIDs = desktopBackdrop.windowIDs
-            let keptChildren = compositedChildIDs[id] ?? []
-            let excluded = shareableWindows.filter {
-                $0.windowID != surface.window.windowID
-                    && !backdropIDs.contains($0.windowID)
-                    && !keptChildren.contains($0.windowID)
-                    && $0.frame.intersects(display.frame)
+            let displayFilter: SCContentFilter
+            let excludedIDs: Set<CGWindowID>
+            if let cached = displayFilters[id], cached.display == display.displayID,
+               cached.target == surface.window.windowID, cached.backdrops == backdropIDs {
+                displayFilter = cached.filter
+                excludedIDs = cached.excluded
+            } else {
+                let keptChildren = compositedChildIDs[id] ?? []
+                let excluded = shareableWindows.filter {
+                    $0.windowID != surface.window.windowID
+                        && !backdropIDs.contains($0.windowID)
+                        && !keptChildren.contains($0.windowID)
+                        && $0.frame.intersects(display.frame)
+                }
+                excludedIDs = Set(excluded.map(\.windowID))
+                displayFilter = SCContentFilter(display: display, excludingWindows: excluded)
+                if #available(macOS 14.2, *) { displayFilter.includeMenuBar = false }
+                displayFilters[id] = DisplayFilter(display: display.displayID, target: surface.window.windowID,
+                                                   backdrops: backdropIDs, excluded: excludedIDs, filter: displayFilter)
             }
-            let excludedIDs = Set(excluded.map(\.windowID))
-            let displayFilter = SCContentFilter(display: display, excludingWindows: excluded)
-            if #available(macOS 14.2, *) { displayFilter.includeMenuBar = false }
             filter = displayFilter
             sourceRect = clamped
             if let previous = captureDisplayIDs[id], previous != display.displayID {

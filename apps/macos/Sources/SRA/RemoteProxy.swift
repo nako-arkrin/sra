@@ -5,7 +5,7 @@ import CryptoKit
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
         case open, close, frame, videoFrame, resync, launching, stopLaunching, quitApp, syncClipboard, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
-        case interrupted, retryConnection, frameFailed, retryFrame, latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
+        case frameFlow, interrupted, retryConnection, frameFailed, retryFrame, latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
     }
     let kind: Kind
     let id: UInt64
@@ -31,13 +31,14 @@ struct ProxyMessage: Codable {
     var hostModel: String?
     var appName: String?
     var animateEntry: Bool?
+    var flow: FrameFlow?
 }
 
 final class ProxyChannel: @unchecked Sendable {
     private let input: FileHandle
     private let output: FileHandle
-    private let reader = DispatchQueue(label: "sra.proxy.read")
-    private let writer = DispatchQueue(label: "sra.proxy.write")
+    private let reader = DispatchQueue(label: "sra.proxy.read", qos: .userInitiated)
+    private let writer = DispatchQueue(label: "sra.proxy.write", qos: .userInitiated)
     private let frames = RemoteFrameInbox()
 
     init(input: FileHandle, output: FileHandle) {
@@ -126,7 +127,7 @@ final class ProxyChannel: @unchecked Sendable {
         var data = Data()
         while data.count < count {
             guard let block = try input.read(upToCount: count - data.count), !block.isEmpty else { return nil }
-            data.append(block)
+            if data.isEmpty { data = block } else { data.append(block) }
         }
         return data
     }
@@ -369,6 +370,9 @@ enum RemoteProxyHelper {
                     channel.send(.init(kind: .requestResize, id: surface.id, width: bounds.width, height: bounds.height,
                                        resizeRequestID: requestID))
                 } : nil)
+                window.reportFlow = { flow in
+                    channel.send(.init(kind: .frameFlow, id: surface.id, flow: flow))
+                }
                 window.setInputPaused(message.paused == true)
                 window.updateLatency(message.latency)
                 window.setLatencyOverlayVisible(message.showLatencyOverlay == true)
@@ -440,16 +444,18 @@ enum RemoteProxyHelper {
                 guard let w = message.width, let h = message.height else { return }
                 windows[message.id]?.display(data, width: w, height: h)
             case .videoFrame:
-                // DispatchTime uses the same monotonic clock across the client and its proxies.
-                if let start = message.receivedNs, let window = windows[message.id] {
-                    let now = DispatchTime.now().uptimeNanoseconds
-                    if now >= start { window.videoQueueUs = UInt32(clamping: (now - start) / 1_000) }
-                }
                 guard let w = message.width, let h = message.height, let window = windows[message.id],
                       let codec = message.codec, let packet else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                let arrival = min(now, message.receivedNs ?? now)
+                window.videoQueueUs = UInt32(clamping: (now - arrival) / 1_000)
                 let behind = hasNewer && (window.videoQueueUs ?? 0) > 33_333
-                window.displayVideo(packet, width: w, height: h, codec: codec,
-                                    keyframe: message.keyframe == true, decodeOnly: behind)
+                let submitted = window.displayVideo(packet, width: w, height: h, codec: codec,
+                                                    keyframe: message.keyframe == true, decodeOnly: behind)
+                if let report = window.videoMeter.sample(arrival: arrival, now: now, submitted: submitted,
+                                                         latency: window.stageLatency) {
+                    window.reportFlow?(report)
+                }
             case .focus:
                 if message.id == 0 {
                     stopLaunchBounce()

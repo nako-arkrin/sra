@@ -1849,6 +1849,10 @@ final class CoreSession: ObservableObject {
         }
         guard remoteWindows[message.id] == appID else { return }
         switch message.kind {
+        case .frameFlow:
+            guard let flow = message.flow else { return }
+            StageDiagnostics.buffer.append(.client, flow.dragSent == nil ? .videoFlow : .dragFlow,
+                                           window: message.id, flow: flow)
         case .retryFrame:
             guard !reconnecting, launchWatch.isWaiting(for: message.id), activeProxyWindows.contains(message.id) else { return }
             watchFirstFrame(window: message.id, instance: windowSurfaces[message.id]?.instance?.value)

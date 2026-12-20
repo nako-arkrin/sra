@@ -36,7 +36,9 @@ impl AdaptiveBitrate {
         };
         let busy = sent >= 32;
         let severe = blocked >= Duration::from_millis(100) || (busy && delay >= 100) || loss >= 5;
-        let pressure = blocked >= Duration::from_millis(35) || (busy && delay >= 25) || loss >= 1;
+        // Waiting longer than a 60 Hz frame twice in a row is already
+        // visible, even if BBR keeps RTT flat and there is no packet loss.
+        let pressure = blocked >= Duration::from_millis(17) || (busy && delay >= 25) || loss >= 1;
         if severe || (pressure && self.congested) {
             let retain = if severe { 60 } else { 80 };
             self.percent = ((u16::from(self.percent) * retain / 100) as u8).max(10);
@@ -59,6 +61,22 @@ impl AdaptiveBitrate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_one_frame_backpressure_reduces_bitrate_before_loss() {
+        let mut path = quinn::PathStats::default();
+        let mut rate = AdaptiveBitrate::new(path);
+        for expected in [100, 80] {
+            path.sent_packets += 200;
+            rate.sample(path, Duration::from_millis(20));
+            assert_eq!(rate.percent(), expected);
+        }
+        for _ in 0..4 {
+            path.sent_packets += 200;
+            rate.sample(path, Duration::from_millis(3));
+        }
+        assert_eq!(rate.percent(), 85);
+    }
 
     #[test]
     fn ignores_idle_and_transient_spikes_then_recovers_under_load() {

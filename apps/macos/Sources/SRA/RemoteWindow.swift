@@ -396,6 +396,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             pendingImage = nil
             if requestResize != nil { applyHostSize() }
             updateLatency(nil)
+            videoMeter = VideoFlowMeter()
             canvas.caret = nil
             canvas.editableText = false
         }
@@ -552,6 +553,10 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
 
+    var reportFlow: ((FrameFlow) -> Void)? {
+        didSet { canvas.reportFlow = reportFlow }
+    }
+    var videoMeter = VideoFlowMeter()
     var videoQueueUs: UInt32?
     var stageLatency: StageLatency? { canvas.stageLatency }
     func updateLatency(_ latency: StageLatency?) {
@@ -607,14 +612,14 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
 
-    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool) {
-        guard width > 0, height > 0, width <= 4096, height <= 2160 else { return }
+    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool) -> Bool {
+        guard width > 0, height > 0, width <= 4096, height <= 2160 else { return false }
         let previous = canvas.imageRect
         if requestResize != nil, hostContentSize.width > 0 {
             canvas.layer?.contentsScale = CGFloat(width) / hostContentSize.width
         }
         guard canvas.displayVideo(packet, width: width, height: height, codec: codec, keyframe: keyframe,
-                                  decodeOnly: decodeOnly && !canvas.isWaitingForFrame) else { return }
+                                  decodeOnly: decodeOnly && !canvas.isWaitingForFrame) else { return false }
         pendingImage = nil
         let wasWaiting = canvas.isWaitingForFrame
         canvas.recordDragFrame()
@@ -622,6 +627,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if wasWaiting { finishEntry() }
         if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
+        return true
     }
 }
 
@@ -868,7 +874,9 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
             return CGRect(x: bounds.minX, y: bounds.maxY - height, width: width, height: height)
         }
         let scale = min(bounds.width / pixelSize.width, bounds.height / pixelSize.height)
-        let width = pixelSize.width * scale, height = pixelSize.height * scale
+        // Rounding the fitted dimension up by an ulp can put pointer coordinates outside the canvas.
+        let width = min(bounds.width, pixelSize.width * scale)
+        let height = min(bounds.height, pixelSize.height * scale)
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
@@ -926,9 +934,11 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
 
     func updateVideoLayerFrame() {
         guard hasVideoFrame else { return }
+        let target = imageRect
+        guard videoLayer.frame != target else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        videoLayer.frame = imageRect
+        videoLayer.frame = target
         CATransaction.commit()
     }
 
@@ -992,6 +1002,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     private var bufferedDrag: RemoteInput?
     private var dragDeadline: DispatchTime = .now()
     private var dragTimer: DispatchWorkItem?
+    var reportFlow: ((FrameFlow) -> Void)?
     private var dragStart: UInt64 = 0
     private var dragEvents = 0, dragSent = 0, dragFrames = 0
     private var lastFrameNs: UInt64 = 0, maxGapNs: UInt64 = 0
@@ -1029,6 +1040,9 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
             + " rtt_us=\(latency.map { Int($0.rttUs) } ?? -1) capture_us=\(latency?.captureUs.map(Int.init) ?? -1)"
             + " encode_us=\(latency?.encodeUs.map(Int.init) ?? -1) send_queue_us=\(latency?.sendQueueUs.map(Int.init) ?? -1)"
             + " client_queue_us=\(latency?.clientQueueUs.map(Int.init) ?? -1)"
+        var flow = FrameFlow(durationMs: elapsed, submitted: dragFrames, maxGapMs: gap, dragSent: dragSent)
+        if let latency { flow.peak = latency }
+        reportFlow?(flow)
         Self.dragLog.notice("\(report, privacy: .public)")
     }
 
