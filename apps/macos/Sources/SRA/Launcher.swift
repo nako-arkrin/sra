@@ -26,6 +26,7 @@ struct Launcher: View {
     let sharingPaused: Bool
     @Binding var showReadiness: Bool
     @State private var selection: String? = ""
+    @State private var hoveredApp: RemoteApp.LibraryID?
     @State private var query = ""
     @State private var searchVisible = false
     @State private var connectionTarget: ConnectionTarget?
@@ -348,7 +349,7 @@ struct Launcher: View {
                 } else if permissions.network == .blocked && core.cloudflareSignaling == nil && core.library.isEmpty {
                     discoveryState("Local Network Access Is Blocked", icon: "network.slash",
                                    detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
-                } else if permissions.network == .blocked && core.cloudflareSignaling == nil && core.connected == nil && core.connecting == nil {
+                } else if permissions.network == .blocked && core.cloudflareSignaling == nil && core.connected == nil && core.connecting == nil && core.library.apps(for: selectedPeer).isEmpty {
                     discoveryState("Local Network Access Is Blocked", icon: "network.slash",
                                    detail: "Allow SRA in System Settings › Privacy & Security › Local Network, then check again.")
                 } else if apps.isEmpty {
@@ -390,12 +391,15 @@ struct Launcher: View {
                     }
                 } else {
                     ScrollView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14)], spacing: 14) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 16) {
                             ForEach(apps, id: \.libraryID) { app in
-                                if CoreSession.experimentalRemoteWindows && core.connected == app.device.id &&
-                                    !core.disconnecting && allowsAppCards(for: app.device.id) {
-                                    Button { core.launch(app) } label: { applicationCard(app) }
+                                if core.canUseRemoteApp(app) && allowsAppCards(for: app.device.id) {
+                                    Button { core.launch(app) } label: { applicationIcon(app, enabled: true) }
                                         .buttonStyle(.plain)
+                                        .onHover { inside in
+                                            if inside { hoveredApp = app.libraryID }
+                                            else if hoveredApp == app.libraryID { hoveredApp = nil }
+                                        }
                                         .contextMenu {
                                             Button("Open File with \(app.name)…") {
                                                 pickFile(for: app)
@@ -406,11 +410,12 @@ struct Launcher: View {
                                             handleDrop(providers: providers, onto: app)
                                         }
                                 } else {
-                                    applicationCard(app)
+                                    applicationIcon(app, enabled: false)
                                 }
                             }
                         }
-                        .padding(.horizontal, 24)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
                     }
                 }
             }
@@ -424,28 +429,34 @@ struct Launcher: View {
         permissions.network.allowsAppCards(on: core.connected == peer ? core.connectionRoute : nil)
     }
 
-    private func applicationCard(_ app: RemoteApp) -> some View {
-        VStack(spacing: 8) {
-            if let data = app.icon, let image = NSImage(data: data) {
-                Image(nsImage: image).resizable().scaledToFit()
-                    .frame(width: 48, height: 48)
-            } else {
-                Image(systemName: "app").font(.system(size: 40))
-                    .frame(width: 48, height: 48)
+    private func applicationIcon(_ app: RemoteApp, enabled: Bool) -> some View {
+        let hovered = enabled && hoveredApp == app.libraryID
+        return VStack(spacing: 3) {
+            Group {
+                if let data = app.icon, let image = NSImage(data: data) {
+                    Image(nsImage: image).resizable().scaledToFit()
+                } else {
+                    Image(nsImage: NSWorkspace.shared.icon(for: .applicationBundle)).resizable().scaledToFit()
+                }
             }
-            Text(app.name).font(.headline)
-            Text(app.device.name).font(.caption).foregroundStyle(.secondary)
-            if !allowsAppCards(for: app.device.id) || !core.isCatalogAvailable(app.device.id) {
-                let nearby = core.devices.contains { $0.id == app.device.id }
-                let status: LocalizedStringKey = nearby && permissions.network != .blocked ? "Not Connected" : "Offline"
-                Text(status)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            .frame(width: 64, height: 64)
+            .grayscale(enabled ? 0 : 1)
+            .padding(5)
+            .background(Color.primary.opacity(hovered ? 0.09 : 0), in: RoundedRectangle(cornerRadius: 9))
+            .accessibilityHidden(true)
+            Text(app.name)
+                .font(.system(size: 12))
+                .multilineTextAlignment(.center)
+                .lineLimit(2, reservesSpace: true)
+                .truncationMode(.middle)
         }
         .frame(maxWidth: .infinity)
-        .padding(14)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+        .opacity(enabled ? 1 : 0.48)
+        .contentShape(Rectangle())
+        .help(Text(verbatim: app.name + " · " + app.device.name))
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(Text(verbatim: app.device.name))
+        .disabled(!enabled)
     }
 
     private func pairingSheet(_ prompt: PairingPrompt) -> some View {

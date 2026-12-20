@@ -190,6 +190,32 @@ final class LaunchStageWatchTests: XCTestCase {
     }
 
     @MainActor
+    func testInterruptionUsesExistingWindowAndRecovers() throws {
+        let surface = RemoteSurface(window: .init(value: 12), app: nil, title: "Maps",
+                                    bounds: .init(width: 480, height: 360))
+        let window = RemoteWindow(surface: surface, hostName: "Office Mac", appName: "Maps", deliver: { _ in })
+        let canvas = try XCTUnwrap(window.window?.contentView as? RemoteCanvas)
+        window.display(Data(count: 16), width: 2, height: 2)
+        window.setReconnecting(true)
+        let indicator = canvas.indicator
+        let button = try XCTUnwrap(indicator.subviews.compactMap { $0 as? NSButton }.first)
+        XCTAssertTrue(indicator.interrupted)
+        XCTAssertFalse(canvas.acceptsRemoteInteraction)
+        XCTAssertTrue(button.isHidden)
+        XCTAssertNotNil(indicator.subviews.compactMap { $0 as? NSImageView }.first?.image)
+        var attempts = 0
+        window.showInterruption { attempts += 1 }
+        XCTAssertFalse(button.isHidden)
+        button.performClick(nil)
+        XCTAssertEqual(attempts, 1)
+        XCTAssertTrue(button.isHidden)
+        XCTAssertTrue(indicator.interrupted)
+        window.setReconnecting(false)
+        XCTAssertTrue(indicator.isHidden)
+        XCTAssertTrue(canvas.acceptsRemoteInteraction)
+    }
+
+    @MainActor
     func testFirstFrameRestoresCenteredSizeWithoutRemoteResize() throws {
         let frame = NSRect(x: 30, y: 40, width: 600, height: 400)
         let loading = FirstWindowTransition.loadingFrame(for: frame)

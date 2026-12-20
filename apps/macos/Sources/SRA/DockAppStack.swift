@@ -462,6 +462,7 @@ private struct DockAppGrid: View {
                 }
             }
             .frame(width: 56, height: 56)
+            .grayscale(interactive ? 0 : 1)
             .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
             .accessibilityHidden(true)
             Text(app.name)
@@ -474,6 +475,7 @@ private struct DockAppGrid: View {
         .frame(maxWidth: .infinity)
         .padding(4)
         .frame(height: DockStackLayout.tileHeight)
+        .opacity(interactive ? 1 : 0.48)
         .background(Color.primary.opacity(isHovered ? 0.09 : 0),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(Rectangle())

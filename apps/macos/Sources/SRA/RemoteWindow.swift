@@ -540,6 +540,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         canvas.caret = context.caret
         canvas.applyTextContext(editable: context.editableText == true, requestID: context.requestID)
     }
+    func showInterruption(retry: @escaping () -> Void) {
+        setReconnecting(true)
+        canvas.indicator.showInterruption(retry: retry)
+    }
+
     func showFrameFailure(retry: @escaping () -> Void) {
         guard canvas.isWaitingForFrame, !canvas.reconnecting else { return }
         canvas.indicator.fail(String(localized: "No picture received. Check Screen Recording permission on the remote Mac."), retry: retry)
@@ -745,7 +750,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     func setWaitingForFrame(_ waiting: Bool) {
         guard waiting != isWaitingForFrame else { return }
         isWaitingForFrame = waiting
-        indicator.show(waiting || reconnecting, revealFrame: !waiting && animateEntry)
+        if !reconnecting { indicator.show(waiting, revealFrame: !waiting && animateEntry) }
         if !waiting { animateEntry = false }
     }
     var stageLatency: StageLatency? {
@@ -792,7 +797,11 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var requestTextContext: ((String) -> Void)?
     var reconnecting = false {
         didSet {
-            indicator.show(isWaitingForFrame || reconnecting)
+            if reconnecting {
+                indicator.showInterruption()
+            } else {
+                indicator.show(isWaitingForFrame)
+            }
             if reconnecting {
                 flushDrag(discard: true)
                 discardHeldKeys()

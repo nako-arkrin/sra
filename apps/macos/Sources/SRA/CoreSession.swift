@@ -232,6 +232,14 @@ final class CoreSession: ObservableObject {
     private var remoteWindowContext = false
     private var remoteWindowResize = false
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
+    private struct InterruptedApp {
+        let peer: String
+        let appID: String
+        let proxy: RemoteProxy
+        var windows: Set<UInt64>
+    }
+    private var interruptedApps: [UUID: InterruptedApp] = [:]
+    private var retryApp: (peer: String, appID: String)?
     private var firstWindowTransition = FirstWindowTransition()
     private var launchingProxyApps: Set<String> = []
     private var pendingQuitApps: [UInt64: String] = [:]
@@ -245,7 +253,6 @@ final class CoreSession: ObservableObject {
             if oldValue != hostModels { defaults.set(hostModels, forKey: "pairedHostModels") }
         }
     }
-    private var connectionPanel: NSWindow?
     private var wallpapers: [String: Data] = [:]
     private var publishedTrustSnapshot: Data?
     private var addresses: [String: String] = [:]
@@ -273,7 +280,25 @@ final class CoreSession: ObservableObject {
     }
     private var found: [String: (RemoteDevice, String)] = [:]
     private var names: [String: String]
-    @Published private(set) var connecting: String?
+    @Published private(set) var connecting: String? {
+        didSet {
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            guard oldValue != connecting, !interruptedApps.isEmpty else { return }
+            // DNS resolution briefly clears connecting before starting QUIC.
+            // Publish only the final state of this main-actor turn.
+            Task { @MainActor [weak self] in
+                guard let self, self.connected == nil else { return }
+                if self.connecting == nil { self.retryApp = nil }
+                for app in self.interruptedApps.values {
+                    for id in app.windows {
+                        app.proxy.channel.send(.init(kind: self.connecting == app.peer ? .reconnecting : .interrupted,
+                                                     id: id, paused: true))
+                    }
+                }
+            }
+            #endif
+        }
+    }
     private var connectStarted: ContinuousClock.Instant?
     @Published private(set) var filesAllowed = false
     private var clipboardAllowed = false
@@ -781,37 +806,6 @@ final class CoreSession: ObservableObject {
         return sra_set_relay(handle, nil, nil) == 0
     }
 
-    private func dismissConnectionPanel() {
-        connectionPanel?.close()
-        connectionPanel = nil
-    }
-
-    private func presentConnection(_ peer: String, failure: String? = nil) {
-        let panel = connectionPanel ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 340),
-                                                styleMask: [.titled, .closable, .fullSizeContentView],
-                                                backing: .buffered, defer: false)
-        panel.isReleasedWhenClosed = false
-        panel.titlebarAppearsTransparent = true
-        panel.titleVisibility = .hidden
-        panel.isMovableByWindowBackground = true
-        panel.appearance = NSAppearance(named: .darkAqua)
-        let view = WaitingFrameIndicator(preview: wallpapers[peer], name: displayName(peer), model: hostModels[peer])
-        panel.contentView = view
-        if let failure {
-            let directAddress = pendingDirectAddress?.address
-            view.fail(failure) { [weak self] in
-                guard let self else { return }
-                self.dismissConnectionPanel()
-                self.connectManually(to: RemoteDevice(id: peer, name: self.displayName(peer)), directAddress: directAddress)
-            }
-        } else {
-            view.show(true)
-        }
-        if connectionPanel == nil { panel.center() }
-        connectionPanel = panel
-        panel.makeKeyAndOrderFront(nil)
-    }
-
     func connectManually(to device: RemoteDevice, directAddress: String? = nil, allowsLocalNetwork: Bool = true) {
         guard connected == nil, connecting == nil, !disconnecting else {
             error = String(localized: "Disconnect from the current Mac before connecting to another.")
@@ -1086,7 +1080,7 @@ final class CoreSession: ObservableObject {
                                library: library)
     }
 
-    private func canUseRemoteApp(_ app: RemoteApp) -> Bool {
+    func canUseRemoteApp(_ app: RemoteApp) -> Bool {
         Self.experimentalRemoteWindows && connected == app.device.id && !disconnecting && !reconnecting &&
             activeApplications.contains(app)
     }
@@ -1620,14 +1614,70 @@ final class CoreSession: ObservableObject {
         launchingProxyApps.removeAll()
     }
 
+    // Keep the existing UI only. No events from an expired session may reach
+    // a subsequent session, even if the host reuses a window identifier.
+    private func preserveInterruptedWindows(peer: String) {
+        for (appID, entry) in Array(proxies) {
+            let ids = remoteWindows.keys.filter { remoteWindows[$0] == appID }
+            let main = Set(ids.filter { windowSurfaces[$0]?.parent == nil })
+            guard !main.isEmpty else { continue }
+            proxies.removeValue(forKey: appID)
+            interruptedApps[entry.token] = InterruptedApp(peer: peer, appID: appID, proxy: entry.proxy, windows: main)
+            for id in ids {
+                entry.proxy.channel.send(.init(kind: main.contains(id) ? .interrupted : .close, id: id))
+            }
+        }
+    }
+
+    private func clearInterruptedWindows() {
+        for app in interruptedApps.values { app.proxy.stop() }
+        interruptedApps.removeAll()
+        retryApp = nil
+    }
+
+    private func interruptedEvent(_ message: ProxyMessage, token: UUID, app: InterruptedApp) {
+        switch message.kind {
+        case .close, .quitApp:
+            if message.kind == .close {
+                interruptedApps[token]?.windows.remove(message.id)
+                if interruptedApps[token]?.windows.isEmpty == false { return }
+            }
+            interruptedApps.removeValue(forKey: token)?.proxy.stop()
+            if retryApp?.appID == app.appID { retryApp = nil }
+        case .retryConnection:
+            guard app.windows.contains(message.id), connected == nil, connecting == nil, !disconnecting,
+                  let device = paired.first(where: { $0.id == app.peer }) else {
+                app.proxy.channel.send(.init(kind: .interrupted, id: message.id))
+                return
+            }
+            retryApp = (app.peer, app.appID)
+            connectManually(to: device)
+            if connecting == nil {
+                retryApp = nil
+                app.proxy.channel.send(.init(kind: .interrupted, id: message.id))
+            }
+        default: break
+        }
+    }
+
     private func ensureProxy(for app: RemoteApp) throws -> RemoteProxy {
         if let existing = proxies[app.id]?.proxy { return existing }
         let token = UUID()
         let proxy = try RemoteProxy(app: app) { [weak self] message in
-            guard let self, self.proxies[app.id]?.token == token else { return }
+            guard let self else { return }
+            if let interrupted = self.interruptedApps[token] {
+                self.interruptedEvent(message, token: token, app: interrupted)
+                return
+            }
+            guard self.proxies[app.id]?.token == token else { return }
             self.proxyEvent(message, appID: app.id)
         } ended: { [weak self] in
-            guard let self, self.proxies[app.id]?.token == token else { return }
+            guard let self else { return }
+            if let interrupted = self.interruptedApps.removeValue(forKey: token) {
+                if self.retryApp?.appID == interrupted.appID { self.retryApp = nil }
+                return
+            }
+            guard self.proxies[app.id]?.token == token else { return }
             self.proxies.removeValue(forKey: app.id)
             for id in self.remoteWindows.keys.filter({ self.remoteWindows[$0] == app.id }) {
                 StageDiagnostics.record(.client, .windowClosed, .proxy_exit, window: id)
@@ -1922,6 +1972,9 @@ final class CoreSession: ObservableObject {
             error = CoreError.failed.localizedDescription
             return
         }
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        if interruptedApps.values.contains(where: { $0.peer == device.id }) { clearInterruptedWindows() }
+        #endif
         automaticHosts.forget(device.id)
         hostModels.removeValue(forKey: device.id)
         wallpapers.removeValue(forKey: device.id)
@@ -2193,7 +2246,6 @@ final class CoreSession: ObservableObject {
             automaticTailscaleAttempt = automaticRemembered ? device.id : nil
             if automaticHosts.enabled { lastDisconnectedHost = nil }
             manualConnection = manual
-            if manual, pairedHost, trustedOnly { presentConnection(device.id) }
             allowsPairing = !trustedOnly
             let resolvedSet = Set((resolvedDirect ?? []).filter { $0 != pendingSignalingBridge?.localEndpoint })
             pendingDirectAddress = directAddress.map { ($0, routes.lan, reauthorize && routes.direct.count > 1, resolvedSet) }
@@ -2452,9 +2504,11 @@ final class CoreSession: ObservableObject {
             guard let token = (payload["token"] as? NSNumber)?.uint64Value else { return }
             clearPairingPrompt(.host(token))
         case "connected":
-            dismissConnectionPanel()
             let resumed = payload["resumed"] as? Bool == true
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            let requested = retryApp
+            clearInterruptedWindows()
+            if !resumed, requested?.peer == connecting { retryApp = requested }
             let capabilities = (payload["capabilities"] as? [String: Any])?["capabilities"] as? [Int]
             remoteWindowContext = capabilities?.contains(10) == true
             remoteWindowResize = capabilities?.contains(11) == true
@@ -2601,6 +2655,10 @@ final class CoreSession: ObservableObject {
                     library.replace(catalog, for: id)
                     #if DEBUG || SRA_EXPERIMENTAL_TRIAL
                     for id in Array(pendingWindows.keys) { openPendingWindow(id) }
+                    if let request = retryApp, request.peer == id {
+                        retryApp = nil
+                        if let app = catalog.first(where: { $0.id == request.appID }) { launch(app) }
+                    }
                     #endif
                 }
             }
@@ -2646,11 +2704,13 @@ final class CoreSession: ObservableObject {
             StageDiagnostics.record(.client, .disconnected,
                                     disconnecting ? .manual : .init(sanitizing: payload["reason"] as? String),
                                     count: payload["count"] as? Int, elapsedMs: payload["elapsed_ms"] as? Int)
-            if reconnecting, !disconnecting, let peer = connecting {
-                presentConnection(peer, failure: String(localized: "Connection interrupted. Check that the remote Mac is awake and sharing."))
-            } else if disconnecting {
-                dismissConnectionPanel()
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            retryApp = nil
+            if !disconnecting, payload["reason"] as? String != "unpaired",
+               let peer = connected ?? (reconnecting ? connecting : nil) {
+                preserveInterruptedWindows(peer: peer)
             }
+            #endif
             finishFailedTailscaleAttempt()
             closeRemoteWindows()
             filesAllowed = false
@@ -2695,16 +2755,17 @@ final class CoreSession: ObservableObject {
             } else {
                 finishFailedTailscaleAttempt()
             }
-            if manualConnection && !disconnecting {
-                dismissConnectionPanel()
-                let pairingFailure = notPaired || code == SRA_ERR_PAIRING_DECLINED ||
-                    code == SRA_ERR_PAIRING_EXPIRED || code == SRA_ERR_PAIRING_INCOMPATIBLE
-                if let peer = connecting, !pairingFailure,
-                   (hostBusy || result == .transport || result == .timeout || result == .failed) {
-                    presentConnection(peer, failure: hostBusy
-                        ? String(localized: "The Host is already sharing with another client. Try again after it disconnects.")
-                        : String(localized: "Cannot reach the remote Mac. Check its network and sharing settings."))
-                } else if notPaired {
+            var showAlert = manualConnection && !disconnecting
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            if let retry = retryApp, retry.peer == connecting {
+                if notPaired { clearInterruptedWindows() }
+                else if !hostBusy, result == .transport || result == .timeout || result == .failed {
+                    showAlert = false
+                }
+            }
+            #endif
+            if showAlert {
+                if notPaired {
                     error = String(localized: "The remote Mac requires pairing approval. Choose Pair Again to request it.")
                 } else if hostBusy {
                     error = String(localized: "The Host is already sharing with another client. Try again after it disconnects.")
@@ -2714,6 +2775,8 @@ final class CoreSession: ObservableObject {
                     showPairingExpired()
                 } else if code == SRA_ERR_PAIRING_INCOMPATIBLE {
                     error = String(localized: "Update both Macs before pairing.")
+                } else if result == .transport || result == .timeout || result == .failed {
+                    error = String(localized: "Cannot reach the remote Mac. Check its network and sharing settings.")
                 } else {
                     error = envelope["data"] as? String ?? CoreError.failed.localizedDescription
                 }
@@ -2783,7 +2846,9 @@ final class CoreSession: ObservableObject {
     }
 
     private func stop() {
-        dismissConnectionPanel()
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        clearInterruptedWindows()
+        #endif
         pairingExpiry?.cancel()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)

@@ -5,7 +5,7 @@ import CryptoKit
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
         case open, close, frame, videoFrame, resync, launching, stopLaunching, quitApp, syncClipboard, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
-        case frameFailed, retryFrame, latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
+        case interrupted, retryConnection, frameFailed, retryFrame, latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
     }
     let kind: Kind
     let id: UInt64
@@ -496,6 +496,14 @@ enum RemoteProxyHelper {
             case .frameFailed:
                 windows[message.id]?.showFrameFailure {
                     channel.send(.init(kind: .retryFrame, id: message.id))
+                }
+            case .interrupted:
+                contexts.removeValue(forKey: message.id)
+                if keyID == message.id { menu.update(window: message.id, items: []) }
+                guard let window = windows[message.id] else { return }
+                window.requestClose = nil
+                window.showInterruption {
+                    channel.send(.init(kind: .retryConnection, id: message.id))
                 }
             case .reconnecting:
                 let reconnecting = message.paused == true

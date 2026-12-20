@@ -78,6 +78,7 @@ final class WaitingFrameIndicator: NSView {
     private let button = NSButton(title: String(localized: "Connect"), target: nil, action: nil)
     private var retry: (() -> Void)?
     private(set) var showing = false
+    private(set) var interrupted = false
     var failed: Bool { retry != nil }
 
     init(preview: Data?, name: String, model: String?, appName: String = "") {
@@ -174,7 +175,20 @@ final class WaitingFrameIndicator: NSView {
         CATransaction.commit()
     }
 
+    func showInterruption(retry: (() -> Void)? = nil) {
+        interrupted = true
+        title.stringValue = retry == nil ? String(localized: "Reconnecting…") : String(localized: "Connection Failed")
+        showDevice(retry == nil ? caption.stringValue :
+            String(localized: "Connection interrupted. Check that the remote Mac is awake and sharing."), retry: retry)
+    }
+
     func fail(_ reason: String, retry: @escaping () -> Void) {
+        interrupted = false
+        title.stringValue = String(localized: "Connection Failed")
+        showDevice(reason, retry: retry)
+    }
+
+    private func showDevice(_ reason: String, retry: (() -> Void)?) {
         if device.image == nil { device.image = MacDeviceModel.icon(deviceType) }
         self.retry = retry
         detail.stringValue = reason
@@ -186,7 +200,7 @@ final class WaitingFrameIndicator: NSView {
 
     @objc private func connect() {
         let action = retry
-        show(true)
+        if interrupted { showInterruption() } else { show(true) }
         action?()
     }
 
@@ -210,7 +224,8 @@ final class WaitingFrameIndicator: NSView {
     }
 
     func show(_ visible: Bool, revealFrame: Bool = false) {
-        guard showing != visible || failed else { return }
+        guard showing != visible || failed || interrupted else { return }
+        interrupted = false
         retry = nil
         showing = visible
         if !visible, revealFrame, window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -239,10 +254,26 @@ final class WaitingFrameIndicator: NSView {
 
     private func updateMotion() {
         sweep.removeAllAnimations()
-        background.isHidden = failed
-        for view in [caption, nameLabel, highlight] { view.isHidden = failed }
-        for view in [device, title, detail, button] { view.isHidden = !failed }
-        guard window != nil, showing, !failed else { return }
+        let showsDevice = failed || interrupted
+        background.isHidden = showsDevice
+        for view in [caption, nameLabel, highlight] { view.isHidden = showsDevice }
+        for view in [device, title, detail] { view.isHidden = !showsDevice }
+        button.isHidden = !failed
+        device.layer?.removeAnimation(forKey: "reconnecting")
+        guard window != nil, showing else { return }
+        if showsDevice {
+            if interrupted, !failed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                device.wantsLayer = true
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 1
+                pulse.toValue = 0.55
+                pulse.autoreverses = true
+                pulse.duration = 0.9
+                pulse.repeatCount = .infinity
+                device.layer?.add(pulse, forKey: "reconnecting")
+            }
+            return
+        }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             highlight.layer?.mask = nil
             return
