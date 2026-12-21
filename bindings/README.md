@@ -42,7 +42,7 @@ The client receives `{"StreamResync":{…}}` as a `protocol` event when capture 
 See [relay setup](../relay/README.md) for operator-side configuration.
 
 To play audio, register `sra_set_audio_callback` before connecting, then send `{"command":"audio","enabled":true}` after each `connected` event. The callback borrows a 960-byte PCM block for the given app instance, or a zero-length buffer when its last shared window closes. Send `enabled:false` to unsubscribe, and clear local playback on disconnect or reconnect.
-Protocol v4 requires both endpoints to update. VideoDatagram negotiates interleaved 1 KiB shards with adaptive parity for full-window video deltas. Keyframes and frame sequence fences use the reliable graphics stream. The client multiplexes video and Opus through a single QUIC datagram reader. Call `sra_media_time_us()` synchronously inside the audio or compressed video callback to obtain the shared host capture time in microseconds. Audio on the wire uses 5 ms stereo Opus with two parity packets per four source packets. The callback still receives decoded PCM.
+Protocol v5 requires both endpoints to update. VideoDatagram negotiates interleaved 1 KiB shards with adaptive parity for full-window video deltas. Keyframes and frame sequence fences use the reliable graphics stream. The client separates Opus and video into bounded queues at the QUIC reader. For a single short source shard the parity length equals the source length. The sender abandons expired deltas after 32 ms and still sends the fence. Call `sra_media_time_us()` synchronously inside the audio or compressed video callback to obtain the shared host capture time in microseconds. Audio on the wire uses 5 ms stereo Opus with two parity packets per four source packets. The callback still receives decoded PCM.
 
 A client with active video windows sends per-window quality samples about twice a second. Example command
 
@@ -56,7 +56,9 @@ Only count frames submitted to the renderer. Exclude decode-only references from
 
 Client commands other than `disconnect` return `-1` during setup or reconnection. Wait for the `connected` event before sending them.
 
-Requests use operation names below and JSON arguments. Call the provided sink synchronously at most once with the response. Return zero for success; nonzero reports failure. IDs and window shapes match the schema. IDs must be stable and must not be reassigned to unrelated applications or windows during a session.
+Requests use the operation names below and JSON arguments. For synchronous requests call the sink at most once before returning zero on success. Return a negative value on failure.
+
+The operations async_capture, async_audio, async_input, async_window_context_input and async_remote_input_allowed have the same payload as their unprefixed counterparts. Copy the request before returning. For deferred completion return 1, retain only the supplied reply function and its opaque token, and call it once with the response buffer. A null buffer with length zero means empty success. Null with a positive length reports failure. Check sra_platform_request_active before starting deferred work. Cancelled or duplicate replies are discarded. Call sra_notify_audio_ready on new samples while the host handle is live. IDs and window shapes match the schema. IDs must be stable and must not be reassigned to unrelated applications or windows during a session.
 
 | Operation | Input | Response |
 |---|---|---|

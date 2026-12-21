@@ -2,6 +2,15 @@ import XCTest
 @testable import SRA
 
 final class RemoteAudioTests: XCTestCase {
+    func testCaptureWakeContinuesUntilAllCompleteBlocksAreDrained() {
+        let queue = RemotePCMQueue()
+        queue.append(Data(repeating: 0, count: RemotePCM.byteCount * 5 + 2))
+        XCTAssertEqual(queue.takeTimed().count, 3)
+        XCTAssertTrue(queue.hasBlock)
+        XCTAssertEqual(queue.takeTimed().count, 2)
+        XCTAssertFalse(queue.hasBlock)
+    }
+
     func testCaptureQueueKeepsNewestCompleteBlocksAndPartialTail() {
         let queue = RemotePCMQueue(capacity: 2)
         let a = Data(repeating: 1, count: RemotePCM.byteCount)

@@ -72,6 +72,8 @@ final class RemotePCMQueue: @unchecked Sendable {
         }
     }
 
+    var hasBlock: Bool { lock.withLock { bytes.count >= RemotePCM.byteCount } }
+
     func takeTimed() -> [(UInt64, Data)] {
         lock.withLock {
             var blocks: [(UInt64, Data)] = []
@@ -87,6 +89,8 @@ final class RemotePCMQueue: @unchecked Sendable {
 
 private final class AppAudioOutput: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
     let queue = RemotePCMQueue()
+    let ready: @Sendable () -> Void
+    init(ready: @escaping @Sendable () -> Void) { self.ready = ready }
     private let lock = NSLock()
     private var failed = false
 
@@ -128,6 +132,7 @@ private final class AppAudioOutput: NSObject, SCStreamDelegate, SCStreamOutput, 
                 queue.append(samples: UnsafeBufferPointer(start: data.assumingMemoryBound(to: Float.self), count: count))
             }
         }
+        ready()
     }
 }
 
@@ -139,8 +144,8 @@ final class AppAudioCapture {
     private var cancelled = false
     private(set) var retryAfter: ContinuousClock.Instant?
 
-    init(display: SCDisplay, excludingApplications: [SCRunningApplication]) {
-        let output = AppAudioOutput()
+    init(display: SCDisplay, excludingApplications: [SCRunningApplication], ready: @escaping @Sendable () -> Void = {}) {
+        let output = AppAudioOutput(ready: ready)
         self.output = output
         let filter = SCContentFilter(display: display, excludingApplications: excludingApplications, exceptingWindows: [])
         let config = SCStreamConfiguration()
@@ -182,7 +187,9 @@ final class AppAudioCapture {
             if retryAfter == nil { retryAfter = .now.advanced(by: .seconds(3)) }
             return []
         }
-        return output.queue.takeTimed()
+        let blocks = output.queue.takeTimed()
+        if output.queue.hasBlock { output.ready() }
+        return blocks
     }
 }
 

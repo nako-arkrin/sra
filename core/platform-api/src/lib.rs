@@ -93,7 +93,19 @@ pub enum CaptureUpdate {
     Unavailable,
 }
 
+/// Owned response to a platform request dispatched before the caller yields.
+pub type PlatformReply<T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send>>;
+
 pub trait WindowCapture: Send + Sync {
+    fn begin_capture(
+        &self,
+        _window: u64,
+        _refresh: bool,
+        _video: bool,
+        _rate: u8,
+    ) -> Option<PlatformReply<CaptureUpdate>> {
+        None
+    }
     fn capture(&self, window: u64) -> Result<Option<Image>>;
     fn capture_update(&self, window: u64, _refresh: bool) -> Result<CaptureUpdate> {
         Ok(match self.capture(window)? {
@@ -132,6 +144,7 @@ pub struct VideoSendStats {
     pub client_late: u64,
     pub client_skipped: u64,
     pub peak_client_p90_us: u32,
+    pub expired_frames: u64,
     pub datagram_frames: u64,
     pub video_shards: u64,
     pub parity_shards: u64,
@@ -199,6 +212,9 @@ pub trait AppProxy: Send + Sync {
 }
 
 pub trait InputInjector: Send + Sync {
+    fn begin_input(&self, _event: &InputEvent, _peer: &[u8; 32]) -> Option<PlatformReply<()>> {
+        None
+    }
     fn inject(&self, event: &InputEvent) -> Result<()>;
     fn reset(&self, pressed: InputState);
     fn inject_for_peer(&self, event: &InputEvent, _peer: &[u8; 32]) -> Result<()> {
@@ -249,10 +265,20 @@ pub struct CapturedAudio {
 }
 
 pub trait AudioCapture: Send + Sync {
+    fn begin_audio(
+        &self,
+        _peer: &[u8; 32],
+        _windows: &[u64],
+    ) -> Option<PlatformReply<Vec<CapturedAudio>>> {
+        None
+    }
     fn audio_blocks(&self, peer: &[u8; 32], windows: &[u64]) -> Result<Vec<CapturedAudio>>;
 }
 
 pub trait PermissionManager: Send + Sync {
+    fn begin_input_permission(&self) -> Option<PlatformReply<bool>> {
+        None
+    }
     fn capabilities(&self) -> Vec<Capability>;
     fn remote_input_allowed(&self) -> bool;
     fn local_input_active(&self) -> bool {

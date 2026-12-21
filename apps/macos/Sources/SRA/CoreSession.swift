@@ -546,6 +546,12 @@ final class CoreSession: ObservableObject {
             guard let self, self.generation == generation, let handle = self.handle else { return false }
             return sra_peer_is_trusted_for(handle, peer, true)
         })
+        hostBackend?.audioReady = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.generation == generation, let handle = self.handle else { return }
+                sra_notify_audio_ready(handle)
+            }
+        }
         hostBackend?.frameReady = { [weak self] in
             // Resolve the live handle on the main actor, never retain a raw pointer on the capture queue.
             DispatchQueue.main.async {
@@ -595,6 +601,32 @@ final class CoreSession: ObservableObject {
                     _ = await session.hostBackend?.request(operation, body: request)
                 }
                 return 0
+            }
+            if operation.hasPrefix("async_") {
+                guard let reply, let replyContext else { return -1 }
+                let token = UInt(bitPattern: replyContext)
+                let name = String(operation.dropFirst(6))
+                Task { @MainActor in
+                    guard sra_platform_request_active(token) else { return }
+                    let ticket = UnsafeMutableRawPointer(bitPattern: token)
+                    guard let session = eventContext.session, session.generation == eventContext.generation,
+                          let data = await session.hostBackend?.request(name, body: request) else {
+                        _ = reply(ticket, nil, 1)
+                        return
+                    }
+                    if data.count > 16_384 {
+                        Task.detached {
+                            data.withUnsafeBytes { bytes in
+                                _ = reply(UnsafeMutableRawPointer(bitPattern: token), bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count))
+                            }
+                        }
+                    } else {
+                        data.withUnsafeBytes { bytes in
+                            _ = reply(ticket, bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count))
+                        }
+                    }
+                }
+                return 1
             }
             let response = PlatformResponse()
             Task { @MainActor in

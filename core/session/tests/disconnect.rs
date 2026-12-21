@@ -97,7 +97,7 @@ async fn blackhole_releases_host_slot_and_idle_session_survives() -> Result<()> 
     offline.store(true, Ordering::Relaxed);
     let start = Instant::now();
     assert_eq!(
-        timeout(Duration::from_secs(7), status.recv())
+        timeout(Duration::from_millis(3900), status.recv())
             .await
             .context("host did not detect link loss")?,
         Some(false)

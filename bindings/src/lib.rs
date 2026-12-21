@@ -657,6 +657,19 @@ pub unsafe extern "C" fn sra_set_host_audio_allowed(handle: *const SraHandle, al
     }
 }
 
+/// Notify a running host that ScreenCaptureKit has supplied audio.
+///
+/// # Safety
+/// Handle must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_notify_audio_ready(handle: *const SraHandle) {
+    if let Some(handle) = unsafe { handle.as_ref() }
+        && let Some(service) = handle.host.lock().unwrap().as_ref()
+    {
+        service.host.notify_audio_ready();
+    }
+}
+
 /// Wake the current capture loop. No frame or window data crosses this call.
 ///
 /// # Safety

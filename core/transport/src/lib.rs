@@ -93,7 +93,7 @@ impl ServerCertVerifier for PinnedServer {
 // Interactive connections must release the single host slot promptly after
 // an abrupt network loss. Keep the long-lived outer relay registration separate.
 fn session_transport() -> Arc<TransportConfig> {
-    transport(Duration::from_secs(4), Duration::from_secs(1))
+    transport(Duration::from_millis(2800), Duration::from_millis(650))
 }
 
 fn transport(idle: Duration, keep_alive: Duration) -> Arc<TransportConfig> {

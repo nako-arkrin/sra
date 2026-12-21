@@ -237,6 +237,16 @@ impl Receiver {
     pub fn remove(&mut self, id: u64) {
         self.tracks.remove(&id);
     }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.tracks
+            .values()
+            .filter_map(|t| {
+                t.pending
+                    .first_key_value()
+                    .map(|(_, g)| g.first + Duration::from_millis(28))
+            })
+            .min()
+    }
     pub fn pending(&self) -> bool {
         self.tracks.values().any(|t| !t.pending.is_empty())
     }

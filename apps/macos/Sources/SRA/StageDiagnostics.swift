@@ -93,7 +93,7 @@ struct VideoSendStats: Decodable {
     let durationMs, frames, bytes, largestFrame, peakWriteUs, peakQueueUs: UInt64
     let sentPackets, lostPackets, bitratePercent: UInt64
     let targetFps, qualityReports, clientLate, clientSkipped, peakClientP90Us, pacedFrames, pacingUs: UInt64?
-    let datagramFrames, videoShards, parityShards, videoFallbacks, fecPercent: UInt64?
+    let datagramFrames, videoShards, parityShards, videoFallbacks, fecPercent, expiredFrames: UInt64?
     let interactive: Bool?
 
     static func decode(_ data: Data) -> Self? {
@@ -110,7 +110,7 @@ struct VideoSendStats: Decodable {
             + " client_late=\(clientLate ?? 0) client_skipped=\(clientSkipped ?? 0) peak_client_p90_us=\(peakClientP90Us ?? 0)"
             + " paced_frames=\(pacedFrames ?? 0) pacing_us=\(pacingUs ?? 0)"
             + " datagram_frames=\(datagramFrames ?? 0) video_shards=\(videoShards ?? 0) parity_shards=\(parityShards ?? 0)"
-            + " video_fallbacks=\(videoFallbacks ?? 0) fec_percent=\(fecPercent ?? 0)"
+            + " video_fallbacks=\(videoFallbacks ?? 0) fec_percent=\(fecPercent ?? 0) expired_frames=\(expiredFrames ?? 0)"
     }
 }
 

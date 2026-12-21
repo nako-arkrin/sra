@@ -17,6 +17,41 @@ use sra_protocol::{
 };
 
 use crate::SraPlatformCallback;
+use sra_platform_api::PlatformReply;
+use std::sync::{
+    LazyLock, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::oneshot;
+
+// Deferred callbacks use opaque IDs, never a borrowed Vec address. Removing a
+// cancelled ticket makes a late completion harmless even after session teardown.
+type Replies = std::collections::HashMap<usize, oneshot::Sender<Result<Vec<u8>>>>;
+static REPLIES: LazyLock<Mutex<Replies>> = LazyLock::new(Default::default);
+#[unsafe(no_mangle)]
+pub extern "C" fn sra_platform_request_active(token: usize) -> bool {
+    REPLIES.lock().unwrap().contains_key(&token)
+}
+struct Ticket(usize);
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        REPLIES.lock().unwrap().remove(&self.0);
+    }
+}
+extern "C" fn complete(ctx: *mut c_void, bytes: *const u8, len: usize) -> i32 {
+    let Some(tx) = REPLIES.lock().unwrap().remove(&(ctx as usize)) else {
+        return -1;
+    };
+    let value = if len > 4096 * 2160 * 4 + 8 || bytes.is_null() && len != 0 {
+        Err(anyhow::anyhow!("invalid platform reply"))
+    } else if len == 0 {
+        Ok(Vec::new())
+    } else {
+        // The platform owns this buffer for the duration of this callback.
+        Ok(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec())
+    };
+    if tx.send(value).is_ok() { 0 } else { -1 }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct NativePlatform {
@@ -27,6 +62,34 @@ pub(crate) struct NativePlatform {
 impl NativePlatform {
     pub(crate) fn new(callback: SraPlatformCallback, context: usize) -> Self {
         Self { callback, context }
+    }
+
+    fn begin(&self, operation: &str, input: &impl Serialize) -> PlatformReply<Vec<u8>> {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let data = match serde_json::to_vec(input) {
+            Ok(b) => b,
+            Err(e) => return Box::pin(async move { Err(e.into()) }),
+        };
+        let ticket = Ticket(NEXT.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        REPLIES.lock().unwrap().insert(ticket.0, tx);
+        let result = (self.callback.unwrap())(
+            self.context as *mut c_void,
+            operation.as_ptr(),
+            operation.len(),
+            data.as_ptr(),
+            data.len(),
+            complete,
+            ticket.0 as *mut c_void,
+        );
+        if result == 0 {
+            complete(ticket.0 as *mut c_void, std::ptr::null(), 0);
+        }
+        Box::pin(async move {
+            let _guard = ticket;
+            ensure!(matches!(result, 0 | 1), "platform dispatch failed");
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx).await??
+        })
     }
 
     fn request_bytes(&self, operation: &str, request: &[u8]) -> Result<Vec<u8>> {
@@ -124,6 +187,52 @@ extern "C" fn reply(context: *mut c_void, bytes: *const u8, len: usize) -> i32 {
     0
 }
 
+fn parse_capture(bytes: Vec<u8>, allow_video: bool) -> Result<CaptureUpdate> {
+    if bytes.is_empty() {
+        return Ok(CaptureUpdate::Unavailable);
+    }
+    if bytes == [0] {
+        return Ok(CaptureUpdate::Unchanged);
+    }
+    // Raw RGBA headers start with big-endian u32 width <= 4096 (0x00001000), so byte 0 is always 0x00.
+    // Prefix 0x01 marks a hardware-encoded full-window video frame:
+    // [0x01][codec: u8][keyframe: u8][width: u32 BE][height: u32 BE][encode_us: u32 BE][media_us: u64 BE][annex_b...]
+    if bytes[0] == 1 {
+        ensure!(
+            allow_video,
+            "unexpected encoded video frame without video capability"
+        );
+        ensure!(bytes.len() > 23, "invalid platform encoded video header");
+        let codec = VideoCodec::try_from(i32::from(bytes[1]))
+            .ok()
+            .filter(|codec| *codec != VideoCodec::Unspecified)
+            .ok_or_else(|| anyhow::anyhow!("unsupported video codec: {}", bytes[1]))?;
+        let keyframe = bytes[2] != 0;
+        let width = u32::from_be_bytes(bytes[3..7].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[7..11].try_into().unwrap());
+        let encode_us = u32::from_be_bytes(bytes[11..15].try_into().unwrap());
+        return Ok(CaptureUpdate::Encoded {
+            width,
+            height,
+            video: EncodedVideo {
+                codec,
+                keyframe,
+                data: bytes[23..].to_vec(),
+            },
+            encode_us,
+            media_us: u64::from_be_bytes(bytes[15..23].try_into().unwrap()),
+        });
+    }
+    ensure!(bytes.len() >= 8, "invalid platform RGBA image header");
+    let width = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+    Ok(CaptureUpdate::Frame(Image::new(
+        width,
+        height,
+        bytes[8..].to_vec(),
+    )?))
+}
+
 impl WindowCapture for NativePlatform {
     fn capture(&self, window: u64) -> Result<Option<Image>> {
         match self.capture_update(window, true)? {
@@ -152,49 +261,20 @@ impl WindowCapture for NativePlatform {
                 "bitrate_percent": bitrate_percent,
             }),
         )?;
-        if bytes.is_empty() {
-            return Ok(CaptureUpdate::Unavailable);
-        }
-        if bytes == [0] {
-            return Ok(CaptureUpdate::Unchanged);
-        }
-        // Raw RGBA headers start with big-endian u32 width <= 4096 (0x00001000), so byte 0 is always 0x00.
-        // Prefix 0x01 marks a hardware-encoded full-window video frame:
-        // [0x01][codec: u8][keyframe: u8][width: u32 BE][height: u32 BE][encode_us: u32 BE][media_us: u64 BE][annex_b...]
-        if bytes[0] == 1 {
-            ensure!(
-                allow_video,
-                "unexpected encoded video frame without video capability"
-            );
-            ensure!(bytes.len() > 23, "invalid platform encoded video header");
-            let codec = VideoCodec::try_from(i32::from(bytes[1]))
-                .ok()
-                .filter(|codec| *codec != VideoCodec::Unspecified)
-                .ok_or_else(|| anyhow::anyhow!("unsupported video codec: {}", bytes[1]))?;
-            let keyframe = bytes[2] != 0;
-            let width = u32::from_be_bytes(bytes[3..7].try_into().unwrap());
-            let height = u32::from_be_bytes(bytes[7..11].try_into().unwrap());
-            let encode_us = u32::from_be_bytes(bytes[11..15].try_into().unwrap());
-            return Ok(CaptureUpdate::Encoded {
-                width,
-                height,
-                video: EncodedVideo {
-                    codec,
-                    keyframe,
-                    data: bytes[23..].to_vec(),
-                },
-                encode_us,
-                media_us: u64::from_be_bytes(bytes[15..23].try_into().unwrap()),
-            });
-        }
-        ensure!(bytes.len() >= 8, "invalid platform RGBA image header");
-        let width = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-        let height = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-        Ok(CaptureUpdate::Frame(Image::new(
-            width,
-            height,
-            bytes[8..].to_vec(),
-        )?))
+        parse_capture(bytes, allow_video)
+    }
+
+    fn begin_capture(
+        &self,
+        window: u64,
+        refresh: bool,
+        allow_video: bool,
+        bitrate_percent: u8,
+    ) -> Option<PlatformReply<CaptureUpdate>> {
+        let reply=self.begin("async_capture",&serde_json::json!({"window":window,"refresh":refresh,"allow_video":allow_video,"bitrate_percent":bitrate_percent}));
+        Some(Box::pin(
+            async move { parse_capture(reply.await?, allow_video) },
+        ))
     }
 
     fn stop_capture(&self, window: u64) {
@@ -306,6 +386,19 @@ impl AppLauncher for NativePlatform {
 }
 
 impl InputInjector for NativePlatform {
+    fn begin_input(&self, event: &InputEvent, peer: &[u8; 32]) -> Option<PlatformReply<()>> {
+        let reply = if event.requires_window_context() {
+            self.begin(
+                "async_window_context_input",
+                &serde_json::json!({"input":event,"peer":hex::encode(peer)}),
+            )
+        } else {
+            self.begin("async_input", event)
+        };
+        Some(Box::pin(
+            async move { translate_input_response(reply.await?) },
+        ))
+    }
     fn window_context(
         &self,
         window: u64,
@@ -385,20 +478,34 @@ impl AudioCapture for NativePlatform {
                 "windows": windows,
             }),
         )?;
-        let size = 16 + AUDIO_PCM_BYTES;
-        ensure!(
-            bytes.len().is_multiple_of(size) && bytes.len() <= size * 24,
-            "invalid audio blocks"
-        );
-        Ok(bytes
-            .chunks_exact(size)
-            .map(|block| sra_platform_api::CapturedAudio {
-                instance: u64::from_le_bytes(block[..8].try_into().unwrap()),
-                media_us: u64::from_le_bytes(block[8..16].try_into().unwrap()),
-                pcm: block[16..].to_vec(),
-            })
-            .collect())
+        parse_audio(bytes)
     }
+    fn begin_audio(
+        &self,
+        peer: &[u8; 32],
+        windows: &[u64],
+    ) -> Option<PlatformReply<Vec<sra_platform_api::CapturedAudio>>> {
+        let reply = self.begin(
+            "async_audio",
+            &serde_json::json!({"peer":hex::encode(peer),"windows":windows}),
+        );
+        Some(Box::pin(async move { parse_audio(reply.await?) }))
+    }
+}
+fn parse_audio(bytes: Vec<u8>) -> Result<Vec<sra_platform_api::CapturedAudio>> {
+    let size = 16 + AUDIO_PCM_BYTES;
+    ensure!(
+        bytes.len().is_multiple_of(size) && bytes.len() <= size * 24,
+        "invalid audio blocks"
+    );
+    Ok(bytes
+        .chunks_exact(size)
+        .map(|block| sra_platform_api::CapturedAudio {
+            instance: u64::from_le_bytes(block[..8].try_into().unwrap()),
+            media_us: u64::from_le_bytes(block[8..16].try_into().unwrap()),
+            pcm: block[16..].to_vec(),
+        })
+        .collect())
 }
 
 impl FileHandler for NativePlatform {
@@ -433,6 +540,10 @@ fn translate_launch_response(bytes: &[u8]) -> Result<LaunchResult> {
 }
 
 impl PermissionManager for NativePlatform {
+    fn begin_input_permission(&self) -> Option<PlatformReply<bool>> {
+        let reply = self.begin("async_remote_input_allowed", &());
+        Some(Box::pin(async move { Ok(reply.await? == b"true") }))
+    }
     fn capabilities(&self) -> Vec<Capability> {
         self.json("capabilities", &()).unwrap_or_default()
     }
@@ -449,6 +560,53 @@ impl PermissionManager for NativePlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_reply_cannot_write_after_cancellation() {
+        extern "C" fn defer(
+            ctx: *mut c_void,
+            _op: *const u8,
+            _n: usize,
+            _data: *const u8,
+            _size: usize,
+            _reply: crate::SraReply,
+            ticket: *mut c_void,
+        ) -> i32 {
+            unsafe {
+                *ctx.cast::<usize>() = ticket as usize;
+            }
+            1
+        }
+        let mut id = 0usize;
+        let platform = NativePlatform::new(Some(defer), std::ptr::addr_of_mut!(id) as usize);
+        let pending = platform.begin("async_capture", &());
+        assert!(sra_platform_request_active(id));
+        drop(pending);
+        assert!(!sra_platform_request_active(id));
+        assert_eq!(complete(id as *mut c_void, std::ptr::null(), 0), -1);
+    }
+    #[tokio::test]
+    async fn deferred_response_delivers_data_once() {
+        extern "C" fn defer(
+            _: *mut c_void,
+            _op: *const u8,
+            _n: usize,
+            _data: *const u8,
+            _size: usize,
+            reply: crate::SraReply,
+            ticket: *mut c_void,
+        ) -> i32 {
+            let token = ticket as usize;
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                assert_eq!(reply(token as *mut c_void, b"true".as_ptr(), 4), 0);
+                assert_eq!(reply(token as *mut c_void, b"true".as_ptr(), 4), -1);
+            });
+            1
+        }
+        let platform = NativePlatform::new(Some(defer), 0);
+        assert!(platform.begin_input_permission().unwrap().await.unwrap());
+    }
 
     #[test]
     fn preserves_virtual_display_launch_rejections() {

@@ -91,17 +91,7 @@ impl<'a> Packets<'a> {
     fn new(f: &'a FrameUpdate, (k, p): (usize, usize)) -> Option<Self> {
         let v = f.video.as_ref()?;
         let id = f.window?.value;
-        if f.number <= 1
-            || f.stream?.value != id
-            || v.keyframe
-            || f.full
-            || !f.tiles.is_empty()
-            || !f.copies.is_empty()
-            || (v.x, v.y, v.width, v.height) != (0, 0, f.width, f.height)
-            || !matches!(v.codec, 1 | 2)
-            || v.data.is_empty()
-            || v.data.len() > MAX
-        {
+        if !eligible(f) {
             return None;
         }
         let layout = Layout {
@@ -144,7 +134,7 @@ impl<'a> Packets<'a> {
             }
             packet.extend(src);
         } else {
-            packet.extend(self.parity[i - l.data()])
+            packet.extend_from_slice(&self.parity[i - l.data()][..l.len.min(BLOCK)])
         }
         packet
     }
@@ -155,6 +145,21 @@ pub(crate) struct Sent {
     pub parity: u64,
     pub paced: Duration,
 }
+pub(crate) fn eligible(f: &FrameUpdate) -> bool {
+    f.video.as_ref().is_some_and(|v| {
+        !v.keyframe
+            && !v.data.is_empty()
+            && v.data.len() <= MAX
+            && (v.x, v.y, v.width, v.height) == (0, 0, f.width, f.height)
+            && matches!(v.codec, 1 | 2)
+    }) && f.window.is_some()
+        && f.window.map(|w| w.value) == f.stream.map(|w| w.value)
+        && f.number > 1
+        && !f.full
+        && f.tiles.is_empty()
+        && f.copies.is_empty()
+}
+
 pub(crate) async fn send(
     conn: &quinn::Connection,
     f: &FrameUpdate,
@@ -166,7 +171,7 @@ pub(crate) async fn send(
     let start = tokio::time::Instant::now();
     let mut paced = Duration::ZERO;
     for i in 0..l.total() {
-        if i > 0 && i % 12 == 0 {
+        if i > 0 && i % 4 == 0 {
             let before = tokio::time::Instant::now();
             let at = start + span * i as u32 / l.total() as u32;
             if at > before {
@@ -176,15 +181,10 @@ pub(crate) async fn send(
                 tokio::task::yield_now().await;
             }
         }
-        // Leave room for Opus. If QUIC stops draining, finish on the reliable stream.
-        while conn.datagram_send_buffer_space() < 16 * 1024 + SIZE {
-            // Once committed, avoid doubling congestion by resending a
-            // partially delivered frame. Bound stalls if the path disappears.
-            let limit = if i == 0 { 8 } else { 250 };
-            if start.elapsed() > span + Duration::from_millis(limit) {
-                return None;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        // Cap queued video at about sixteen packets. Audio uses the reserved
+        // headroom, and the writer enforces one deadline across all waits.
+        while conn.datagram_send_buffer_space() < 64 * 1024 - 16 * SIZE {
+            tokio::time::sleep(Duration::from_micros(200)).await;
         }
         conn.send_datagram_wait(packets.packet(i).into())
             .await
@@ -294,12 +294,15 @@ struct Track {
     fenced: u64,
     deadline: Option<Instant>,
     waiting_key: bool,
+    retries: u8,
+    reliable: BTreeMap<u64, FrameUpdate>,
     pending: BTreeMap<u64, Partial>,
 }
 impl Track {
     fn advance(&mut self, number: u64) {
         self.last = number;
         self.pending.retain(|&n, _| n > number);
+        self.reliable.retain(|&n, _| n > number);
         if self.last >= self.fenced {
             self.deadline = None;
         }
@@ -325,8 +328,47 @@ impl Receiver {
         if let Some(track) = f.window.and_then(|id| self.tracks.get_mut(&id.value)) {
             if f.full || f.video.as_ref().is_some_and(|v| v.keyframe) {
                 track.waiting_key = false;
+                track.retries = 0;
             }
             track.advance(f.number);
+        }
+    }
+    // A reliable delta may overtake the datagrams referenced by its fence.
+    // A full refresh can always replace the pending dependency chain.
+    pub fn ordered(&mut self, f: FrameUpdate, now: Instant, rtt: Duration) -> Option<FrameUpdate> {
+        let id = f.window?.value;
+        let Some(t) = self.tracks.get_mut(&id) else {
+            return Some(f);
+        };
+        if f.number <= t.last {
+            return None;
+        }
+        if !f.full && !f.video.as_ref().is_some_and(|v| v.keyframe) {
+            if t.waiting_key {
+                if t.deadline.is_none() {
+                    self.requested(id, now);
+                }
+                return None;
+            }
+            if t.last != 0 && f.number > t.last.saturating_add(1) {
+                let number = f.number;
+                if t.reliable.len() < 2 {
+                    t.reliable.insert(number, f);
+                }
+                self.fence(id, number, now, rtt);
+                return None;
+            }
+        }
+        self.reliable(&f);
+        Some(f)
+    }
+    pub fn requested(&mut self, id: u64, now: Instant) {
+        if let Some(t) = self.tracks.get_mut(&id) {
+            t.waiting_key = true;
+            t.retries = 0;
+            t.deadline = Some(now + Duration::from_millis(300));
+            t.reliable.clear();
+            t.pending.retain(|&n, _| n > t.fenced);
         }
     }
     pub fn is_video(data: &[u8]) -> bool {
@@ -356,7 +398,9 @@ impl Receiver {
         if !(1..=MAX).contains(&l.len) || i >= l.total() {
             return;
         }
-        let payload = if i + 1 == l.data() {
+        let payload = if i >= l.data() {
+            l.len.min(BLOCK)
+        } else if i + 1 == l.data() {
             l.len - i * BLOCK
         } else {
             BLOCK
@@ -388,6 +432,10 @@ impl Receiver {
                 continue;
             }
             let next = track.last.saturating_add(1);
+            if let Some(frame) = track.reliable.remove(&next) {
+                track.advance(next);
+                return Some(frame);
+            }
             if let Some(frame) = track.pending.get_mut(&next).and_then(|p| p.frame.take()) {
                 track.advance(next);
                 self.delivered += 1;
@@ -399,8 +447,15 @@ impl Receiver {
     pub fn fence(&mut self, id: u64, number: u64, now: Instant, rtt: Duration) {
         if let Some(t) = self.tracks.get_mut(&id)
             && number > t.last
-            && !t.waiting_key
         {
+            if t.waiting_key {
+                if t.deadline.is_none() && number > t.fenced {
+                    t.retries = 0;
+                    t.deadline = Some(now + Duration::from_millis(300));
+                }
+                t.fenced = t.fenced.max(number);
+                return;
+            }
             t.fenced = t.fenced.max(number);
             t.deadline.get_or_insert(
                 now + (rtt / 2).clamp(Duration::from_millis(20), Duration::from_millis(50)),
@@ -413,7 +468,11 @@ impl Receiver {
     pub fn expire(&mut self, now: Instant) -> Option<u64> {
         for (&id, t) in &mut self.tracks {
             if t.deadline.is_some_and(|d| now >= d) {
-                t.deadline = None;
+                if t.waiting_key {
+                    t.retries += 1;
+                }
+                t.deadline = (t.retries < 3).then(|| now + Duration::from_millis(300 << t.retries));
+                t.reliable.clear();
                 t.waiting_key = true;
                 t.pending.retain(|&n, _| n > t.fenced);
                 self.resyncs += 1;
@@ -494,7 +553,7 @@ mod tests {
         assert!(r.deadline().is_none());
     }
     #[test]
-    fn whole_or_unrepairable_frame_requests_one_refresh() {
+    fn whole_or_unrepairable_frame_retries_until_refresh() {
         for partial in [false, true] {
             let mut r = rx();
             let now = Instant::now();
@@ -508,7 +567,8 @@ mod tests {
             }
             assert!(r.expire(now).is_none());
             assert_eq!(r.expire(now + Duration::from_millis(51)), Some(7));
-            assert!(r.expire(now + Duration::from_secs(1)).is_none());
+            assert!(r.expire(now + Duration::from_millis(250)).is_none());
+            assert_eq!(r.expire(now + Duration::from_millis(352)), Some(7));
             let f = frame(6, 91);
             for p in packets(&f, (8, 1)) {
                 r.push(&p)
@@ -519,7 +579,36 @@ mod tests {
                 ..frame(5, 30)
             });
             assert_eq!(r.pop_ready(), Some(f));
+            assert!(r.deadline().is_none());
         }
+    }
+    #[test]
+    fn refresh_retries_back_off_and_stop() {
+        let mut r = rx();
+        let start = Instant::now();
+        r.requested(7, start);
+        for ms in [300, 900, 2100] {
+            assert_eq!(r.deadline(), Some(start + Duration::from_millis(ms)));
+            assert_eq!(r.expire(start + Duration::from_millis(ms)), Some(7));
+        }
+        assert_eq!(r.deadline(), None);
+        assert_eq!(r.expire(start + Duration::from_secs(10)), None);
+    }
+    #[test]
+    fn compact_parity_and_ordered_fallback() {
+        let mut r = rx();
+        let two = frame(2, 47);
+        let three = frame(3, 600);
+        assert!(
+            r.ordered(three.clone(), Instant::now(), Duration::ZERO)
+                .is_none()
+        );
+        let parity = packets(&two, (8, 2)).pop().unwrap();
+        assert_eq!(parity.len(), HEADER + 47);
+        r.push(&parity);
+        assert_eq!(r.pop_ready(), Some(two));
+        assert_eq!(r.pop_ready(), Some(three));
+        assert!(r.deadline().is_none());
     }
     #[test]
     fn bounds_and_reliable_exceptions() {

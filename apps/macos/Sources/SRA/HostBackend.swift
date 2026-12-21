@@ -248,6 +248,7 @@ final class MacHostBackend {
     private var adoptedWindows: [CGWindowID: (app: InstalledApp, instance: UInt64)] = [:]
     private let windowCaptures = WindowCapturePool()
     private let videoCodec = VideoToolboxCodec()
+    var audioReady: @Sendable () -> Void = {}
     var frameReady: @Sendable () -> Void = {}
     private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date, bounds: CGRect)?
     private var inputWindow: AXUIElement?
@@ -621,7 +622,7 @@ final class MacHostBackend {
         for (id, target) in targets {
             guard let capture = audioStreams[id] else {
                 let excludedApps = shareableApplications.filter { !target.pids.contains($0.processID) }
-                let capture = AppAudioCapture(display: target.display, excludingApplications: excludedApps)
+                let capture = AppAudioCapture(display: target.display, excludingApplications: excludedApps, ready: audioReady)
                 audioStreams[id] = capture
                 audioTargetPIDs[id] = target.pids
                 Task { await capture.start() }

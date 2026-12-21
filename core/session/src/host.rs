@@ -124,6 +124,7 @@ pub struct Host {
     policies: Mutex<BTreeMap<DeviceId, PeerPolicy>>,
     active: Semaphore,
     frame_ready: tokio::sync::Notify,
+    audio_ready: tokio::sync::Notify,
     audio_allowed: tokio::sync::watch::Sender<bool>,
     pending: Semaphore,
     approvals: Arc<Semaphore>,
@@ -159,6 +160,7 @@ impl Host {
             policies: Mutex::default(),
             active: Semaphore::new(1),
             frame_ready: tokio::sync::Notify::new(),
+            audio_ready: tokio::sync::Notify::new(),
             audio_allowed: tokio::sync::watch::channel(true).0,
             pending: Semaphore::new(MAX_PENDING_HANDSHAKES),
             approvals: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
@@ -169,6 +171,10 @@ impl Host {
 
     /// A single active session polls all visible windows. Coalesce wakeups while
     /// the graphics channel is full, without queuing one task per captured frame.
+    pub fn notify_audio_ready(&self) {
+        self.audio_ready.notify_one();
+    }
+
     pub fn notify_frame_ready(&self) {
         self.frame_ready.notify_one();
     }
@@ -367,16 +373,20 @@ impl Host {
                     Body::FrameUpdate(frame) => frame.video.as_ref().map(|v| v.data.len()),
                     _ => None,
                 };
+                let window = match &frame.body {
+                    Body::FrameUpdate(f) => f.window.map(|id| id.value),
+                    _ => None,
+                };
                 let started = Instant::now();
                 // Keep the first picture and explicit resyncs responsive.
                 let span = video_bytes
                     .filter(|_| first.is_none() && frame.refreshed.is_none())
                     .map_or(Duration::ZERO, |bytes| {
-                        sender_feedback.lock().unwrap().control.span(
-                            bytes,
-                            started.duration_since(frame.queued_at),
-                            started,
-                        )
+                        sender_feedback
+                            .lock()
+                            .unwrap()
+                            .control(window.unwrap())
+                            .span(bytes, started.duration_since(frame.queued_at), started)
                     });
                 let mut transfer = None;
                 if datagrams
@@ -385,15 +395,34 @@ impl Host {
                     && f.video.as_ref().is_some_and(|v| !v.keyframe)
                 {
                     let profile = sender_feedback.lock().unwrap().fec.profile();
-                    if let Some(sent) =
-                        crate::video_datagram::send(connection, f, profile, span).await
-                    {
+                    if crate::video_datagram::eligible(f) {
+                        // Never retransmit a partially sent delta on the graphics stream.
+                        // The fence also covers a completely abandoned frame.
+                        let budget =
+                            Duration::from_millis(32).saturating_sub(frame.queued_at.elapsed());
+                        let sent = if budget.is_zero() {
+                            None
+                        } else {
+                            tokio::time::timeout(
+                                budget,
+                                crate::video_datagram::send(connection, f, profile, span),
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                        };
                         graphics_tx
                             .send(Body::VideoFence(sra_protocol::VideoFence {
                                 window: f.window,
                                 number: f.number,
                             }))
                             .await?;
+                        let Some(sent) = sent else {
+                            let mut feedback = sender_feedback.lock().unwrap();
+                            feedback.stats.expired_frames += 1;
+                            feedback.peak_wait = feedback.peak_wait.max(frame.queued_at.elapsed());
+                            continue;
+                        };
                         let mut feedback = sender_feedback.lock().unwrap();
                         feedback.stats.datagram_frames += 1;
                         feedback.stats.video_shards += sent.shards;
@@ -505,10 +534,12 @@ impl Host {
         #[cfg(not(unix))]
         let drive = std::future::pending::<()>();
         let result = tokio::select! {
+            // Recheck ready Opus, input and control work before each video burst.
+            biased;
+            error = connection.closed() => Err(error.into()),
             _ = drive => unreachable!(),
             result = runtime.run(connection, &mut channels.control, &mut channels.input, &mut channels.clipboard, &mut channels.file) => result,
             result = graphics => result,
-            error = connection.closed() => Err(error.into()),
         };
         // Publish disconnect before synchronous platform teardown can stall the UI.
         status(peer, false);
@@ -706,12 +737,36 @@ struct Runtime<'a> {
 struct VideoFeedback {
     fec: crate::video_datagram::AdaptiveFec,
     datagrams: bool,
-    control: crate::video_quality::VideoControl,
+    controls: BTreeMap<u64, crate::video_quality::VideoControl>,
+    next_due: BTreeMap<u64, Instant>,
     stats: sra_platform_api::VideoSendStats,
     peak_wait: Duration,
 }
 
 impl VideoFeedback {
+    fn control(&mut self, id: u64) -> &mut crate::video_quality::VideoControl {
+        self.controls.entry(id).or_default()
+    }
+    fn bitrate(&self, id: u64, network: u8) -> u8 {
+        let limit = self
+            .controls
+            .get(&id)
+            .map_or(network, |c| network.min(c.bitrate_limit()));
+        if !self.datagrams {
+            return limit;
+        }
+        let (k, p) = self.fec.profile();
+        (usize::from(limit) * k / (k + p)).max(10) as u8
+    }
+    fn schedule(&mut self, id: u64, now: Instant) {
+        let interval = self.control(id).interval();
+        self.next_due.insert(id, now + interval);
+    }
+    fn remove(&mut self, id: u64) {
+        self.controls.remove(&id);
+        self.next_due.remove(&id);
+    }
+
     fn record(&mut self, bytes: usize, queue: Duration, write: Duration) {
         self.peak_wait = self.peak_wait.max(queue).max(write);
         self.stats.frames += 1;
@@ -738,7 +793,7 @@ struct CaptureWork {
 
 impl CaptureWork {
     fn capture(
-        mut self,
+        self,
         platform: &dyn HostPlatform,
         video: Option<&dyn VideoEncoder>,
         compression: Compression,
@@ -751,6 +806,16 @@ impl CaptureWork {
             video.is_some(),
             self.bitrate_percent,
         );
+        self.encode_update(update, media_us, read_start, video, compression)
+    }
+    fn encode_update(
+        mut self,
+        update: Result<CaptureUpdate>,
+        media_us: u64,
+        read_start: Instant,
+        video: Option<&dyn VideoEncoder>,
+        compression: Compression,
+    ) -> Captured {
         let read_us = read_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
         let result = update.and_then(|update| match update {
             CaptureUpdate::Frame(image) => {
@@ -798,6 +863,13 @@ impl CaptureWork {
 
 type Captured = (CaptureWork, Result<Option<sra_protocol::FrameUpdate>>);
 
+async fn input_allowed(platform: &dyn HostPlatform) -> bool {
+    match platform.begin_input_permission() {
+        Some(reply) => reply.await.unwrap_or(false),
+        None => platform.remote_input_allowed(),
+    }
+}
+
 struct CaptureJob {
     window: u64,
     disposition: CaptureDisposition,
@@ -813,6 +885,9 @@ enum CaptureDisposition {
 
 impl Drop for Runtime<'_> {
     fn drop(&mut self) {
+        if let Some(job) = &self.capture_job {
+            job.task.abort();
+        }
         *self.audio_live.lock().unwrap_or_else(|e| e.into_inner()) = false;
         if self.audio_enabled {
             let _ = self.host.platform.audio_blocks(&self.peer, &[]);
@@ -865,25 +940,23 @@ impl Runtime<'_> {
         clipboard: &mut sra_transport::Stream,
         file: &mut sra_transport::Stream,
     ) -> Result<()> {
-        let mut ticks = tokio::time::interval(Duration::from_millis(100));
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut maintenance = Instant::now();
+        let mut active_until = maintenance + Duration::from_secs(1);
         let mut audio_setting = self.host.audio_allowed.subscribe();
         let mut audio_allowed = *audio_setting.borrow_and_update();
         let mut audio_job: Option<tokio::task::JoinHandle<_>> = None;
         let mut capturing_audio = false;
-        let mut audio_ticks = tokio::time::interval(Duration::from_millis(10));
-        audio_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_audio = Instant::now();
         let mut app_ticks = tokio::time::interval(Duration::from_secs(1));
         app_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_capture = Instant::now();
         let mut earliest_capture = next_capture;
         let mut frame_limit = next_capture;
-        let mut frame_interval = if self.video_encoder.is_some() {
-            self.feedback.lock().unwrap().control.interval()
+        let frame_interval = if self.video_encoder.is_some() {
+            crate::video_quality::VideoControl::default().interval()
         } else {
             Duration::ZERO
         };
-        let mut bitrate_limit = 100;
         let mut round_started = next_capture;
         let mut cadence = CaptureCadence::default();
         let mut round_changed = false;
@@ -930,7 +1003,7 @@ impl Runtime<'_> {
                     {
                         continue;
                     }
-                    let allowed = self.input_cap && self.host.platform.remote_input_allowed();
+                    let allowed = self.input_cap && input_allowed(self.host.platform.as_ref()).await;
                     let local = allowed && self.host.platform.local_input_active();
                     self.set_local_input_pause(local, &policy, &mut control.tx).await?;
                     if local {
@@ -954,11 +1027,16 @@ impl Runtime<'_> {
                     if allowed
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
-                        match self.host.platform.inject_for_peer(&event, &self.peer) {
+                        let injection=match self.host.platform.begin_input(&event,&self.peer){
+                            Some(reply)=>reply.await,
+                            None=>self.host.platform.inject_for_peer(&event,&self.peer)
+                        };
+                        match injection {
                             Ok(()) => {
                                 self.record_input(&event);
+                                active_until=Instant::now()+Duration::from_secs(1);
                                 if !matches!(&event.event, Some(input_event::Event::Pointer(p)) if p.buttons == 0) {
-                                    self.feedback.lock().unwrap().control.input(Instant::now());
+                                    self.feedback.lock().unwrap().control(event.window.unwrap().value).input(Instant::now());
                                 }
                                 next_capture = next_capture.min((Instant::now() + INPUT_REPAINT_DELAY).max(earliest_capture));
                                 input_during_capture |= self.capture_job.is_some();
@@ -997,13 +1075,15 @@ impl Runtime<'_> {
                 }
                 _ = audio_setting.changed() => {
                     audio_allowed = *audio_setting.borrow_and_update();
+                    if audio_allowed{next_audio=Instant::now();}
                     if !audio_allowed {
                         self.pause_audio();
                         audio_job = None;
                         capturing_audio = false;
                     }
                 }
-                _ = audio_ticks.tick(), if self.audio_enabled && audio_allowed && audio_job.is_none() => {
+                _ = async{tokio::select!{ _ = self.host.audio_ready.notified()=>{},_ = tokio::time::sleep_until(next_audio.into())=>{} }}, if self.audio_enabled && audio_allowed && audio_job.is_none() => {
+                    next_audio=Instant::now()+Duration::from_millis(250);
                     let targets = self.audio_targets()?;
                     if targets.is_empty() && !capturing_audio { continue; }
                     capturing_audio = !targets.is_empty();
@@ -1012,12 +1092,14 @@ impl Runtime<'_> {
                     let peer = self.peer;
                     // A native permission/stream refresh may need the main thread.
                     // Keep at most one pull outstanding, independent of graphics.
-                    audio_job = Some(tokio::task::spawn_blocking(move || {
-                        let windows: Vec<_> = targets.iter().map(|&(id, _)| id).collect();
+                    let windows: Vec<_> = targets.iter().map(|&(id, _)| id).collect();
+                    audio_job=Some(if let Some(reply)=platform.begin_audio(&peer,&windows){
+                        tokio::spawn(async move{reply.await.ok().map(|blocks|(targets,blocks))})
+                    }else{tokio::task::spawn_blocking(move || {
                         let active = live.lock().unwrap();
                         if !*active { return None; }
                         platform.audio_blocks(&peer, &windows).ok().map(|blocks| (targets, blocks))
-                    }));
+                    })});
                 }
                 pulled = async { audio_job.as_mut().unwrap().await }, if audio_job.is_some() => {
                     audio_job = None;
@@ -1043,6 +1125,15 @@ impl Runtime<'_> {
                 {
                     round_started = Instant::now();
                     capture_order = self.capture_order().into();
+                    if self.video_encoder.is_some(){
+                        let feedback=self.feedback.lock().unwrap();
+                        capture_order.retain(|id|self.capture_refresh.contains(id)||feedback.next_due.get(id).is_none_or(|due|*due<=round_started));
+                        if capture_order.is_empty(){
+                            frame_limit=self.encoders.keys().filter(|id|!self.paused.contains(id)).filter_map(|id|feedback.next_due.get(id)).copied().min().unwrap_or(round_started+frame_interval);
+                            next_capture=frame_limit;
+                            continue;
+                        }
+                    }
                     waiting_for_slot = (frames.capacity() == 0).then(Instant::now);
                 }
                 slot = frames.clone().reserve_owned(), if self.capture_job.is_none() && !capture_order.is_empty() => {
@@ -1053,7 +1144,7 @@ impl Runtime<'_> {
                                 blocked = blocked.max(start.elapsed());
                             }
                             let mut work = self.capture_work(window, slot);
-                            work.bitrate_percent = rate.percent().min(bitrate_limit);
+                            work.bitrate_percent = self.feedback.lock().unwrap().bitrate(window,rate.percent());
                             self.start_capture(work);
                             break;
                         }
@@ -1062,7 +1153,11 @@ impl Runtime<'_> {
                 captured = async { (&mut self.capture_job.as_mut().unwrap().task).await }, if self.capture_job.is_some() => {
                     let captured = captured?.context("graphics worker stopped")?;
                     let job = self.capture_job.take().unwrap();
+                    if self.video_encoder.is_some() && matches!(&captured.1,Ok(Some(_))){
+                        self.feedback.lock().unwrap().schedule(job.window,round_started);
+                    }
                     round_changed |= !matches!(&captured.1, Ok(None));
+                    if round_changed{active_until=Instant::now()+Duration::from_secs(1);}
                     self.finish_capture(captured, job.disposition);
                     self.reset_retired_video();
                     let now = Instant::now();
@@ -1083,7 +1178,9 @@ impl Runtime<'_> {
                     let windows = snapshot.context("window worker stopped")?.context(WindowSnapshotFailed)?;
                     self.apply_windows(windows, &self.policy()?, &mut control.tx).await?;
                 }
-                _ = ticks.tick() => {
+                _ = tokio::time::sleep_until(maintenance.into()) => {
+                    let period=if Instant::now()<active_until || !self.pointer_buttons.is_empty() || self.local_input_paused {100}else{500};
+                    maintenance=Instant::now()+Duration::from_millis(period);
                     if self.video_encoder.is_some() && last_sample.elapsed() >= Duration::from_millis(500) {
                         let path = connection.stats().path;
                         connection.set_send_window(interactive_send_window(path.cwnd));
@@ -1098,29 +1195,26 @@ impl Runtime<'_> {
                         rate.sample(path, pressure);
                         last_sample = Instant::now();
                         feedback.fec.sample(path.sent_packets,path.lost_packets);
-                        feedback.control.sample(last_sample, pressure, rate.percent() < previous_rate);
-                        frame_interval = feedback.control.interval();
-                        bitrate_limit = feedback.control.bitrate_limit();
-                        if feedback.datagrams {
-                            let (k,p)=feedback.fec.profile();
-                            bitrate_limit = (usize::from(bitrate_limit.min(rate.percent())) * k / (k + p)).max(10) as u8;
+                        for control in feedback.controls.values_mut(){
+                            control.sample(last_sample,Duration::ZERO,rate.percent()<previous_rate);
                         }
                         if report_start.elapsed() >= Duration::from_secs(5) {
                             let mut stats = std::mem::take(&mut feedback.stats);
-                            stats.target_fps = feedback.control.fps();
-                            stats.interactive = feedback.control.interactive(last_sample);
+                            stats.target_fps = feedback.controls.values().map(|c|c.fps()).min().unwrap_or(60);
+                            stats.interactive = feedback.controls.values().any(|c|c.interactive(last_sample));
+                            stats.bitrate_percent=feedback.controls.keys().map(|&id|feedback.bitrate(id,rate.percent())).min().unwrap_or(rate.percent());
                             drop(feedback);
                             stats.duration_ms = report_start.elapsed().as_millis() as u64;
                             stats.sent_packets = path.sent_packets.saturating_sub(report_path.sent_packets);
                             stats.lost_packets = path.lost_packets.saturating_sub(report_path.lost_packets);
-                            stats.bitrate_percent = rate.percent().min(bitrate_limit);
+
                             report_path = path;
                             report_start = last_sample;
-                            if stats.frames != 0 { self.host.platform.video_send_stats(&stats); }
+                            if stats.frames != 0 || stats.expired_frames!=0 { self.host.platform.video_send_stats(&stats); }
                         }
                     }
                     let policy = self.policy()?;
-                    let allowed = self.input_cap && self.host.platform.remote_input_allowed();
+                    let allowed = self.input_cap && input_allowed(self.host.platform.as_ref()).await;
                     let local = allowed && self.host.platform.local_input_active();
                     if local {
                         self.interrupt_for_local_input();
@@ -1295,7 +1389,10 @@ impl Runtime<'_> {
                     })
                 {
                     let mut feedback = self.feedback.lock().unwrap();
-                    if feedback.control.observe(&q, Instant::now()) {
+                    if feedback
+                        .control(q.window.unwrap().value)
+                        .observe(&q, Instant::now())
+                    {
                         let stats = &mut feedback.stats;
                         stats.quality_reports += 1;
                         stats.client_late += u64::from(q.late);
@@ -1309,6 +1406,9 @@ impl Runtime<'_> {
                     self.pause_audio();
                 }
                 self.audio_enabled = request.enabled;
+                if request.enabled {
+                    self.host.notify_audio_ready();
+                }
             }
             Body::AppList(request) if !request.response => {
                 self.host.send_catalog(self.peer, tx, true).await?;
@@ -1413,7 +1513,7 @@ impl Runtime<'_> {
                 };
                 if !policy.apps.allows(&launched.app.value)
                     || (!policy.allow_existing_windows && !launched.new_instance)
-                    || !self.host.platform.remote_input_allowed()
+                    || !input_allowed(self.host.platform.as_ref()).await
                 {
                     return reject(
                         tx,
@@ -1429,7 +1529,7 @@ impl Runtime<'_> {
                         .windows
                         .get(&window.value)
                         .is_some_and(|window| self.visible(window, &policy))
-                    && self.host.platform.remote_input_allowed()
+                    && input_allowed(self.host.platform.as_ref()).await
                 {
                     self.host.platform.focus(window.value)?;
                 }
@@ -1511,7 +1611,7 @@ impl Runtime<'_> {
             return Ok(());
         };
         let mut bounds = entry.window.bounds;
-        let allowed = self.input_cap && self.host.platform.remote_input_allowed();
+        let allowed = self.input_cap && input_allowed(self.host.platform.as_ref()).await;
         let local = allowed && self.host.platform.local_input_active();
         self.set_local_input_pause(local, policy, tx).await?;
         if allowed
@@ -1861,13 +1961,39 @@ impl Runtime<'_> {
         let platform = self.host.platform.clone();
         let video = self.video_encoder.clone();
         let compression = self.compression;
+        let read_start = Instant::now();
+        let media_us = crate::media::now_us();
+        let task = if let Some(reply) =
+            platform.begin_capture(window, work.refresh, video.is_some(), work.bitrate_percent)
+        {
+            tokio::spawn(async move {
+                let update = reply.await;
+                tokio::task::spawn_blocking(move || {
+                    let active = live.lock().unwrap();
+                    active.then(|| {
+                        work.encode_update(
+                            update,
+                            media_us,
+                            read_start,
+                            video.as_deref(),
+                            compression,
+                        )
+                    })
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let live = live.lock().unwrap();
+                live.then(|| work.capture(platform.as_ref(), video.as_deref(), compression))
+            })
+        };
         self.capture_job = Some(CaptureJob {
             window,
             disposition: CaptureDisposition::Commit,
-            task: tokio::task::spawn_blocking(move || {
-                let live = live.lock().unwrap();
-                live.then(|| work.capture(platform.as_ref(), video.as_deref(), compression))
-            }),
+            task,
         });
     }
 
@@ -1933,6 +2059,7 @@ impl Runtime<'_> {
     }
 
     fn resync_capture(&mut self, window: u64) {
+        self.host.notify_frame_ready();
         if let Some(encoder) = self.encoders.get_mut(&window) {
             encoder.resync();
             self.capture_refresh.insert(window);
@@ -1946,6 +2073,7 @@ impl Runtime<'_> {
     }
 
     fn remove_capture(&mut self, window: u64) {
+        self.feedback.lock().unwrap().remove(window);
         if self.encoders.remove(&window).is_some() {
             self.host.platform.stop_capture(window);
         }
@@ -2202,6 +2330,34 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[test]
+    fn slow_window_does_not_lower_its_neighbors_budget() {
+        let mut feedback = VideoFeedback::default();
+        let now = Instant::now();
+        for _ in 0..4 {
+            assert!(feedback.control(11).observe(
+                &sra_protocol::VideoQuality {
+                    duration_ms: 500,
+                    received: 30,
+                    submitted: 3,
+                    ..Default::default()
+                },
+                now
+            ));
+            feedback.control(11).sample(now, Duration::ZERO, false);
+            feedback.control(12).sample(now, Duration::ZERO, false);
+        }
+        feedback.schedule(11, now);
+        feedback.schedule(12, now);
+        assert_eq!(feedback.control(11).fps(), 24);
+        assert_eq!(feedback.control(12).fps(), 60);
+        assert_eq!(feedback.bitrate(11, 100), 60);
+        assert_eq!(feedback.bitrate(12, 100), 100);
+        assert!(feedback.next_due[&11] > feedback.next_due[&12]);
+        feedback.remove(11);
+        assert_eq!(feedback.bitrate(11, 100), 100);
+    }
 
     #[test]
     fn video_feedback_tracks_writes_even_without_a_waiting_capture() {

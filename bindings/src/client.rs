@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sra_graphics::{Decoder, FrameStatus, VideoDecoder};
@@ -467,11 +467,30 @@ impl Node {
                 .negotiated
                 .capabilities
                 .contains(&(Capability::Audio as i32));
+        // One QUIC reader, independent bounded queues. A slow video decoder
+        // cannot hold audio behind a burst of video shards in the application.
+        let (audio_tx, mut audio_rx) = mpsc::channel(96);
+        let (video_tx, mut video_packets) = mpsc::channel(1024);
+        if audio_cap || dg {
+            tokio::spawn(async move {
+                loop {
+                    let packet = tokio::select! {
+                        _=video_tx.closed()=>break,
+                        result=audio.receive_media()=>match result{Ok(packet)=>packet,Err(_)=>break}
+                    };
+                    let data = packet.as_ref();
+                    if dg && sra_session::video_datagram::Receiver::is_video(data) {
+                        let _ = video_tx.try_send(packet);
+                    } else if audio_cap && let Some(block) = sra_protocol::decode_audio(data) {
+                        let _ = audio_tx.try_send(block);
+                    }
+                }
+            });
+        }
         let mut audio_enabled = false;
         let mut window_instances = BTreeMap::new();
         let mut media = sra_session::media::Receiver::default();
-        let mut audio_timer = tokio::time::interval(Duration::from_millis(4));
-        audio_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         let mut report_at = Instant::now();
         let mut files_allowed = false;
         let rtt = client.rtt_sampler();
@@ -501,9 +520,38 @@ impl Node {
                 if commands.disconnect.has_changed().unwrap_or(true) {
                     return Ok(());
                 }
+                // Drain ready audio before decoding another video frame.
+                if audio_cap {
+                    for _ in 0..32 {
+                        let Ok(block) = audio_rx.try_recv() else {
+                            break;
+                        };
+                        if audio_enabled
+                            && window_instances
+                                .values()
+                                .any(|value| *value == block.instance.unwrap().value)
+                        {
+                            media.push(block, std::time::Instant::now());
+                        }
+                    }
+                    if audio_enabled && media.pending() {
+                        media.drain(std::time::Instant::now(), |id, pts, pcm| {
+                            crate::with_media_time(pts, || self.callbacks.audio(id, pcm))
+                        });
+                    }
+                }
+                if audio_enabled
+                    && report_at.elapsed() >= Duration::from_secs(5)
+                    && media.stats.received > 0
+                {
+                    self.callbacks
+                        .event("audio_flow", json!(std::mem::take(&mut media.stats)));
+                    report_at = Instant::now();
+                }
+                let audio_deadline = media.deadline();
                 if dg && let Some(frame) = video_rx.pop_ready() {
                     if let Some(decoder) = windows.windows.get_mut(&frame.window.unwrap().value) {
-                        self.frame(frame, decoder, &mut control.tx, rtt_us())
+                        self.frame(frame, decoder, &mut control.tx, rtt_us(), &mut video_rx)
                             .await?;
                     }
                     continue;
@@ -542,7 +590,7 @@ impl Node {
                                         if let Some(number) = early_fences.remove(&id.value) {
                                             video_rx.fence(id.value, number, std::time::Instant::now(), rtt());
                                         }
-                                        self.frame(frame, decoder, &mut control.tx, rtt_us()).await?;
+                                        self.frame(frame, decoder, &mut control.tx, rtt_us(), &mut video_rx).await?;
                                     }
                                 }
                             }
@@ -583,7 +631,7 @@ impl Node {
                                     pending.take(id.value);
                                     early_fences.remove(&id.value);
                                     video_rx.remove(id.value);
-                                    if windows.windows.contains_key(&id.value){video_rx.open(id.value);}
+                                    if windows.windows.contains_key(&id.value){video_rx.open(id.value);video_rx.requested(id.value,std::time::Instant::now());}
                                     if let Some(video) = &self.video_decoder {
                                         video.reset(id.value);
                                     }
@@ -595,8 +643,9 @@ impl Node {
                         };
                         let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
                         if let Some(decoder) = windows.windows.get_mut(&id) {
-                            video_rx.reliable(&frame);
-                            self.frame(frame, decoder, &mut control.tx, rtt_us()).await?;
+                            if let Some(frame)=video_rx.ordered(frame,std::time::Instant::now(),rtt()){
+                                self.frame(frame, decoder, &mut control.tx, rtt_us(), &mut video_rx).await?;
+                            }
                         } else {
                             pending.insert(id, frame);
                         }
@@ -625,6 +674,7 @@ impl Node {
                             Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
                             Command::Resync { window } => {
                                 if windows.windows.contains_key(&window) {
+                                    video_rx.requested(window,std::time::Instant::now());
                                     if let Some(video) = &self.video_decoder {
                                         video.reset(window);
                                     }
@@ -691,7 +741,7 @@ impl Node {
                             Command::Audio { enabled } => {
                                 if audio_cap {
                                     audio_enabled = enabled;
-                                    if !enabled { media = Default::default(); }
+                                    if !enabled { media = Default::default(); while audio_rx.try_recv().is_ok(){} }
                                     control.send(Body::AudioSubscription(AudioSubscription { enabled })).await?;
                                 }
                             }
@@ -726,26 +776,16 @@ impl Node {
                             Command::Disconnect => return Ok(()),
                         }
                     }
-                    _ = audio_timer.tick(), if audio_enabled && media.pending() => {
-                        media.drain(std::time::Instant::now(), |id, pts, pcm| {
-                            crate::with_media_time(pts, || self.callbacks.audio(id, pcm));
-                        });
-                        if report_at.elapsed() >= Duration::from_secs(5) {
-                            self.callbacks.event("audio_flow", json!(std::mem::take(&mut media.stats)));
-                            report_at = Instant::now();
+                    _ = async {tokio::time::sleep_until(audio_deadline.unwrap().into()).await}, if audio_enabled && audio_deadline.is_some()=>{}
+                    block=audio_rx.recv(), if audio_cap=>{
+                        let block=block.context("media receiver closed")?;
+                        if audio_enabled && window_instances.values().any(|value|*value==block.instance.unwrap().value){
+                            media.push(block,std::time::Instant::now());
                         }
                     }
-                    packet = audio.receive_media(), if audio_cap||dg => {
-                        let packet=packet?;
-                        let data=packet.as_ref();
-                        if dg && sra_session::video_datagram::Receiver::is_video(data){
-                            video_rx.push(data);
-                        }else if audio_cap&&audio_enabled&&let Some(block)=sra_protocol::decode_audio(data){
-                            let instance = block.instance.unwrap().value;
-                            if window_instances.values().any(|value| *value == instance) {
-                                media.push(block, std::time::Instant::now());
-                            }
-                        }
+                    packet=video_packets.recv(), if dg=>{
+                        let packet=packet.context("media receiver closed")?;
+                        video_rx.push(packet.as_ref());
                     }
                 }
             }
@@ -868,6 +908,7 @@ impl Node {
         decoder: &mut Decoder,
         control: &mut sra_transport::Sender,
         rtt_us: u32,
+        video_rx: &mut sra_session::video_datagram::Receiver,
     ) -> Result<()> {
         #[cfg(unix)]
         if frame.video.is_some() {
@@ -908,6 +949,7 @@ impl Node {
                 }
                 FrameStatus::Stale => {}
                 FrameStatus::Resync => {
+                    video_rx.requested(window_id, std::time::Instant::now());
                     if let Some(video) = &self.video_decoder {
                         video.reset(window_id);
                     }
@@ -941,6 +983,7 @@ impl Node {
             }
             FrameStatus::Stale => {}
             FrameStatus::Resync => {
+                video_rx.requested(window_id, std::time::Instant::now());
                 if let Some(video) = &self.video_decoder {
                     video.reset(window_id);
                 }
