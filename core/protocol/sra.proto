@@ -124,6 +124,17 @@ message Scroll { double dx = 1; double dy = 2; }
 message CursorUpdate { WindowId window = 1; string shape = 2; }
 message ClipboardSync { string mime = 1; bytes data = 2; }
 message ClipboardPermission { bool allowed = 1; }
+// One active window over a short interval. Submitted means queued to the
+// display renderer, not a claim that the panel presented this many frames.
+message VideoQuality {
+  WindowId window = 1;
+  uint32 duration_ms = 2;
+  uint32 received = 3;
+  uint32 submitted = 4;
+  uint32 late = 5;
+  uint32 backlogged = 6;
+  uint32 queue_p90_us = 7;
+}
 message AudioSubscription { bool enabled = 1; }
 message AudioBlock {
   AppInstanceId instance = 1;
@@ -195,6 +206,7 @@ message Envelope {
     Stream stream_attach = 42;
     Stream stream_detach = 43;
     Stream stream_resync = 44;
+    VideoQuality video_quality = 45;
     InputEvent input_event = 50;
     CursorUpdate cursor_update = 51;
     ClipboardSync clipboard_sync = 52;

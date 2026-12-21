@@ -238,14 +238,34 @@ impl Sender {
     }
 
     pub async fn send(&mut self, body: Body) -> Result<()> {
+        self.send_paced(body, Duration::ZERO).await.map(|_| ())
+    }
+
+    /// Keep one framed message and sequence number across writes. Use absolute
+    /// deadlines so QUIC blocking time replaces, rather than adds to, a gap.
+    pub async fn send_paced(&mut self, body: Body, span: Duration) -> Result<Duration> {
         let envelope = Envelope {
             sequence: self.sequence.advance()?,
             body: Some(body),
         };
-        self.stream
-            .write_all(&sra_protocol::encode(&envelope)?)
-            .await?;
-        Ok(())
+        let bytes = sra_protocol::encode(&envelope)?;
+        if span.is_zero() || bytes.len() < 16 * 1024 {
+            self.stream.write_all(&bytes).await?;
+            return Ok(Duration::ZERO);
+        }
+        let batches = bytes.len().div_ceil(16 * 1024).clamp(2, 4);
+        let start = tokio::time::Instant::now();
+        let mut slept = Duration::ZERO;
+        for (i, chunk) in bytes.chunks(bytes.len().div_ceil(batches)).enumerate() {
+            let target = start + span * (i as u32) / (batches as u32 - 1);
+            let now = tokio::time::Instant::now();
+            if target > now {
+                tokio::time::sleep_until(target).await;
+                slept += now.elapsed();
+            }
+            self.stream.write_all(chunk).await?;
+        }
+        Ok(slept)
     }
 }
 

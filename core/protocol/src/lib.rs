@@ -16,7 +16,7 @@ impl InputEvent {
         )
     }
 }
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_MESSAGE: usize = 48 * 1024 * 1024;
 pub const AUDIO_PCM_BYTES: usize = 960;
 pub const MAX_AUDIO_DATAGRAM: usize = 160;

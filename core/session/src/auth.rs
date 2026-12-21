@@ -207,7 +207,7 @@ fn check_version(peer: &DevicePair) -> Result<()> {
 
 #[test]
 fn rejects_legacy_hello_before_trust() {
-    for version in [0, 1, sra_protocol::VERSION + 1] {
+    for version in [0, 1, 2, sra_protocol::VERSION + 1] {
         let hello = DevicePair {
             protocol_version: version,
             ..Default::default()

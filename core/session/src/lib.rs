@@ -6,6 +6,7 @@ mod files;
 mod host;
 pub mod media;
 mod trust;
+mod video_quality;
 
 use std::future::Future;
 use std::net::SocketAddr;

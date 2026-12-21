@@ -55,11 +55,35 @@ final class MediaClock: @unchecked Sendable {
     private var timeline = PlayoutTimeline()
     private var videoDeadlines: [UInt64: UInt64] = [:]
     private var lateVideo = 0
+    private var lastInput: [UInt64: UInt64] = [:]
+
+    func interact(window: UInt64, at now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        lock.withLock {
+            if lastInput.count >= 128 && lastInput[window] == nil { lastInput.removeAll() }
+            lastInput[window] = now
+        }
+    }
+
+    // Only accelerate the window being manipulated. The shared audio timeline
+    // and other video windows continue without underruns or pitch changes.
+    private func videoTarget(_ target: UInt64, window: UInt64, arrival: UInt64) -> UInt64 {
+        guard let input = lastInput[window] else { return target }
+        let elapsed = arrival - min(arrival, input)
+        if elapsed >= 950_000_000 {
+            lastInput[window] = nil
+            return target
+        }
+        let fast = min(target, arrival + 4_000_000)
+        guard elapsed > 350_000_000 else { return fast }
+        let t = Double(elapsed - 350_000_000) / 600_000_000
+        return fast + UInt64(Double(target - fast) * t * t * (3 - 2 * t))
+    }
 
     func reset() {
         lock.withLock {
             timeline = PlayoutTimeline()
             videoDeadlines.removeAll()
+            lastInput.removeAll()
             lateVideo = 0
         }
     }
@@ -72,7 +96,9 @@ final class MediaClock: @unchecked Sendable {
             if videoDeadlines.count >= 128 && videoDeadlines[video] == nil {
                 videoDeadlines.removeAll()
             }
-            let next = max(target, (videoDeadlines[video] ?? 0) + 1_000)
+            let adjusted = videoTarget(target, window: video, arrival: arrivalNs)
+            // Never reorder an already scheduled reference chain on mode change.
+            let next = max(adjusted, (videoDeadlines[video] ?? 0) + 1_000)
             videoDeadlines[video] = next
             return next
         }

@@ -1146,6 +1146,59 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
     );
     assert_eq!(decoder.image().unwrap(), last_video_image.as_ref().unwrap());
 
+    // Feed real control messages while the graphics writer sends large frames.
+    // Keep checking reference continuity even while the host lowers its rate.
+    let report = sra_protocol::VideoQuality {
+        window: Some(WindowId { value: window }),
+        duration_ms: 500,
+        received: 24,
+        submitted: 10,
+        late: 12,
+        backlogged: 9,
+        queue_p90_us: 70000,
+    };
+    let mut phase = 0;
+    let mut last_report = None;
+    let stats = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(stats) = platform.latest_video_stats() {
+                break Ok::<_, anyhow::Error>(stats);
+            }
+            if last_report
+                .is_none_or(|t: std::time::Instant| t.elapsed() >= Duration::from_millis(480))
+            {
+                client
+                    .channels
+                    .control
+                    .tx
+                    .send(Body::VideoQuality(report))
+                    .await?;
+                last_report = Some(std::time::Instant::now());
+            }
+            phase += 1;
+            let image = make_video(phase)?;
+            platform.set_image(window, image);
+            host.notify_frame_ready();
+            let Body::FrameUpdate(v) = client.channels.graphics.rx.receive().await? else {
+                panic!("expected frame")
+            };
+            assert_eq!(
+                decoder.apply_with_video(window, &v, Some(codec.as_ref()))?,
+                FrameStatus::Applied
+            );
+        }
+    })
+    .await??;
+    eprintln!(
+        "SRA_QOS fps={} reports={} paced={} frames={}",
+        stats.target_fps, stats.quality_reports, stats.paced_frames, stats.frames
+    );
+    assert!(stats.quality_reports >= 4);
+    assert_eq!(stats.target_fps, 24);
+    assert!(stats.bitrate_percent <= 60);
+    assert!(stats.paced_frames > 0 && stats.pacing_us > 0);
+    assert_eq!(stats.client_skipped, stats.quality_reports * 14);
+
     client.close();
     accept.abort();
     Ok(())

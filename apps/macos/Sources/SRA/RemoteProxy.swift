@@ -5,7 +5,7 @@ import CryptoKit
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
         case open, close, frame, videoFrame, resync, launching, stopLaunching, quitApp, syncClipboard, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
-        case frameFlow, interrupted, retryConnection, frameFailed, retryFrame, latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
+        case videoQuality, frameFlow, interrupted, retryConnection, frameFailed, retryFrame, latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
     }
     let kind: Kind
     let id: UInt64
@@ -33,6 +33,7 @@ struct ProxyMessage: Codable {
     var appName: String?
     var animateEntry: Bool?
     var flow: FrameFlow?
+    var quality: VideoQualityReport?
 }
 
 final class ProxyChannel: @unchecked Sendable {
@@ -459,8 +460,13 @@ enum RemoteProxyHelper {
                 let deadline = message.deadlineNs ?? arrival
                 let lateUs = UInt32(clamping: (now - min(now, deadline)) / 1_000)
                 let behind = ProxyChannel.shouldCatchUp(queuedUs: lateUs, hasNewer: hasNewer)
+                let busy = window.videoRendererBusy
                 let submitted = window.displayVideo(packet, width: w, height: h, codec: codec,
                                                     keyframe: message.keyframe == true, decodeOnly: behind, deadlineNs: deadline)
+                if let quality = window.qualityMeter.sample(arrival: arrival, now: DispatchTime.now().uptimeNanoseconds,
+                                                            deadline: deadline, presented: submitted, rendererBusy: busy) {
+                    channel.send(.init(kind: .videoQuality, id: message.id, quality: quality))
+                }
                 if let report = window.videoMeter.sample(arrival: arrival, now: now, submitted: submitted,
                                                          latency: window.stageLatency) {
                     window.reportFlow?(report)

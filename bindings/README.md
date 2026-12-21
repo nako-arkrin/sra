@@ -42,7 +42,15 @@ The client receives `{"StreamResync":{…}}` as a `protocol` event when capture 
 See [relay setup](../relay/README.md) for operator-side configuration.
 
 To play audio, register `sra_set_audio_callback` before connecting, then send `{"command":"audio","enabled":true}` after each `connected` event. The callback borrows a 960-byte PCM block for the given app instance, or a zero-length buffer when its last shared window closes. Send `enabled:false` to unsubscribe, and clear local playback on disconnect or reconnect.
-Protocol v2 requires both endpoints to update. Call `sra_media_time_us()` synchronously inside the audio or compressed video callback to obtain the shared host capture time in microseconds. Audio on the wire uses 5 ms stereo Opus with two parity packets per four source packets. The callback still receives decoded PCM.
+Protocol v3 requires both endpoints to update. Call `sra_media_time_us()` synchronously inside the audio or compressed video callback to obtain the shared host capture time in microseconds. Audio on the wire uses 5 ms stereo Opus with two parity packets per four source packets. The callback still receives decoded PCM.
+
+A client with active video windows sends per-window quality samples about twice a second. Example command
+
+```json
+{"command":"video_quality","report":{"window":{"value":7},"duration_ms":510,"received":30,"submitted":28,"late":2,"backlogged":0,"queue_p90_us":8031}}
+```
+
+Only count frames submitted to the renderer. Exclude decode-only references from that count. Queue time ends at submission and excludes the planned display delay. A late frame missed its target by more than 16.667 ms. Backlogged counts frames for which the renderer signaled it was not ready. The host ignores invalid counts and samples from paused or unshared windows.
 
 ## Native host callback
 

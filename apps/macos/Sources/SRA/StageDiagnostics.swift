@@ -91,6 +91,8 @@ struct FrameFlow: Codable {
 struct VideoSendStats: Decodable {
     let durationMs, frames, bytes, largestFrame, peakWriteUs, peakQueueUs: UInt64
     let sentPackets, lostPackets, bitratePercent: UInt64
+    let targetFps, qualityReports, clientLate, clientSkipped, peakClientP90Us, pacedFrames, pacingUs: UInt64?
+    let interactive: Bool?
 
     static func decode(_ data: Data) -> Self? {
         let decoder = JSONDecoder()
@@ -102,6 +104,9 @@ struct VideoSendStats: Decodable {
         " duration_ms=\(durationMs) frames=\(frames) bytes=\(bytes) largest_frame=\(largestFrame)"
             + " peak_write_us=\(peakWriteUs) peak_queue_us=\(peakQueueUs)"
             + " sent_packets=\(sentPackets) lost_packets=\(lostPackets) bitrate_percent=\(bitratePercent)"
+            + " target_fps=\(targetFps ?? 0) quality_reports=\(qualityReports ?? 0) interactive=\(interactive == true ? 1 : 0)"
+            + " client_late=\(clientLate ?? 0) client_skipped=\(clientSkipped ?? 0) peak_client_p90_us=\(peakClientP90Us ?? 0)"
+            + " paced_frames=\(pacedFrames ?? 0) pacing_us=\(pacingUs ?? 0)"
     }
 }
 

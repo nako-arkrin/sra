@@ -116,7 +116,7 @@ pub trait WindowCapture: Send + Sync {
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Clone, Default, serde::Serialize)]
 pub struct VideoSendStats {
     pub duration_ms: u64,
     pub frames: u64,
@@ -127,6 +127,14 @@ pub struct VideoSendStats {
     pub sent_packets: u64,
     pub lost_packets: u64,
     pub bitrate_percent: u8,
+    pub target_fps: u8,
+    pub quality_reports: u64,
+    pub client_late: u64,
+    pub client_skipped: u64,
+    pub peak_client_p90_us: u32,
+    pub paced_frames: u64,
+    pub pacing_us: u64,
+    pub interactive: bool,
 }
 
 pub trait WindowManager: Send + Sync {
@@ -275,6 +283,7 @@ impl<T> HostPlatform for T where
 
 #[derive(Default)]
 struct Memory {
+    video_stats: Option<VideoSendStats>,
     wallpaper: Vec<u8>,
     apps: BTreeMap<String, String>,
     file_extensions: BTreeMap<String, Vec<String>>,
@@ -354,6 +363,10 @@ impl MockPlatform {
 
     pub fn set_input_target_unavailable(&self, unavailable: bool) {
         self.0.lock().unwrap().input_target_unavailable = unavailable;
+    }
+
+    pub fn latest_video_stats(&self) -> Option<VideoSendStats> {
+        self.0.lock().unwrap().video_stats.clone()
     }
 
     pub fn set_image(&self, window: u64, image: Image) {
@@ -494,6 +507,10 @@ impl AppLauncher for MockPlatform {
 }
 
 impl WindowManager for MockPlatform {
+    fn video_send_stats(&self, stats: &VideoSendStats) {
+        self.0.lock().unwrap().video_stats = Some(stats.clone());
+    }
+
     fn windows(&self) -> Result<Vec<ManagedWindow>> {
         let state = self.0.lock().unwrap();
         Ok(state

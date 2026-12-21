@@ -397,6 +397,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             if requestResize != nil { applyHostSize() }
             updateLatency(nil)
             videoMeter = VideoFlowMeter()
+            qualityMeter = VideoQualityMeter()
             canvas.caret = nil
             canvas.editableText = false
         }
@@ -557,6 +558,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         didSet { canvas.reportFlow = reportFlow }
     }
     var videoMeter = VideoFlowMeter()
+    var qualityMeter = VideoQualityMeter()
+    var videoRendererBusy: Bool { canvas.videoRendererBusy }
     var videoQueueUs: UInt32?
     var stageLatency: StageLatency? { canvas.stageLatency }
     func updateLatency(_ latency: StageLatency?) {
@@ -849,6 +852,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         layer?.masksToBounds = true
     }
     private let videoLayer = AVSampleBufferDisplayLayer()
+    var videoRendererBusy: Bool { !videoLayer.sampleBufferRenderer.isReadyForMoreMediaData }
     private var videoFormat: CMVideoFormatDescription?
     private var videoCodecTag: UInt8 = 0
     private var videoPixelSize: CGSize = .zero

@@ -1323,6 +1323,9 @@ final class CoreSession: ObservableObject {
               let data = try? JSONEncoder().encode(Command(event: input)) else { return }
         if sra_client_send(handle, String(decoding: data, as: UTF8.self)) != 0 {
             StageDiagnostics.record(.client, .inputRejected, .blocked)
+        } else if input.event.pointer.map({ $0.buttons != 0 }) ?? true {
+            // Ignore hover, but keep drags, scrolling and keyboard input responsive.
+            mediaContext?.mediaClock.interact(window: input.window.value)
         }
     }
 
@@ -1856,6 +1859,9 @@ final class CoreSession: ObservableObject {
         }
         guard remoteWindows[message.id] == appID else { return }
         switch message.kind {
+        case .videoQuality:
+            guard let report = message.quality, !reconnecting, !disconnecting else { return }
+            sendRemoteCommand(report.command(window: message.id))
         case .frameFlow:
             guard let flow = message.flow else { return }
             StageDiagnostics.buffer.append(.client, flow.dragSent == nil ? .videoFlow : .dragFlow,

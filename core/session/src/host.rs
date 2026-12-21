@@ -361,12 +361,27 @@ impl Host {
                     _ => None,
                 };
                 let started = Instant::now();
-                graphics_tx.send(frame.body).await?;
+                // Keep the first picture and explicit resyncs responsive.
+                let span = video_bytes
+                    .filter(|_| first.is_none() && frame.refreshed.is_none())
+                    .map_or(Duration::ZERO, |bytes| {
+                        sender_feedback.lock().unwrap().control.span(
+                            bytes,
+                            started.duration_since(frame.queued_at),
+                            started,
+                        )
+                    });
+                let pacing = graphics_tx.send_paced(frame.body, span).await?;
                 if let Some(bytes) = video_bytes {
-                    sender_feedback.lock().unwrap().record(
+                    let mut feedback = sender_feedback.lock().unwrap();
+                    if !pacing.is_zero() {
+                        feedback.stats.paced_frames += 1;
+                        feedback.stats.pacing_us += pacing.as_micros() as u64;
+                    }
+                    feedback.record(
                         bytes,
                         started.duration_since(frame.queued_at),
-                        started.elapsed(),
+                        started.elapsed().saturating_sub(pacing),
                     );
                 }
                 if let Some(refreshed) = frame.refreshed {
@@ -652,6 +667,7 @@ struct Runtime<'a> {
 
 #[derive(Default)]
 struct VideoFeedback {
+    control: crate::video_quality::VideoControl,
     stats: sra_platform_api::VideoSendStats,
     peak_wait: Duration,
 }
@@ -822,6 +838,13 @@ impl Runtime<'_> {
         app_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_capture = Instant::now();
         let mut earliest_capture = next_capture;
+        let mut frame_limit = next_capture;
+        let mut frame_interval = if self.video_encoder.is_some() {
+            self.feedback.lock().unwrap().control.interval()
+        } else {
+            Duration::ZERO
+        };
+        let mut bitrate_limit = 100;
         let mut round_started = next_capture;
         let mut cadence = CaptureCadence::default();
         let mut round_changed = false;
@@ -895,6 +918,9 @@ impl Runtime<'_> {
                         match self.host.platform.inject_for_peer(&event, &self.peer) {
                             Ok(()) => {
                                 self.record_input(&event);
+                                if !matches!(&event.event, Some(input_event::Event::Pointer(p)) if p.buttons == 0) {
+                                    self.feedback.lock().unwrap().control.input(Instant::now());
+                                }
                                 next_capture = next_capture.min((Instant::now() + INPUT_REPAINT_DELAY).max(earliest_capture));
                                 input_during_capture |= self.capture_job.is_some();
                             }
@@ -971,7 +997,7 @@ impl Runtime<'_> {
                     if self.capture_job.is_none() && capture_order.is_empty() && self.has_capturable_window() =>
                 {
                     cadence.notified = true;
-                    next_capture = next_capture.min(round_started + READY_COALESCE_INTERVAL);
+                    next_capture = next_capture.min(round_started + READY_COALESCE_INTERVAL).max(frame_limit);
                 }
                 _ = tokio::time::sleep_until(next_capture.into()),
                     if self.capture_job.is_none() && capture_order.is_empty() && self.has_capturable_window() =>
@@ -988,7 +1014,7 @@ impl Runtime<'_> {
                                 blocked = blocked.max(start.elapsed());
                             }
                             let mut work = self.capture_work(window, slot);
-                            work.bitrate_percent = rate.percent();
+                            work.bitrate_percent = rate.percent().min(bitrate_limit);
                             self.start_capture(work);
                             break;
                         }
@@ -1003,10 +1029,13 @@ impl Runtime<'_> {
                     let now = Instant::now();
                     waiting_for_slot = (frames.capacity() == 0).then_some(now);
                     if capture_order.is_empty() {
-                        earliest_capture = now + MIN_CAPTURE_INTERVAL;
+                        // Limit the next encoding round, including early wakes from
+                        // ScreenCaptureKit. Unchanged pulls should never delay fresh pixels.
+                        frame_limit = if round_changed { round_started + frame_interval } else { now };
+                        earliest_capture = (now + MIN_CAPTURE_INTERVAL).max(frame_limit);
                         let interval = cadence.after_round(round_changed || input_during_capture);
                         round_changed = false;
-                        next_capture = if input_during_capture { earliest_capture } else { now + interval };
+                        next_capture = if input_during_capture { earliest_capture } else { (now + interval).max(frame_limit) };
                         input_during_capture = false;
                     }
                 }
@@ -1026,15 +1055,21 @@ impl Runtime<'_> {
                         let pressure = wait.max(std::mem::take(&mut blocked));
                         #[cfg(unix)]
                         self.host.drive.activity.video(pressure, feedback.stats.frames);
+                        let previous_rate = rate.percent();
                         rate.sample(path, pressure);
                         last_sample = Instant::now();
+                        feedback.control.sample(last_sample, pressure, rate.percent() < previous_rate);
+                        frame_interval = feedback.control.interval();
+                        bitrate_limit = feedback.control.bitrate_limit();
                         if report_start.elapsed() >= Duration::from_secs(5) {
                             let mut stats = std::mem::take(&mut feedback.stats);
+                            stats.target_fps = feedback.control.fps();
+                            stats.interactive = feedback.control.interactive(last_sample);
                             drop(feedback);
                             stats.duration_ms = report_start.elapsed().as_millis() as u64;
                             stats.sent_packets = path.sent_packets.saturating_sub(report_path.sent_packets);
                             stats.lost_packets = path.lost_packets.saturating_sub(report_path.lost_packets);
-                            stats.bitrate_percent = rate.percent();
+                            stats.bitrate_percent = rate.percent().min(bitrate_limit);
                             report_path = path;
                             report_start = last_sample;
                             if stats.frames != 0 { self.host.platform.video_send_stats(&stats); }
@@ -1205,6 +1240,26 @@ impl Runtime<'_> {
     async fn handle_control(&mut self, body: Body, tx: &mut Sender) -> Result<()> {
         let policy = self.policy()?;
         match body {
+            Body::VideoQuality(q) => {
+                if self.video_encoder.is_some()
+                    && q.window.is_some_and(|id| {
+                        !self.paused.contains(&id.value)
+                            && self
+                                .windows
+                                .get(&id.value)
+                                .is_some_and(|w| self.visible(w, &policy))
+                    })
+                {
+                    let mut feedback = self.feedback.lock().unwrap();
+                    if feedback.control.observe(&q, Instant::now()) {
+                        let stats = &mut feedback.stats;
+                        stats.quality_reports += 1;
+                        stats.client_late += u64::from(q.late);
+                        stats.client_skipped += u64::from(q.received - q.submitted);
+                        stats.peak_client_p90_us = stats.peak_client_p90_us.max(q.queue_p90_us);
+                    }
+                }
+            }
             Body::AudioSubscription(request) if self.audio_cap => {
                 if self.audio_enabled && !request.enabled {
                     self.pause_audio();

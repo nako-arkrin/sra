@@ -41,6 +41,9 @@ struct FileUpload {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum Command {
     ListApps,
+    VideoQuality {
+        report: sra_protocol::VideoQuality,
+    },
     Launch {
         app: String,
     },
@@ -557,6 +560,11 @@ impl Node {
                         let Some(command) = command else { return Ok(()); };
                         let control = &mut control.tx;
                         match command {
+                            Command::VideoQuality { report } => {
+                                if report.window.is_some_and(|id| windows.windows.contains_key(&id.value)) {
+                                    control.send(Body::VideoQuality(report)).await?;
+                                }
+                            }
                             Command::ListApps => control.send(Body::AppList(AppList::default())).await?,
                             Command::Launch { app } => control.send(Body::AppLaunch(AppLaunch { app: Some(AppId { value: app }) })).await?,
                             Command::Quit { instance } => control.send(Body::AppQuitRequest(sra_protocol::AppQuitRequest {
@@ -949,6 +957,15 @@ fn window_ref(window: u64) -> WindowRef {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reads_numeric_window_quality_from_proxy_command() {
+        let command = serde_json::from_str::<Command>(r#"{"command":"video_quality","report":{"window":{"value":7},"duration_ms":510,"received":30,"submitted":28,"late":2,"backlogged":0,"queue_p90_us":8031}}"#).unwrap();
+        let Command::VideoQuality { report } = command else {
+            panic!("wrong command")
+        };
+        assert_eq!(report.window.unwrap().value, 7);
+        assert_eq!(report.queue_p90_us, 8031);
+    }
     #[test]
     fn setup_rejects_application_commands_but_accepts_disconnect() {
         let (commands, mut worker) = Commands::new([0; 32], None);
