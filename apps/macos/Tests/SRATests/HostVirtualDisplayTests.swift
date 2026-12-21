@@ -59,6 +59,49 @@ final class HostVirtualDisplayTests: XCTestCase {
     }
 
     @MainActor
+    func testExistingWindowNeedsActivePeerAuthorizationAndReadyDisplay() {
+        let displayBounds = CGRect(x: 1600, y: 0, width: 1600, height: 1000)
+        let frame = CGRect(x: 10, y: 60, width: 800, height: 600)
+        var ready = false
+        let display = HostVirtualDisplay(enabled: true, makeScreen: {
+            .init(bounds: { ready ? displayBounds : nil })
+        })
+        XCTAssertTrue(display.startCreationIfNeeded())
+        var moves: [CGPoint] = []
+        func place(_ connected: Bool, _ authorized: Bool, _ allowed: Bool = true) {
+            _ = display.placeWindow(frame, launchEpoch: nil, ownerConnected: connected,
+                                    allowed: allowed, existingAuthorized: authorized) { moves.append($0) }
+        }
+        place(true, true)
+        ready = true
+        place(false, true)
+        place(true, false)
+        place(true, true, false)
+        XCTAssertTrue(moves.isEmpty)
+        place(true, true)
+        XCTAssertEqual(moves, [CGPoint(x: 2000, y: 200)])
+        display.setEnabled(false)
+        place(true, true)
+        XCTAssertEqual(moves.count, 1)
+    }
+
+    func testMoveRetrySurvivesMissingAccessibilityWindowAndResetsAfterConfirmation() {
+        var state = HostVirtualDisplay.Placement()
+        var now = ContinuousClock.now
+        for _ in 0..<8 {
+            XCTAssertTrue(state.begin(at: now))
+            state.attempted(at: now)
+            XCTAssertFalse(state.begin(at: now.advanced(by: .milliseconds(50))))
+            now = now.advanced(by: .seconds(5))
+        }
+        XCTAssertEqual(state.attempts, 8)
+        state.confirmed(at: now)
+        XCTAssertEqual(state.attempts, 0)
+        XCTAssertFalse(state.begin(at: now))
+        XCTAssertTrue(state.begin(at: now.advanced(by: .seconds(1))))
+    }
+
+    @MainActor
     func testOptInReusesScreenAndReleasesItWhenDisabledOrStopped() {
         final class Token {}
         weak var active: Token?

@@ -28,6 +28,7 @@ enum StageDiagnostics {
         case firstFrameTimeout = "first_frame_timeout", proxyOpened = "proxy_created", proxyFailed = "proxy_failed"
         case inputRejected = "input_rejected", quitRequest = "app_quit_request", quitResult = "app_quit_result"
         case quitRequested = "app_quit_requested", quitRejected = "app_quit_rejected"
+        case virtualWindowMove = "virtual_window_move"
         case virtualDisplayUnavailable = "virtual_display_unavailable"
     }
 

@@ -799,7 +799,7 @@ struct SettingsView: View {
                         Section {
                             Toggle("Use a virtual display", isOn: $core.useVirtualDisplay)
                         } footer: {
-                            Text("Put apps opened remotely on a separate display while a device is connected. Existing windows stay where they are. Requires Accessibility and Screen Recording.")
+                            Text("Move shared windows to the virtual display during a remote session. Existing windows require “Allow access to open windows”. Requires Accessibility and Screen Recording.")
                         }
                     }
                 }

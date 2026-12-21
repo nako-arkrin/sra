@@ -37,6 +37,26 @@ final class HostVirtualDisplay {
         }
     }
 
+    // A successful AX write only acknowledges the request. Confirm the actual
+    // position on a later capture; never permanently blacklist a window ID.
+    struct Placement {
+        private(set) var attempts = 0
+        private(set) var nextCheck: ContinuousClock.Instant?
+        mutating func begin(at now: ContinuousClock.Instant) -> Bool {
+            guard nextCheck.map({ now >= $0 }) ?? true else { return false }
+            nextCheck = now.advanced(by: .milliseconds(250))
+            return true
+        }
+        mutating func attempted(at now: ContinuousClock.Instant) {
+            attempts += 1
+            nextCheck = now.advanced(by: .milliseconds(min(5000, 150 << min(attempts - 1, 6))))
+        }
+        mutating func confirmed(at now: ContinuousClock.Instant) {
+            attempts = 0
+            nextCheck = now.advanced(by: .seconds(1))
+        }
+    }
+
     private(set) var placementEpoch: UUID?
     private(set) var preferredMode: DisplayMode = .default
     var enabled: Bool { placementEpoch != nil }
@@ -109,8 +129,9 @@ final class HostVirtualDisplay {
     }
 
     func placeWindow(_ frame: CGRect, launchEpoch: UUID?, ownerConnected: Bool, allowed: @autoclosure () -> Bool,
-                     move: (CGPoint) -> Void) -> Bool {
-        guard managesLaunch(launchEpoch, ownerConnected: ownerConnected) else { return true }
+                     existingAuthorized: Bool = false, move: (CGPoint) -> Void) -> Bool {
+        guard enabled, ownerConnected,
+              existingAuthorized || managesLaunch(launchEpoch, ownerConnected: ownerConnected) else { return true }
         guard allowed(), let bounds else { return false }
         guard let origin = Self.destination(for: frame, on: bounds) else { return true }
         move(origin)

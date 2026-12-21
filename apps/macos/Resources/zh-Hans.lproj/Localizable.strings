@@ -156,7 +156,7 @@
 "Play remote app audio" = "播放远程应用音频";
 "Share app audio" = "共享应用音频";
 "Use a virtual display" = "使用虚拟显示器";
-"Put apps opened remotely on a separate display while a device is connected. Existing windows stay where they are. Requires Accessibility and Screen Recording." = "设备连接时，将远程打开的应用放在独立显示器上。现有窗口保持原位。此功能需要辅助功能和录屏权限。";
+"Move shared windows to the virtual display during a remote session. Existing windows require “Allow access to open windows”. Requires Accessibility and Screen Recording." = "远程会话期间，将共享窗口移到虚拟显示器。已有窗口还需开启“允许访问已打开的窗口”。此功能需要辅助功能和录屏权限。";
 "Off by default. A paired device can reconnect without approval, but it can access existing windows only if you allow it here. This applies only to shared apps." = "默认关闭。已配对设备重新连接时无需批准；仅在此处开启后，才能访问共享应用中已打开的窗口。";
 "Choose a Host role in General to share from this Mac." = "在“通用”中选择主机角色，即可从这台 Mac 共享应用。";
 "Sharing" = "共享";
