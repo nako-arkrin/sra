@@ -46,33 +46,56 @@ fn inverse(a: u8) -> u8 {
         .find(|&x| mul(x, a) == 1)
         .expect("nonzero parity coefficient")
 }
-fn add(out: &mut Packet, packet: &Packet, k: u8) {
+pub(super) fn add(out: &mut [u8], packet: &[u8], k: u8) {
+    if k == 1 {
+        for (dst, src) in out.iter_mut().zip(packet) {
+            *dst ^= *src;
+        }
+        return;
+    }
+    static COEFFICIENTS: std::sync::OnceLock<[[u8; 256]; 8]> = std::sync::OnceLock::new();
+    if k.is_power_of_two() {
+        let table = COEFFICIENTS
+            .get_or_init(|| std::array::from_fn(|i| std::array::from_fn(|b| mul(b as u8, 1 << i))));
+        let row = &table[k.trailing_zeros() as usize];
+        for (dst, src) in out.iter_mut().zip(packet) {
+            *dst ^= row[*src as usize];
+        }
+        return;
+    }
     for (dst, src) in out.iter_mut().zip(packet) {
         *dst ^= mul(*src, k);
     }
 }
 fn recover(parts: &mut [Option<Packet>; 6]) -> u64 {
-    let mut p = parts[4].unwrap_or([0; SIZE]);
-    let mut q = parts[5].unwrap_or([0; SIZE]);
-    let missing: Vec<_> = (0..4).filter(|&i| parts[i].is_none()).collect();
-    if missing.is_empty() || missing.len() > parts[4..].iter().flatten().count() {
+    repair(parts, 4)
+}
+
+// Up to eight source shards followed by one or two parity shards.
+pub(super) fn repair<const N: usize>(parts: &mut [Option<[u8; N]>], n: usize) -> u64 {
+    let mut p = parts[n].unwrap_or([0; N]);
+    let mut q = parts.get(n + 1).copied().flatten().unwrap_or([0; N]);
+    let missing: Vec<_> = (0..n).filter(|&i| parts[i].is_none()).collect();
+    if missing.is_empty() || missing.len() > parts[n..].iter().flatten().count() {
         return 0;
     }
-    for (i, part) in parts[..4].iter().enumerate() {
+    for (i, part) in parts[..n].iter().enumerate() {
         if let Some(d) = part {
             add(&mut p, d, 1);
-            add(&mut q, d, 1 << i);
+            if missing.len() == 2 || parts[n].is_none() {
+                add(&mut q, d, 1 << i);
+            }
         }
     }
     let i = missing[0];
-    let mut x = [0; SIZE];
+    let mut x = [0; N];
     if missing.len() == 2 {
         let j = missing[1];
         add(&mut q, &p, 1 << j);
         add(&mut x, &q, inverse((1 << i) ^ (1 << j)));
         add(&mut p, &x, 1);
         parts[j] = Some(p);
-    } else if parts[4].is_some() {
+    } else if parts[n].is_some() {
         x = p;
     } else {
         add(&mut x, &q, inverse(1 << i));

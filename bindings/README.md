@@ -42,7 +42,7 @@ The client receives `{"StreamResync":{…}}` as a `protocol` event when capture 
 See [relay setup](../relay/README.md) for operator-side configuration.
 
 To play audio, register `sra_set_audio_callback` before connecting, then send `{"command":"audio","enabled":true}` after each `connected` event. The callback borrows a 960-byte PCM block for the given app instance, or a zero-length buffer when its last shared window closes. Send `enabled:false` to unsubscribe, and clear local playback on disconnect or reconnect.
-Protocol v3 requires both endpoints to update. Call `sra_media_time_us()` synchronously inside the audio or compressed video callback to obtain the shared host capture time in microseconds. Audio on the wire uses 5 ms stereo Opus with two parity packets per four source packets. The callback still receives decoded PCM.
+Protocol v4 requires both endpoints to update. VideoDatagram negotiates interleaved 1 KiB shards with adaptive parity for full-window video deltas. Keyframes and frame sequence fences use the reliable graphics stream. The client multiplexes video and Opus through a single QUIC datagram reader. Call `sra_media_time_us()` synchronously inside the audio or compressed video callback to obtain the shared host capture time in microseconds. Audio on the wire uses 5 ms stereo Opus with two parity packets per four source packets. The callback still receives decoded PCM.
 
 A client with active video windows sends per-window quality samples about twice a second. Example command
 

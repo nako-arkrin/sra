@@ -287,7 +287,8 @@ impl Host {
                                 | Capability::Audio
                                 | Capability::Files
                                 | Capability::SharedDrive
-                        ) || (*cap == Capability::HardwareVideo && has_video)
+                        ) || (matches!(cap, Capability::HardwareVideo | Capability::VideoDatagram)
+                            && has_video)
                     })
                     .collect::<Vec<_>>(),
             )
@@ -346,6 +347,12 @@ impl Host {
         let feedback = Arc::new(Mutex::new(VideoFeedback::default()));
         let sender_feedback = feedback.clone();
         let platform = &self.platform;
+        let datagrams = caps(Capability::VideoDatagram)
+            && caps(Capability::HardwareVideo)
+            && connection
+                .max_datagram_size()
+                .is_some_and(|n| n >= crate::video_datagram::SIZE);
+        feedback.lock().unwrap().datagrams = datagrams;
         let graphics = async move {
             while let Some(mut frame) = frame_queue.recv().await {
                 if let Body::FrameUpdate(update) = &mut frame.body {
@@ -371,7 +378,37 @@ impl Host {
                             started,
                         )
                     });
-                let pacing = graphics_tx.send_paced(frame.body, span).await?;
+                let mut transfer = None;
+                if datagrams
+                    && frame.refreshed.is_none()
+                    && let Body::FrameUpdate(f) = &frame.body
+                    && f.video.as_ref().is_some_and(|v| !v.keyframe)
+                {
+                    let profile = sender_feedback.lock().unwrap().fec.profile();
+                    if let Some(sent) =
+                        crate::video_datagram::send(connection, f, profile, span).await
+                    {
+                        graphics_tx
+                            .send(Body::VideoFence(sra_protocol::VideoFence {
+                                window: f.window,
+                                number: f.number,
+                            }))
+                            .await?;
+                        let mut feedback = sender_feedback.lock().unwrap();
+                        feedback.stats.datagram_frames += 1;
+                        feedback.stats.video_shards += sent.shards;
+                        feedback.stats.parity_shards += sent.parity;
+                        feedback.stats.fec_percent =
+                            ((profile.1 * 100 + profile.0 / 2) / profile.0) as u32;
+                        transfer = Some(sent.paced);
+                    } else {
+                        sender_feedback.lock().unwrap().stats.video_fallbacks += 1;
+                    }
+                }
+                let pacing = match transfer {
+                    Some(t) => t,
+                    None => graphics_tx.send_paced(frame.body, span).await?,
+                };
                 if let Some(bytes) = video_bytes {
                     let mut feedback = sender_feedback.lock().unwrap();
                     if !pacing.is_zero() {
@@ -667,6 +704,8 @@ struct Runtime<'a> {
 
 #[derive(Default)]
 struct VideoFeedback {
+    fec: crate::video_datagram::AdaptiveFec,
+    datagrams: bool,
     control: crate::video_quality::VideoControl,
     stats: sra_platform_api::VideoSendStats,
     peak_wait: Duration,
@@ -1058,9 +1097,14 @@ impl Runtime<'_> {
                         let previous_rate = rate.percent();
                         rate.sample(path, pressure);
                         last_sample = Instant::now();
+                        feedback.fec.sample(path.sent_packets,path.lost_packets);
                         feedback.control.sample(last_sample, pressure, rate.percent() < previous_rate);
                         frame_interval = feedback.control.interval();
                         bitrate_limit = feedback.control.bitrate_limit();
+                        if feedback.datagrams {
+                            let (k,p)=feedback.fec.profile();
+                            bitrate_limit = (usize::from(bitrate_limit.min(rate.percent())) * k / (k + p)).max(10) as u8;
+                        }
                         if report_start.elapsed() >= Duration::from_secs(5) {
                             let mut stats = std::mem::take(&mut feedback.stats);
                             stats.target_fps = feedback.control.fps();
@@ -1440,6 +1484,7 @@ impl Runtime<'_> {
                     self.host
                         .platform
                         .window_stage("stream_resync_requested", window.value);
+                    self.feedback.lock().unwrap().fec.loss();
                     self.resync_capture(window.value);
                 }
             }

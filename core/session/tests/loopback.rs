@@ -960,6 +960,15 @@ impl sra_graphics::VideoDecoder for LoopbackVideoCodec {
 
 #[tokio::test]
 async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> {
+    graphics_session(false).await
+}
+
+#[tokio::test]
+async fn negotiated_datagram_delta_survives_loss_after_reliable_keyframe() -> Result<()> {
+    graphics_session(true).await
+}
+
+async fn graphics_session(datagrams: bool) -> Result<()> {
     let host_key = Identity::generate();
     let client_key = Identity::generate();
     let host_trust = Trust::default();
@@ -995,6 +1004,10 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
     });
 
     let endpoint = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
+    let mut caps = vec![Capability::Qoi, Capability::Lz4, Capability::HardwareVideo];
+    if datagrams {
+        caps.push(Capability::VideoDatagram);
+    }
     let mut client = Client::connect_with_capabilities(
         &endpoint,
         address,
@@ -1003,11 +1016,7 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
         &client_trust,
         Arc::new(|_, _| {}),
         None,
-        &[
-            sra_protocol::Capability::Qoi,
-            sra_protocol::Capability::Lz4,
-            sra_protocol::Capability::HardwareVideo,
-        ],
+        &caps,
     )
     .await?;
     assert!(
@@ -1101,6 +1110,8 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
         }
         Image::new(w, h, rgba)
     };
+    let mut receiver = sra_session::video_datagram::Receiver::default();
+    receiver.open(window);
     let mut saw_video = false;
     let mut last_video_image = None;
     for phase in 1..=12 {
@@ -1115,6 +1126,7 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
             panic!("expected video/delta frame");
         };
         if frame.video.is_some() {
+            receiver.reliable(&frame);
             saw_video = true;
         }
         assert_eq!(
@@ -1132,6 +1144,55 @@ async fn adaptive_graphics_negotiates_scroll_and_hardware_video() -> Result<()> 
         "expected hardware video mode during sustained animation"
     );
 
+    if datagrams {
+        assert!(
+            client
+                .negotiated
+                .capabilities
+                .contains(&(Capability::VideoDatagram as i32))
+        );
+        let media = client.audio_receiver();
+        let image = make_video(32)?;
+        platform.set_image(window, image.clone());
+        host.notify_frame_ready();
+        let Body::VideoFence(fence) =
+            tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
+        else {
+            anyhow::bail!("expected datagram fence")
+        };
+        assert_eq!(fence.window.unwrap().value, window);
+        receiver.fence(
+            window,
+            fence.number,
+            std::time::Instant::now(),
+            Duration::ZERO,
+        );
+        let delta = tokio::time::timeout(WAIT, async {
+            let mut dropped = false;
+            loop {
+                let packet = media.receive_media().await?;
+                if !dropped {
+                    dropped = true;
+                    continue;
+                }
+                receiver.push(packet.as_ref());
+                if let Some(frame) = receiver.pop_ready() {
+                    break Ok::<_, anyhow::Error>(frame);
+                }
+            }
+        })
+        .await??;
+        assert_eq!(delta.number, fence.number);
+        assert!(receiver.recovered > 0);
+        assert_eq!(
+            decoder.apply_with_video(window, &delta, Some(codec.as_ref()))?,
+            FrameStatus::Applied
+        );
+        assert_eq!(decoder.image().unwrap(), &image);
+        client.close();
+        accept.abort();
+        return Ok(());
+    }
     // Leave the window static: host should emit a full lossless recovery frame.
     let Body::FrameUpdate(recovery) =
         tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??

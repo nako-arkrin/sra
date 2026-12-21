@@ -35,6 +35,7 @@ enum Capability {
   WINDOW_CONTEXT = 10;
   WINDOW_RESIZE_SYNC = 11;
   SHARED_DRIVE = 12;
+  VIDEO_DATAGRAM = 13;
 }
 message App {
   AppId app = 1;
@@ -98,6 +99,9 @@ message FrameUpdate {
   // Host monotonic timeline shared with Opus audio. Zero is reserved.
   uint64 media_us = 13;
 }
+// Reliable end-of-frame hint for detecting loss of even the final, entire
+// datagram frame. A complete frame may be decoded before the hint arrives.
+message VideoFence { WindowId window = 1; uint64 number = 2; }
 message Stream { WindowId window = 1; StreamId stream = 2; }
 message InputEvent {
   WindowId window = 1;
@@ -207,6 +211,7 @@ message Envelope {
     Stream stream_detach = 43;
     Stream stream_resync = 44;
     VideoQuality video_quality = 45;
+    VideoFence video_fence = 46;
     InputEvent input_event = 50;
     CursorUpdate cursor_update = 51;
     ClipboardSync clipboard_sync = 52;

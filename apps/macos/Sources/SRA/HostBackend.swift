@@ -347,7 +347,7 @@ final class MacHostBackend {
         case "capabilities":
             var capabilities = ["Qoi", "Lz4", "Input", "Clipboard", "WindowContext", "WindowResizeSync", "Files", "SharedDrive"]
             if screenRecordingAllowed() { capabilities.append("Audio") }
-            if VideoToolboxCodec.isAvailable { capabilities.append("HardwareVideo") }
+            if VideoToolboxCodec.isAvailable { capabilities.append(contentsOf: ["HardwareVideo", "VideoDatagram"]) }
             return (try? JSONEncoder().encode(capabilities)) ?? Data()
         case "host_model":
             return try? JSONEncoder().encode(MacDeviceModel.local)

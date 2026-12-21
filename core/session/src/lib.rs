@@ -6,6 +6,7 @@ mod files;
 mod host;
 pub mod media;
 mod trust;
+pub mod video_datagram;
 mod video_quality;
 
 use std::future::Future;
@@ -121,6 +122,11 @@ pub struct Client {
 pub struct AudioReceiver(quinn::Connection);
 
 impl AudioReceiver {
+    /// The session must have only one reader for both media types.
+    pub async fn receive_media(&self) -> Result<impl AsRef<[u8]> + use<>> {
+        Ok(self.0.read_datagram().await?)
+    }
+
     pub async fn receive(&self) -> Result<Option<AudioBlock>> {
         Ok(sra_protocol::decode_audio(&self.0.read_datagram().await?))
     }

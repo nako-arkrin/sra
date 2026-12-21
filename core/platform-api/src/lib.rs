@@ -132,6 +132,11 @@ pub struct VideoSendStats {
     pub client_late: u64,
     pub client_skipped: u64,
     pub peak_client_p90_us: u32,
+    pub datagram_frames: u64,
+    pub video_shards: u64,
+    pub parity_shards: u64,
+    pub video_fallbacks: u64,
+    pub fec_percent: u32,
     pub paced_frames: u64,
     pub pacing_us: u64,
     pub interactive: bool,
@@ -654,6 +659,7 @@ impl PermissionManager for MockPlatform {
         }
         if self.0.lock().unwrap().video_encoder.is_some() {
             capabilities.push(Capability::HardwareVideo);
+            capabilities.push(Capability::VideoDatagram);
         }
         capabilities
     }

@@ -4,13 +4,15 @@ import XCTest
 
 final class DiagnosticBufferTests: XCTestCase {
     func testVideoSendStatsReportOnlyNumericFields() throws {
-        let json = #"{"duration_ms":5100,"frames":210,"bytes":3000000,"largest_frame":120000,"peak_write_us":84000,"peak_queue_us":44000,"sent_packets":2750,"lost_packets":3,"bitrate_percent":80,"target_fps":48,"quality_reports":9,"peak_client_p90_us":34000,"paced_frames":112,"interactive":true,"extra":"private"}"#
+        let json = #"{"duration_ms":5100,"frames":210,"bytes":3000000,"largest_frame":120000,"peak_write_us":84000,"peak_queue_us":44000,"sent_packets":2750,"lost_packets":3,"bitrate_percent":80,"target_fps":48,"quality_reports":9,"peak_client_p90_us":34000,"paced_frames":112,"datagram_frames":203,"video_shards":3200,"parity_shards":640,"video_fallbacks":2,"fec_percent":25,"interactive":true,"extra":"private"}"#
         let stats = try XCTUnwrap(VideoSendStats.decode(Data(json.utf8)))
         let line = DiagnosticBuffer().append(.host, .videoSend, send: stats)
         XCTAssertTrue(line.contains("peak_write_us=84000 peak_queue_us=44000"))
         XCTAssertTrue(line.contains("sent_packets=2750 lost_packets=3 bitrate_percent=80"))
         XCTAssertTrue(line.contains("target_fps=48 quality_reports=9 interactive=1"))
         XCTAssertTrue(line.contains("peak_client_p90_us=34000 paced_frames=112"))
+        XCTAssertTrue(line.contains("datagram_frames=203 video_shards=3200 parity_shards=640"))
+        XCTAssertTrue(line.contains("video_fallbacks=2 fec_percent=25"))
         XCTAssertFalse(line.contains("private"))
     }
 

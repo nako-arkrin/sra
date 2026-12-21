@@ -17,6 +17,7 @@ enum StageDiagnostics {
         case windowCreate = "window_create", windowCreateSent = "window_create_sent"
         case windowPolicyRejected = "window_session_policy_rejected", windowClosed = "window_closed"
         case audioFlow = "audio_flow"
+        case datagramFrames = "datagram_frames", recoveredShards = "recovered_shards", videoResyncs = "video_resyncs"
         case videoSend = "video_send"
         case videoFlow = "video_flow", dragFlow = "drag_flow"
         case bitrateRejected = "bitrate_rejected"
@@ -92,6 +93,7 @@ struct VideoSendStats: Decodable {
     let durationMs, frames, bytes, largestFrame, peakWriteUs, peakQueueUs: UInt64
     let sentPackets, lostPackets, bitratePercent: UInt64
     let targetFps, qualityReports, clientLate, clientSkipped, peakClientP90Us, pacedFrames, pacingUs: UInt64?
+    let datagramFrames, videoShards, parityShards, videoFallbacks, fecPercent: UInt64?
     let interactive: Bool?
 
     static func decode(_ data: Data) -> Self? {
@@ -107,6 +109,8 @@ struct VideoSendStats: Decodable {
             + " target_fps=\(targetFps ?? 0) quality_reports=\(qualityReports ?? 0) interactive=\(interactive == true ? 1 : 0)"
             + " client_late=\(clientLate ?? 0) client_skipped=\(clientSkipped ?? 0) peak_client_p90_us=\(peakClientP90Us ?? 0)"
             + " paced_frames=\(pacedFrames ?? 0) pacing_us=\(pacingUs ?? 0)"
+            + " datagram_frames=\(datagramFrames ?? 0) video_shards=\(videoShards ?? 0) parity_shards=\(parityShards ?? 0)"
+            + " video_fallbacks=\(videoFallbacks ?? 0) fec_percent=\(fecPercent ?? 0)"
     }
 }
 

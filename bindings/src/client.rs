@@ -259,6 +259,7 @@ impl Node {
         caps.push(Capability::SharedDrive);
         if self.video_decoder.is_some() {
             caps.push(Capability::HardwareVideo);
+            caps.push(Capability::VideoDatagram);
         }
         caps
     }
@@ -452,8 +453,15 @@ impl Node {
             .contains(&(Capability::WindowResizeSync as i32));
         let mut windows = WindowDecoders::new(self.video_decoder.as_deref());
         let mut pending = EarlyFrames::default();
+        let mut early_fences = BTreeMap::new();
         let mut clipboard_allowed = false;
         let audio = client.audio_receiver();
+        let dg = client
+            .negotiated
+            .capabilities
+            .contains(&(Capability::VideoDatagram as i32));
+        let mut video_rx = sra_session::video_datagram::Receiver::default();
+        let mut video_report = Instant::now();
         let audio_cap = self.callbacks.audio.is_some()
             && client
                 .negotiated
@@ -493,7 +501,29 @@ impl Node {
                 if commands.disconnect.has_changed().unwrap_or(true) {
                     return Ok(());
                 }
+                if dg && let Some(frame) = video_rx.pop_ready() {
+                    if let Some(decoder) = windows.windows.get_mut(&frame.window.unwrap().value) {
+                        self.frame(frame, decoder, &mut control.tx, rtt_us())
+                            .await?;
+                    }
+                    continue;
+                }
+                if dg && video_report.elapsed() >= Duration::from_secs(5) {
+                    if video_rx.delivered + video_rx.resyncs > 0 {
+                        self.callbacks.event("video_recovery",json!({"frames":video_rx.delivered,"recovered":video_rx.recovered,"resyncs":video_rx.resyncs}));
+                        video_rx.delivered = 0;
+                        video_rx.recovered = 0;
+                        video_rx.resyncs = 0;
+                    }
+                    video_report = Instant::now();
+                }
+                let deadline = video_rx.deadline();
                 tokio::select! {
+                    _ = async {tokio::time::sleep_until(deadline.unwrap().into()).await}, if deadline.is_some()=>{
+                        if let Some(id)=video_rx.expire(std::time::Instant::now()){
+                            control.tx.send(Body::StreamResync(Stream{window:Some(WindowId{value:id}),stream:Some(StreamId{value:id})})).await?;
+                        }
+                    }
                     _ = commands.disconnect.changed() => return Ok(()),
                     event = control.rx.receive() => {
                         let event = event?;
@@ -503,10 +533,15 @@ impl Node {
                                 if let Some(id) = window.window {
                                     ensure!(windows.windows.contains_key(&id.value) || windows.windows.len() < 8, "too many incoming windows");
                                     let decoder = windows.windows.entry(id.value).or_default();
+                                    video_rx.open(id.value);
                                     if let Some(instance) = window.instance {
                                         window_instances.insert(id.value, instance.value);
                                     }
                                     if let Some(frame) = pending.take(id.value) {
+                                        video_rx.reliable(&frame);
+                                        if let Some(number) = early_fences.remove(&id.value) {
+                                            video_rx.fence(id.value, number, std::time::Instant::now(), rtt());
+                                        }
                                         self.frame(frame, decoder, &mut control.tx, rtt_us()).await?;
                                     }
                                 }
@@ -514,7 +549,9 @@ impl Node {
                             Body::WindowDestroy(window) => {
                                 if let Some(id) = window.window {
                                     windows.remove(id.value);
+                                    video_rx.remove(id.value);
                                     pending.take(id.value);
+                                    early_fences.remove(&id.value);
                                     if let Some(instance) = window_instances.remove(&id.value)
                                         && !window_instances.values().any(|value| *value == instance)
                                     {
@@ -531,9 +568,22 @@ impl Node {
                     event = graphics.rx.receive() => {
                         let frame = match event? {
                             Body::FrameUpdate(frame) | Body::RegionUpdate(frame) => frame,
+                            Body::VideoFence(hint) if dg=>{
+                                if let Some(id)=hint.window{
+                                    if pending.0.contains_key(&id.value) {
+                                        early_fences.insert(id.value, hint.number);
+                                    } else {
+                                        video_rx.fence(id.value, hint.number, std::time::Instant::now(), rtt());
+                                    }
+                                }
+                                continue;
+                            }
                             Body::StreamResync(stream) => {
                                 if let Some(id) = stream.window {
                                     pending.take(id.value);
+                                    early_fences.remove(&id.value);
+                                    video_rx.remove(id.value);
+                                    if windows.windows.contains_key(&id.value){video_rx.open(id.value);}
                                     if let Some(video) = &self.video_decoder {
                                         video.reset(id.value);
                                     }
@@ -545,6 +595,7 @@ impl Node {
                         };
                         let id = frame.window.ok_or_else(|| anyhow::anyhow!("missing frame window"))?.value;
                         if let Some(decoder) = windows.windows.get_mut(&id) {
+                            video_rx.reliable(&frame);
                             self.frame(frame, decoder, &mut control.tx, rtt_us()).await?;
                         } else {
                             pending.insert(id, frame);
@@ -684,8 +735,12 @@ impl Node {
                             report_at = Instant::now();
                         }
                     }
-                    block = audio.receive(), if audio_cap => {
-                        if let Some(block) = block? && audio_enabled {
+                    packet = audio.receive_media(), if audio_cap||dg => {
+                        let packet=packet?;
+                        let data=packet.as_ref();
+                        if dg && sra_session::video_datagram::Receiver::is_video(data){
+                            video_rx.push(data);
+                        }else if audio_cap&&audio_enabled&&let Some(block)=sra_protocol::decode_audio(data){
                             let instance = block.instance.unwrap().value;
                             if window_instances.values().any(|value| *value == instance) {
                                 media.push(block, std::time::Instant::now());

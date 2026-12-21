@@ -2448,6 +2448,10 @@ final class CoreSession: ObservableObject {
         if let hostGeneration = (payload["host_generation"] as? NSNumber)?.uint64Value,
            hostGeneration != 0, hostGeneration != sra_host_generation(handle) { return }
         switch kind {
+        case "video_recovery":
+            StageDiagnostics.record(.client, .datagramFrames, count: (payload["frames"] as? NSNumber)?.intValue)
+            StageDiagnostics.record(.client, .recoveredShards, count: (payload["recovered"] as? NSNumber)?.intValue)
+            StageDiagnostics.record(.client, .videoResyncs, count: (payload["resyncs"] as? NSNumber)?.intValue)
         case "audio_flow":
             if let owner = mediaContext {
                 let state = owner.mediaClock.report()
