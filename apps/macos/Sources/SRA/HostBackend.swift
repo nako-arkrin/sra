@@ -1474,31 +1474,33 @@ final class MacHostBackend {
                 }
             }
         }
-        _ = NSRunningApplication(processIdentifier: pid)?.activate(options: .activateAllWindows)
+        _ = NSRunningApplication(processIdentifier: pid)?.activate(options: windowID == 0 ? .activateAllWindows : [])
     }
 
     private func focusSurface(_ surface: Surface, target: AXUIElement, in app: AXUIElement,
                               process: NSRunningApplication) async -> Bool {
-        if surface.window.windowLayer == 0 && (hasOpenFloatingChild(pid: surface.pid) || !(compositedChildIDs[surface.id]?.isEmpty ?? true)) {
-            // Never raise a layer-0 main window while a floating popover/menu of the same app is open,
-            // otherwise kAXRaiseAction dismisses the popover before the click lands.
-            if !process.isActive {
-                Self.activateProcess(surface.pid, windowID: surface.window.windowID)
-            }
-            return true
-        }
+        var current = target
+        var retry = false
         return await Self.raiseAndConfirmFocusAsync(shouldAbort: {
-            self.stopped || HostLocalInput.isActive()
+            self.stopped || HostLocalInput.isActive() || process.isTerminated ||
+                self.windows[surface.id]?.instance != surface.instance ||
+                !self.model.policy.shares(surface.app.id)
         }, raise: {
-            _ = AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            let raised = AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success
-            let mainSet = AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue) == .success
-            _ = AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            let focusSet = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target) == .success
+            if retry, let fresh = self.accessibilityWindow(surface, in: app, exactIDOnly: true) {
+                current = fresh
+            }
+            retry = true
             Self.activateProcess(surface.pid, windowID: surface.window.windowID)
-            return raised || mainSet || focusSet || process.isActive
+            if self.hasAttachedChild(surface) { return true }
+            _ = AXUIElementSetAttributeValue(current, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            _ = AXUIElementPerformAction(current, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(current, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(current, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, current)
+            // Chromium may publish focus asynchronously even when an AX setter fails.
+            return true
         }, focused: {
-            self.isFocused(target, in: app, pid: surface.pid)
+            self.isFocused(current, in: app, pid: surface.pid)
         })
     }
 
@@ -1553,24 +1555,64 @@ final class MacHostBackend {
         let now = CFAbsoluteTimeGetCurrent()
         let buttonChanged = input.event.pointer.map { $0.buttons != buttons } ?? false
         let hover = input.event.pointer.map { $0.buttons == 0 && $0.clickCount == nil && buttons == 0 } == true
-        let isContinuous = (input.event.pointer != nil && !buttonChanged) || input.event.scroll != nil || input.event.key != nil
+        let isContinuous = (input.event.pointer != nil && !buttonChanged) || input.event.scroll != nil
         let isFloatingChild = surface.window.windowLayer > 0 || surface.parentID != nil
         let cachedMatches = inputTarget?.pid == pid && inputTarget?.windowID == surface.window.windowID
             && inputTarget?.launchDate == launchDate
-        let target: AXUIElement?
-        if cachedMatches, let cachedWindow = inputWindow, (isContinuous || (now - inputFocusConfirmedAt) < 0.25) {
+        var target: AXUIElement?
+        var verifiedBounds: CGRect?
+        if cachedMatches, let cachedWindow = inputWindow, isContinuous,
+           now - inputFocusConfirmedAt < 0.15 {
             target = cachedWindow
         } else {
             target = accessibilityWindow(surface, in: app)
         }
-        if isFloatingChild || target == nil {
+        if !isFloatingChild && target == nil {
+            if !hover && buttons == 0 && keys.isEmpty && Self.canRaiseForInput(input.event, previousButtons: 0) {
+                Self.activateProcess(pid, windowID: surface.window.windowID)
+                for _ in 0..<3 {
+                    try? await Task.sleep(for: .milliseconds(15))
+                    guard !HostLocalInput.isActive(), !Task.isCancelled else { return localActivity }
+                    guard !stopped, !process.isTerminated, windows[surface.id]?.instance == surface.instance,
+                          model.policy.shares(surface.app.id) else { return unresolved("no_ax_window") }
+                    target = accessibilityWindow(surface, in: app)
+                    if target != nil { break }
+                }
+            }
+            if target == nil {
+                // Without an AX handle, only allow pointer events over the verified
+                // topmost native window. Never infer a keyboard target from the PID.
+                guard let point = input.event.pointer, process.isActive,
+                      let bounds = Self.liveWindowBounds(windowID: surface.window.windowID),
+                      Self.canHitWindow(pid: pid, id: surface.window.windowID,
+                          at: CGPoint(x: bounds.minX + max(0, min(0.999, point.x)) * bounds.width,
+                                      y: bounds.minY + max(0, min(0.999, point.y)) * bounds.height)) else {
+                    return hover ? Data() : unresolved("no_ax_window")
+                }
+                if !cachedMatches {
+                    guard buttons == 0, keys.isEmpty else { return unresolved("held_input") }
+                    releaseInput()
+                    inputTarget = (pid, surface.window.windowID, launchDate, bounds)
+                }
+                verifiedBounds = bounds
+                inputWindow = nil
+                inputBoundsCachedAt = 0
+                inputFocusConfirmedAt = 0
+            }
+        }
+        if isFloatingChild {
             if !process.isActive {
                 Self.activateProcess(pid, windowID: surface.window.windowID)
             }
-        } else if let resolvedTarget = target {
-            let sameTarget = cachedMatches && inputWindow.map { CFEqual($0, resolvedTarget) } == true
+        } else if var resolvedTarget = target {
+            // The cached object can already be invalid when a tab is detached.
+            // The incoming handle must still identify this exact native window.
+            var resolvedID: CGWindowID = 0
+            let sameTarget = cachedMatches && (inputWindow.map { sameWindow($0, resolvedTarget) } == true ||
+                (Self.getAXWindowID?(resolvedTarget, &resolvedID) == .success &&
+                 resolvedID != 0 && resolvedID == surface.window.windowID))
             if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved("held_input") }
-            let recentlyFocused = sameTarget && process.isActive && (isContinuous || !buttonChanged)
+            let recentlyFocused = sameTarget && process.isActive && isContinuous
                 && (now - inputFocusConfirmedAt) < 0.15
             var focusedNow = recentlyFocused || isFocused(resolvedTarget, in: app, pid: pid)
             if !focusedNow {
@@ -1583,18 +1625,22 @@ final class MacHostBackend {
                 guard await focusSurface(surface, target: resolvedTarget, in: app, process: process) else {
                     return HostLocalInput.isActive() ? localActivity : unresolved("focus_not_confirmed")
                 }
-                guard !stopped, windows[input.window.value]?.instance == surface.instance else { return Data() }
+                guard !stopped, !process.isTerminated, windows[input.window.value]?.instance == surface.instance,
+                      model.policy.shares(surface.app.id), screenRecordingAllowed() else { return Data() }
+                if let fresh = accessibilityWindow(surface, in: app, exactIDOnly: true) {
+                    resolvedTarget = fresh
+                    target = fresh
+                }
                 focusedNow = true
-            }
-            if focusedNow && !recentlyFocused {
-                inputFocusConfirmedAt = now
             }
             if !sameTarget {
                 releaseInput()
                 inputTarget = (pid, surface.window.windowID, launchDate, surface.window.frame)
-                inputWindow = resolvedTarget
-                inputFocusConfirmedAt = now
                 inputBoundsCachedAt = 0
+            }
+            inputWindow = resolvedTarget
+            if focusedNow && !recentlyFocused {
+                inputFocusConfirmedAt = CFAbsoluteTimeGetCurrent()
             }
         }
         guard !HostLocalInput.isActive() else { return localActivity }
@@ -1631,7 +1677,9 @@ final class MacHostBackend {
             if key.pressed { keys.insert(code) } else { keys.remove(code) }
         } else if let point = input.event.pointer {
             let frame: CGRect
-            if isContinuous, let cached = inputTarget, cached.windowID == surface.window.windowID,
+            if let verifiedBounds {
+                frame = verifiedBounds
+            } else if isContinuous, let cached = inputTarget, cached.windowID == surface.window.windowID,
                (now - inputBoundsCachedAt) < 0.08 {
                 frame = cached.bounds
             } else {
@@ -1722,7 +1770,7 @@ final class MacHostBackend {
         let total = max(1, attempts)
         for attempt in 1..<total {
             try? await Task.sleep(for: delay)
-            if shouldAbort() { return false }
+            if Task.isCancelled || shouldAbort() { return false }
             if focused() { return true }
             if attempt == total / 2 {
                 _ = raise()
@@ -1849,7 +1897,7 @@ final class MacHostBackend {
             // allow local IME while the target window itself is focused.
             return true
         }
-        if let window = axElement(axAttribute(element, kAXWindowAttribute)), !CFEqual(window, target) {
+        if let window = axElement(axAttribute(element, kAXWindowAttribute)), !sameWindow(window, target) {
             return false
         }
         let role = axAttribute(element, kAXRoleAttribute) as? String ?? ""
@@ -1863,7 +1911,7 @@ final class MacHostBackend {
     private func focusedElementCaret(in app: AXUIElement, target: AXUIElement?, frame: CGRect) -> RemoteWindowContext.Caret? {
         guard frame.width > 0, frame.height > 0,
               let element = axElement(axAttribute(app, kAXFocusedUIElementAttribute)) else { return nil }
-        if let target, let window = axElement(axAttribute(element, kAXWindowAttribute)), !CFEqual(window, target) {
+        if let target, let window = axElement(axAttribute(element, kAXWindowAttribute)), !sameWindow(window, target) {
             return nil
         }
         guard let bounds = accessibilityBounds(element),
@@ -1881,7 +1929,7 @@ final class MacHostBackend {
 
     private func editableSelection(in app: AXUIElement, target: AXUIElement) -> (element: AXUIElement, range: CFRange)? {
         guard let element = axElement(axAttribute(app, kAXFocusedUIElementAttribute)),
-              let window = axElement(axAttribute(element, kAXWindowAttribute)), CFEqual(window, target),
+              let window = axElement(axAttribute(element, kAXWindowAttribute)), sameWindow(window, target),
               let range = axAttribute(element, kAXSelectedTextRangeAttribute),
               CFGetTypeID(range) == AXValueGetTypeID() else { return nil }
         var selection = CFRange()
@@ -1981,48 +2029,59 @@ final class MacHostBackend {
         }
     }
 
-    private func hasOpenFloatingChild(pid: pid_t) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return false
-        }
-        return list.contains { info in
-            guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid else { return false }
-            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            guard layer > 0 && layer <= 1000 else { return false }
-            if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0.01 { return false }
-            guard let dict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: dict) else { return false }
-            return rect.width >= 42 && rect.height >= 22
-        }
+    private func hasAttachedChild(_ surface: Surface) -> Bool {
+        !(compositedChildIDs[surface.id]?.isEmpty ?? true) ||
+            windows.values.contains { $0.parentID == surface.id && $0.instance == surface.instance }
     }
 
-    private func isFocused(_ target: AXUIElement, in app: AXUIElement, pid: pid_t? = nil) -> Bool {
-        if let pid, NSRunningApplication(processIdentifier: pid)?.isActive != true {
-            return false
-        }
-        var focused: CFTypeRef?
-        if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
-           let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
-            if CFEqual(focused, target) { return true }
-            if let pid, NSRunningApplication(processIdentifier: pid)?.isActive == true {
-                var main: CFTypeRef?
-                if AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &main) == .success,
-                   let main, CFGetTypeID(main) == AXUIElementGetTypeID(), CFEqual(main, target) {
-                    return true
-                }
-                if hasOpenFloatingChild(pid: pid) { return true }
-            }
-            return false
-        }
-        if let pid, NSRunningApplication(processIdentifier: pid)?.isActive == true {
-            var main: CFTypeRef?
-            if AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &main) == .success,
-               let main, CFGetTypeID(main) == AXUIElementGetTypeID(), CFEqual(main, target) {
-                return true
-            }
-            if hasOpenFloatingChild(pid: pid) { return true }
+    static func matchesWindowIdentity(pid: pid_t, id: CGWindowID, otherPID: pid_t, otherID: CGWindowID) -> Bool {
+        pid > 0 && pid == otherPID && id != 0 && id == otherID
+    }
+
+    private static func canHitWindow(pid: pid_t, id: CGWindowID, at point: CGPoint) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                   kCGNullWindowID) as? [[String: Any]] else { return false }
+        return hitMatches(pid: pid, id: id, at: point, windows: list)
+    }
+
+    static func hitMatches(pid: pid_t, id: CGWindowID, at point: CGPoint, windows: [[String: Any]]) -> Bool {
+        for info in windows {
+            if (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue == 0 { continue }
+            guard let raw = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: raw), frame.contains(point) else { continue }
+            guard let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { return false }
+            return matchesWindowIdentity(pid: pid, id: id, otherPID: owner, otherID: number)
         }
         return false
+    }
+
+    private func sameWindow(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool {
+        if CFEqual(lhs, rhs) { return true }
+        // Tabs may replace AX objects without replacing the native window.
+        var pid: pid_t = 0, otherPID: pid_t = 0
+        var id: CGWindowID = 0, otherID: CGWindowID = 0
+        guard AXUIElementGetPid(lhs, &pid) == .success,
+              AXUIElementGetPid(rhs, &otherPID) == .success,
+              Self.getAXWindowID?(lhs, &id) == .success,
+              Self.getAXWindowID?(rhs, &otherID) == .success else { return false }
+        return Self.matchesWindowIdentity(pid: pid, id: id, otherPID: otherPID, otherID: otherID)
+    }
+
+    private func isFocused(_ target: AXUIElement, in app: AXUIElement, pid: pid_t) -> Bool {
+        guard NSRunningApplication(processIdentifier: pid)?.isActive == true else { return false }
+        if let focused = axElement(axAttribute(app, kAXFocusedWindowAttribute)) {
+            if sameWindow(focused, target) { return true }
+            // A floating panel is only evidence for its own parent.
+            var childID: CGWindowID = 0, parentID: CGWindowID = 0
+            guard Self.getAXWindowID?(focused, &childID) == .success, childID != 0,
+                  Self.getAXWindowID?(target, &parentID) == .success, parentID != 0,
+                  let surface = windows.values.first(where: { $0.pid == pid && $0.window.windowID == parentID }) else { return false }
+            return compositedChildIDs[surface.id]?.contains(childID) == true ||
+                windows.values.contains { $0.parentID == surface.id && $0.window.windowID == childID }
+        }
+        guard let main = axElement(axAttribute(app, kAXMainWindowAttribute)) else { return false }
+        return sameWindow(main, target)
     }
 
     private static func liveWindowBounds(windowID: CGWindowID) -> CGRect? {

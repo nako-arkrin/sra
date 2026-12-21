@@ -272,6 +272,27 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeWindowIdentityRequiresMatchingProcessAndNonzeroID() {
+        XCTAssertTrue(MacHostBackend.matchesWindowIdentity(pid: 5, id: 30, otherPID: 5, otherID: 30))
+        XCTAssertFalse(MacHostBackend.matchesWindowIdentity(pid: 5, id: 30, otherPID: 5, otherID: 31))
+        XCTAssertFalse(MacHostBackend.matchesWindowIdentity(pid: 5, id: 30, otherPID: 4, otherID: 30))
+        XCTAssertFalse(MacHostBackend.matchesWindowIdentity(pid: 5, id: 0, otherPID: 5, otherID: 0))
+    }
+
+    @MainActor
+    func testMissingAccessibilityWindowOnlyAllowsVerifiedUncoveredPoint() {
+        func window(_ id: UInt32, _ x: CGFloat) -> [String: Any] {
+            [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: 8,
+             kCGWindowBounds as String: CGRect(x: x, y: 0, width: 300, height: 100).dictionaryRepresentation]
+        }
+        let list = [window(3, 100), window(2, 0)]
+        XCTAssertTrue(MacHostBackend.hitMatches(pid: 8, id: 2, at: CGPoint(x: 20, y: 10), windows: list))
+        XCTAssertFalse(MacHostBackend.hitMatches(pid: 8, id: 2, at: CGPoint(x: 120, y: 10), windows: list))
+        XCTAssertFalse(MacHostBackend.hitMatches(pid: 7, id: 2, at: CGPoint(x: 20, y: 10), windows: list))
+        XCTAssertFalse(MacHostBackend.hitMatches(pid: 8, id: 2, at: .zero, windows: []))
+    }
+
+    @MainActor
     func testOverlappingAccessibilityWindowsRequireUniqueTitle() {
         let frame = CGRect(x: 20, y: 30, width: 600, height: 400)
         let windows = [("One", frame), ("Two", frame)]
