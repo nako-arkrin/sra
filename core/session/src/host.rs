@@ -1461,6 +1461,9 @@ impl Runtime<'_> {
                     Err(error) if error.is::<sra_platform_api::ScreenRecordingDenied>() => {
                         return reject(tx, "screen_recording_denied").await;
                     }
+                    Err(error) if error.is::<sra_platform_api::ExistingWindowAccessRequired>() => {
+                        return reject(tx, "existing_window_access_required").await;
+                    }
                     Err(error) => {
                         let reason = error
                             .downcast_ref::<sra_platform_api::VirtualDisplayUnavailable>()
@@ -1494,6 +1497,9 @@ impl Runtime<'_> {
             Body::AppQuitRequest(sra_protocol::AppQuitRequest { instance })
             | Body::AppTerminate(sra_protocol::AppInstance { instance }) => {
                 let requested = instance.is_some_and(|id| {
+                    if !self.can_quit_instance(id.value, &policy) {
+                        return false;
+                    }
                     let app = self
                         .launched
                         .get(&id.value)
@@ -1735,6 +1741,16 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    // A window created by a launch handoff grants no authority over
+    // unrelated windows in the browser process, including via Quit.
+    fn can_quit_instance(&self, instance: u64, policy: &PeerPolicy) -> bool {
+        policy.allow_existing_windows
+            || self
+                .launched
+                .get(&instance)
+                .is_some_and(|launch| launch.new_instance)
+    }
+
     fn visible(&self, entry: &ManagedWindow, policy: &PeerPolicy) -> bool {
         let (Some(window), Some(instance)) = (entry.window.window, entry.window.instance) else {
             return false;
@@ -1806,7 +1822,10 @@ impl Runtime<'_> {
         let known: BTreeSet<_> = updated.keys().copied().collect();
         for entry in updated.values_mut() {
             entry.window.app = Some(entry.app.clone());
-            entry.window.can_quit = entry.window.instance.is_some();
+            entry.window.can_quit = entry
+                .window
+                .instance
+                .is_some_and(|id| self.can_quit_instance(id.value, policy));
             if entry
                 .window
                 .parent
@@ -1822,6 +1841,11 @@ impl Runtime<'_> {
             .copied()
             .collect();
         for id in removed {
+            if let Some(instance) = self.windows[&id].window.instance
+                && let Some(launch) = self.launched.get_mut(&instance.value)
+            {
+                launch.created_windows.remove(&id);
+            }
             self.remove_capture(id);
             self.stale.remove(&id);
             self.deactivate_input_window(id);
@@ -2672,6 +2696,32 @@ mod tests {
     }
 
     struct GatedVideoSetup(Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
+
+    #[test]
+    fn handoff_allows_only_the_created_window_without_process_audio_or_quit() {
+        let host = host();
+        let (tx, _) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2]);
+        runtime.windows.get_mut(&2).unwrap().window.instance = Some(AppInstanceId { value: 1 });
+        runtime.launched.insert(
+            1,
+            Launched {
+                app: runtime.windows[&1].app.clone(),
+                new_instance: false,
+                quit_owned: false,
+                created_windows: BTreeSet::from([2]),
+            },
+        );
+        let mut policy = runtime.policy().unwrap();
+        policy.allow_existing_windows = false;
+        assert!(!runtime.visible(&runtime.windows[&1], &policy));
+        assert!(runtime.visible(&runtime.windows[&2], &policy));
+        assert!(!runtime.audio_visible(&runtime.windows[&2], &policy));
+        assert!(!runtime.can_quit_instance(1, &policy));
+        policy.allow_existing_windows = true;
+        assert!(runtime.visible(&runtime.windows[&1], &policy));
+        assert!(runtime.can_quit_instance(1, &policy));
+    }
 
     #[test]
     fn popovers_keep_alpha_without_disabling_parent_video() {

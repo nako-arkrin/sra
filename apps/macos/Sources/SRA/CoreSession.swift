@@ -1089,8 +1089,10 @@ final class CoreSession: ObservableObject {
         dockBackgroundApps.remove(app.id)
         let restored = restoreDetachedWindows(for: app.id)
         if focusProxy(for: app.id) || restored { return }
-        if let proxy = proxies[app.id]?.proxy {
-            // Proxy is already running with 0 windows (e.g. Preview); activate its top menu bar without opening a window.
+        // Keep the menu bar for a running windowless instance. A stale
+        // proxy without a launch or an instance must not swallow a retry.
+        if let proxy = proxies[app.id]?.proxy,
+           launchingProxyApps.contains(app.id) || dockInstances.quitTarget(for: app.id) != nil {
             proxy.focus(window: 0)
             return
         }
@@ -1385,7 +1387,9 @@ final class CoreSession: ObservableObject {
                 #if DEBUG || SRA_EXPERIMENTAL_TRIAL
                 launchingProxyApps.remove(app)
                 #endif
-                if dockBackgroundApps.contains(app) { return }
+                if dockBackgroundApps.contains(app) || windowSurfaces.values.contains(where: {
+                    $0.app?.value == app && $0.instance?.value == instance
+                }) { return }
             }
             let token = launchWatch.launched(instance)
             StageDiagnostics.record(.client, .launchAcknowledged)
@@ -1506,7 +1510,7 @@ final class CoreSession: ObservableObject {
         } else if let rejection = payload["RequestRejected"] as? [String: Any],
                   let reason = rejection["reason"] as? String, !reason.isEmpty {
             switch reason {
-            case "application is not shared", "too many app instances in this session":
+            case "application is not shared", "too many app instances in this session", "existing_window_access_required":
                 StageDiagnostics.record(.client, .launchResult, .policy)
                 cleanupRejectedLaunchProxies()
             case "platform could not launch application":
@@ -1541,6 +1545,10 @@ final class CoreSession: ObservableObject {
 
     static func windowRejection(_ reason: String, bundle: Bundle = .main) -> String {
         switch reason {
+        case "existing_window_access_required":
+            return String(localized: "The app reused an existing window. To share it, enable access to open windows for this device in the Host’s Sharing settings.", bundle: bundle)
+        case "platform could not launch application":
+            return String(localized: "The Host could not identify a window for this launch. Try opening the app again.", bundle: bundle)
         case "screen_recording_denied": return String(localized: "Host has not authorized Screen Recording.", bundle: bundle)
         case "virtual_display_unavailable":
             return String(localized: "The Host could not create an independent virtual display. The app was not opened on a physical display.", bundle: bundle)

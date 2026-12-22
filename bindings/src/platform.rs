@@ -531,6 +531,9 @@ impl FileHandler for NativePlatform {
 fn translate_launch_response(bytes: &[u8]) -> Result<LaunchResult> {
     match bytes {
         br#""screen_recording_denied""# => Err(ScreenRecordingDenied.into()),
+        br#""existing_window_access_required""# => {
+            Err(sra_platform_api::ExistingWindowAccessRequired.into())
+        }
         br#""virtual_display_unavailable""# => Err(VirtualDisplayUnavailable::Creation.into()),
         br#""virtual_display_accessibility_denied""# => {
             Err(VirtualDisplayUnavailable::Accessibility.into())
@@ -629,6 +632,24 @@ mod tests {
                 reason
             );
         }
+    }
+
+    #[test]
+    fn preserves_window_handoff_and_existing_window_denial() {
+        let launch = translate_launch_response(
+            br#"{"instance":12,"new_instance":false,"created_windows":[51539607557]}"#,
+        )
+        .unwrap();
+        assert!(!launch.new_instance);
+        assert_eq!(
+            launch.created_windows.into_iter().collect::<Vec<_>>(),
+            [51539607557]
+        );
+        assert!(
+            translate_launch_response(br#""existing_window_access_required""#)
+                .unwrap_err()
+                .is::<sra_platform_api::ExistingWindowAccessRequired>()
+        );
     }
 
     #[test]

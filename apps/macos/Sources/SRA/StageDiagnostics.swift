@@ -43,6 +43,7 @@ enum StageDiagnostics {
         case malformed, policy, permission, unavailable, workspace, identity, eligible
         case layer, size, offscreen_inactive, other_app, sharing_policy, process_identity, virtual_display, not_in_sc
         case recording_or_stopped, accessibility, display_creation, resize, start, rgba_conversion
+        case window_handoff, existing_window_access_required
         case destroy, proxy_exit, session_ended
         case local_input_active, input_target_unavailable, screen_recording_denied
         case no_ax_window, held_input, not_focused, focus_not_confirmed, menu_recheck, text_recheck

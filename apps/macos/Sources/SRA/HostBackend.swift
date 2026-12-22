@@ -214,6 +214,9 @@ final class MacHostBackend {
     private var nextID: UInt64 = 0
     private var processes: [pid_t: (id: UInt64, launchDate: Date)] = [:]
     private var ownedLaunches: [UInt64: OwnedLaunch] = [:]
+    // Placement authority for one new window, never its whole browser process.
+    private var launchedWindows: [UInt64: OwnedLaunch] = [:]
+    private var launchingApps: Set<String> = []
     private var launchDiagnostics: [pid_t: (until: ContinuousClock.Instant, next: ContinuousClock.Instant)] = [:]
     private var screenshotFailureAt: [UInt64: ContinuousClock.Instant] = [:]
     private var sessionPolicyLogged: Set<UInt64> = []
@@ -448,6 +451,7 @@ final class MacHostBackend {
         wallpaperTask = nil
         preexistingWindowIDs.removeAll()
         placements.removeAll()
+        launchedWindows.removeAll()
         adoptedWindows.removeAll()
     }
 
@@ -670,7 +674,9 @@ final class MacHostBackend {
         return (try? JSONSerialization.data(withJSONObject: catalog), icons)
     }
 
-    func launch(_ body: Data) async -> Data? {
+    func launch(_ body: Data, open: (URL, NSWorkspace.OpenConfiguration) async throws -> NSRunningApplication = {
+        try await NSWorkspace.shared.openApplication(at: $0, configuration: $1)
+    }) async -> Data? {
         struct Launch: Decodable { let value: String; let peer: String }
         StageDiagnostics.record(.host, .launchRequest)
         var result: StageDiagnostics.Detail = .malformed
@@ -688,8 +694,10 @@ final class MacHostBackend {
             return failure
         }
         let placementEpoch = virtualDisplay.placementEpoch
-        let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).map(\.processIdentifier))
-        let existingWithWindows = Self.pidsWithVisibleLayer0Windows(existing)
+        guard launchingApps.insert(app.id).inserted else { return nil }
+        defer { launchingApps.remove(app.id) }
+        let started = CFAbsoluteTimeGetCurrent()
+        guard let before = LaunchWindows.snapshot(for: app) else { return nil }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.createsNewApplicationInstance = true
@@ -697,27 +705,74 @@ final class MacHostBackend {
         result = .policy
         guard canLaunch(app.id, for: payload.peer) else { return nil }
         result = .workspace
-        guard let process = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration) else { return nil }
-        let pid = process.processIdentifier
+        guard let returned = try? await open(url, configuration) else { return nil }
         result = .identity
-        // Allow reusing an already-running single-instance process ONLY when it had no visible windows
-        // (e.g. its previous window on the main display was closed, leaving the process idle in the background).
-        guard (!existing.contains(pid) || !existingWithWindows.contains(pid)),
-              process.bundleIdentifier == app.bundleID,
-              process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == url,
-              let instance = instanceID(for: process) else {
-            return nil
+        func validNewProcess() -> LaunchIdentity? {
+            guard let identity = LaunchIdentity(returned),
+                  identity.bundle == app.bundleID, identity.path == url,
+                  before.processes[identity.pid] == nil else { return nil }
+            return identity
         }
+
+        // Only the warm launch path needs to detect a process handoff. A
+        // forwarding process may exit before its replacement window exists.
+        if !before.processes.isEmpty {
+            var last: LaunchWindows.Match?
+            var current = before
+            for delay in [40, 60, 90, 120, 160, 200, 240, 300] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return nil }
+                guard canLaunch(app.id, for: payload.peer), connectedPeers.contains(payload.peer),
+                      virtualDisplay.placementEpoch == placementEpoch,
+                      let snapshot = LaunchWindows.snapshot(for: app) else { return nil }
+                current = snapshot
+                if let fresh = validNewProcess(), snapshot.visible.values.contains(fresh.pid) { break }
+                let candidate = snapshot.newWindow(since: before)
+                if let candidate, last == candidate,
+                   returned.isTerminated || LaunchIdentity(returned) == candidate.owner,
+                   !LaunchWindows.localAction(since: started),
+                   let process = NSRunningApplication(processIdentifier: candidate.owner.pid),
+                   LaunchIdentity(process) == candidate.owner, let instance = instanceID(for: process),
+                   let id = Self.windowID(candidate.window, instance: instance) {
+                    launchedWindows[id] = OwnedLaunch(app: app.id, peer: payload.peer, identity: candidate.owner,
+                                                       canQuit: false, placementEpoch: placementEpoch)
+                    launchDiagnostics[candidate.owner.pid] = (.now.advanced(by: .seconds(10)), .now)
+                    result = .window_handoff
+                    return try? JSONSerialization.data(withJSONObject: [
+                        "instance": instance, "new_instance": false, "created_windows": [id]
+                    ])
+                }
+                last = candidate
+            }
+            if validNewProcess() == nil {
+                // A single-instance app may merely reveal an old window.
+                let owners = Set(current.visible.values)
+                guard !owners.isEmpty else { return nil }
+                guard model.policy.allowsOpenWindow(appID: app.id, authenticatedPeerID: payload.peer) else {
+                    result = .existing_window_access_required
+                    return Data(#""existing_window_access_required""#.utf8)
+                }
+                let pid = owners.contains(returned.processIdentifier) ? returned.processIdentifier
+                    : (owners.count == 1 ? owners.first : nil)
+                guard let pid, let identity = current.processes[pid], before.processes[pid] == identity,
+                      let process = NSRunningApplication(processIdentifier: pid),
+                      LaunchIdentity(process) == identity, let instance = instanceID(for: process) else { return nil }
+                result = .ok
+                return try? JSONSerialization.data(withJSONObject: [
+                    "instance": instance, "new_instance": false, "created_windows": []
+                ])
+            }
+        }
+
+        guard let identity = validNewProcess(), let instance = instanceID(for: returned) else { return nil }
         guard canLaunch(app.id, for: payload.peer) else {
             result = .policy
-            process.terminate()
+            returned.terminate()
             return nil
         }
-        guard let identity = LaunchIdentity(process) else { return nil }
         ownedLaunches[instance] = OwnedLaunch(app: app.id, peer: payload.peer, identity: identity,
                                              canQuit: true, placementEpoch: placementEpoch)
         let now = ContinuousClock.now
-        launchDiagnostics[pid] = (now.advanced(by: .seconds(10)), now)
+        launchDiagnostics[identity.pid] = (now.advanced(by: .seconds(10)), now)
         result = .ok
         return try? JSONSerialization.data(withJSONObject: ["instance": instance, "new_instance": true, "created_windows": []])
     }
@@ -786,25 +841,6 @@ final class MacHostBackend {
             ids.insert(wid)
         }
         return ids
-    }
-
-    private static func pidsWithVisibleLayer0Windows(_ pids: Set<pid_t>) -> Set<pid_t> {
-        guard !pids.isEmpty,
-              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-        var result: Set<pid_t> = []
-        for entry in list {
-            guard let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pids.contains(pid),
-                  let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  layer == 0,
-                  let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bounds),
-                  rect.width >= 100, rect.height >= 60 else { continue }
-            result.insert(pid)
-        }
-        return result
     }
 
     static func matchesQuitTarget(_ owned: LaunchIdentity, current: LaunchIdentity?) -> Bool {
@@ -1011,7 +1047,7 @@ final class MacHostBackend {
                   app.launchURL != nil else { reportCandidate("sharing_policy"); continue }
             guard let instance = instanceID(for: process),
                   let id = Self.windowID(window.windowID, instance: instance) else { reportCandidate("process_identity"); continue }
-            let sheetParent = (window.title ?? "").isEmpty ? next.values.first {
+            let sheetParent = launchedWindows[id] == nil && (window.title ?? "").isEmpty ? next.values.first {
                 $0.pid == owner.processID && $0.window.windowLayer == 0 && $0.parentID == nil
                     && ($0.window.frame.width > window.frame.width + 4 || $0.window.frame.height > window.frame.height + 4)
                     && $0.window.frame.intersects(window.frame)
@@ -1161,6 +1197,10 @@ final class MacHostBackend {
                            "width": Int(rect.width), "height": Int(rect.height)]
             ]])
         }
+        launchedWindows = launchedWindows.filter { id, launch in
+            processes[launch.identity.pid]?.launchDate == launch.identity.launchedAt &&
+                (next[id] != nil || (windows[id] == nil && Self.liveWindowBounds(windowID: CGWindowID(truncatingIfNeeded: id)) != nil))
+        }
         windows = next
         placements = placements.filter { next[$0.key] != nil }
         compositedChildIDs = nextComposited
@@ -1193,7 +1233,7 @@ final class MacHostBackend {
               let process = NSRunningApplication(processIdentifier: surface.pid),
               !process.isTerminated, let recorded = processes[surface.pid],
               process.launchDate == recorded.launchDate else { return false }
-        let owned = ownedLaunches[surface.instance]
+        let owned = launchedWindows[surface.id] ?? ownedLaunches[surface.instance]
         let isOwner = owned.map { launch in
             connectedPeers.contains(launch.peer) && canLaunch(launch.app, for: launch.peer) &&
                 (launch.identity == LaunchIdentity(process) ||

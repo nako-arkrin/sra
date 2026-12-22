@@ -35,6 +35,17 @@ impl std::fmt::Display for ScreenRecordingDenied {
 
 impl std::error::Error for ScreenRecordingDenied {}
 
+#[derive(Debug)]
+pub struct ExistingWindowAccessRequired;
+
+impl std::fmt::Display for ExistingWindowAccessRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("existing_window_access_required")
+    }
+}
+
+impl std::error::Error for ExistingWindowAccessRequired {}
+
 #[derive(Clone, Copy, Debug)]
 pub enum VirtualDisplayUnavailable {
     Creation,

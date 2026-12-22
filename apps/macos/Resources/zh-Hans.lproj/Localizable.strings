@@ -81,6 +81,8 @@
 "The Host has not authorized Accessibility to place windows on the virtual display. The app was not opened on a physical display." = "主机未授权辅助功能，无法将窗口放到虚拟显示器上；应用未在实体显示器上打开。";
 "Input was not sent because the Host could not verify the target window." = "主机无法确认目标窗口，未发送输入。";
 "The app opened on the Host, but no shareable window was found." = "应用已在主机打开，但没有找到可共享的窗口";
+"The app reused an existing window. To share it, enable access to open windows for this device in the Host’s Sharing settings." = "应用复用了已有窗口。如需共享，请在被控端的“共享”设置中为此设备开启“允许访问已打开的窗口”。";
+"The Host could not identify a window for this launch. Try opening the app again." = "被控端未能识别本次启动的窗口，请重新打开应用。";
 "A window was found, but no picture has arrived yet." = "已找到窗口，但还没收到画面";
 "Close the last remote window?" = "关闭最后一个远程窗口？";
 "Keep Running on the Host" = "在主机后台继续运行";

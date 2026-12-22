@@ -172,6 +172,8 @@ final class LaunchStageWatchTests: XCTestCase {
                        "主机无法创建独立虚拟显示器，应用未在实体显示器上打开。")
         XCTAssertEqual(CoreSession.windowRejection("virtual_display_accessibility_denied", bundle: bundle),
                        "主机未授权辅助功能，无法将窗口放到虚拟显示器上；应用未在实体显示器上打开。")
+        XCTAssertTrue(CoreSession.windowRejection("existing_window_access_required", bundle: bundle)
+            .contains("允许访问已打开的窗口"))
     }
 
     @MainActor
