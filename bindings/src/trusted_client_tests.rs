@@ -1365,7 +1365,7 @@ fn shared_drive_over_paired_quic() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
     fs::write(root.join("sample.txt"), b"example")?;
-    std::os::unix::fs::symlink("/", &root.join("outside"))?;
+    std::os::unix::fs::symlink("/", root.join("outside"))?;
     with_event_handle(|host, he| {
         with_event_handle(|client, ce| {
             static SNAPSHOT: &[u8] = b"[]";
