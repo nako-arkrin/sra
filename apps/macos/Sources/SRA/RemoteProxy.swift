@@ -327,6 +327,19 @@ enum RemoteProxyHelper {
         appItem.submenu = submenu
         let channel = ProxyChannel(input: .standardInput, output: .standardOutput)
         var windows: [UInt64: RemoteWindow] = [:]
+        func presentPopovers(for id: UInt64) {
+            guard let window = windows[id] else { return }
+            if let parentID = window.surface.parent?.value, let parent = windows[parentID] {
+                window.presentChildIfReady(on: parent)
+            }
+            // A menu belonging to a sheet can arrive before both ancestors.
+            var pending = [window]
+            while let parent = pending.popLast() {
+                for child in windows.values where child.surface.parent?.value == parent.surface.id {
+                    if child.presentChildIfReady(on: parent) { pending.append(child) }
+                }
+            }
+        }
         let menu = RemoteMenuBar(applicationItem: appItem) { input in
             guard windows[input.window.value]?.acceptsRemoteInteraction == true else { return }
             channel.send(.init(kind: .input, id: input.window.value, input: input))
@@ -397,6 +410,7 @@ enum RemoteProxyHelper {
                     channel.send(.init(kind: .close, id: surface.id))
                 }
                 window.didSetMinimized = { minimized in
+                    if !minimized { presentPopovers(for: surface.id) }
                     if minimized, keyID == surface.id {
                         keyID = nil
                         menu.update(window: nil, items: [])
@@ -418,15 +432,10 @@ enum RemoteProxyHelper {
                     channel.send(.init(kind: .focus, id: surface.id))
                 }
                 windows[surface.id] = window
-                if let parentID = surface.parent?.value, let parentWindow = windows[parentID] {
-                    window.positionRelative(to: parentWindow)
-                    if let childNSWindow = window.window {
-                        childNSWindow.level = parentWindow.window?.level ?? .normal
-                        parentWindow.window?.addChildWindow(childNSWindow, ordered: .above)
-                    }
-                    window.showWindow(nil)
-                    window.window?.orderFront(nil)
-                } else {
+                window.firstFrameReady = { presentPopovers(for: surface.id) }
+                // A popup may arrive before its parent. Neither attaching nor
+                // ordering it is safe until both have actual content.
+                if surface.parent == nil {
                     window.showWindow(nil)
                     window.window?.makeKeyAndOrderFront(nil)
                     NSRunningApplication.current.activate(options: .activateAllWindows)
@@ -434,6 +443,9 @@ enum RemoteProxyHelper {
                 }
             case .close:
                 let window = windows.removeValue(forKey: message.id)
+                for child in windows.values where child.surface.parent?.value == message.id {
+                    child.hideChild()
+                }
                 contexts.removeValue(forKey: message.id)
                 if keyID == message.id {
                     keyID = nil
@@ -478,7 +490,8 @@ enum RemoteProxyHelper {
                     app.activate()
                     return
                 }
-                guard let window = windows[message.id]?.window else { return }
+                guard let target = windows[message.id],
+                      let window = windows[target.surface.parent?.value ?? message.id]?.window else { return }
                 if window.isMiniaturized { window.deminiaturize(nil) }
                 window.makeKeyAndOrderFront(nil)
                 NSRunningApplication.current.activate(options: .activateAllWindows)
@@ -533,6 +546,7 @@ enum RemoteProxyHelper {
                     if keyID == message.id { menu.update(window: message.id, items: []) }
                 }
                 windows[message.id]?.setReconnecting(reconnecting)
+                if !reconnecting { presentPopovers(for: message.id) }
             case .latency:
                 if let window = windows[message.id] {
                     var sample = message.latency

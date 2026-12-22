@@ -1748,11 +1748,11 @@ final class CoreSession: ObservableObject {
             if latency != nil {
                 _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
             }
-            proxy.yieldActivation()
+            if surface.parent == nil { proxy.yieldActivation() }
             let channel = proxy.channel
             channel.send(.init(kind: .open, id: id, surface: surface, localIME: remoteWindowContext,
                                paused: remoteInputPaused, latency: latency, showLatencyOverlay: showLatencyOverlay,
-                               syncSize: remoteWindowResize, wallpaper: wallpapers[app.device.id],
+                               syncSize: remoteWindowResize, wallpaper: surface.parent == nil ? wallpapers[app.device.id] : nil,
                                hostName: app.device.name, hostModel: hostModels[app.device.id], appName: app.name,
                                animateEntry: firstWindowTransition.claim(isChild: surface.parent != nil)))
             if let frame = pendingFrame {

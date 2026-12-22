@@ -155,8 +155,12 @@ struct WindowCaptureSize: Equatable {
                 let (lx, ly) = queue[head]
                 head += 1
                 let x = minX + lx, y = minY + ly
-                let o = pixelOffset(x, y)
-                rgba[o] = 0; rgba[o + 1] = 0; rgba[o + 2] = 0; rgba[o + 3] = 0
+                // A region flowing into the interior is probably actual menu
+                // content. Leave it intact rather than punching a square hole.
+                if abs(x - cx) == radius - 1 || abs(y - cy) == radius - 1 {
+                    queue.removeAll(keepingCapacity: true)
+                    break
+                }
                 for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                     let nx = lx + dx, ny = ly + dy
                     guard nx >= 0, nx < radius, ny >= 0, ny < radius else { continue }
@@ -177,6 +181,10 @@ struct WindowCaptureSize: Equatable {
                         queue.append((nx, ny))
                     }
                 }
+            }
+            for (lx, ly) in queue {
+                let o = pixelOffset(minX + lx, minY + ly)
+                rgba[o] = 0; rgba[o + 1] = 0; rgba[o + 2] = 0; rgba[o + 3] = 0
             }
         }
     }

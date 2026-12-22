@@ -50,6 +50,19 @@ final class WindowCaptureTests: XCTestCase {
         )
     }
 
+    func testCornerMattePreservesSolidMenuAndSquareEdges() {
+        let width = 160, height = 60
+        for value in [UInt8(255), 0] {
+            var pixels = [UInt8](repeating: value, count: width * height * 4)
+            for i in stride(from: 3, to: pixels.count, by: 4) { pixels[i] = 255 }
+            let original = pixels
+            pixels.withUnsafeMutableBufferPointer {
+                WindowCaptureSize.stripCornerMatte(from: $0.baseAddress!, width: width, height: height)
+            }
+            XCTAssertTrue(original == pixels)
+        }
+    }
+
     func testStripCornerMatteClearsUniformWhiteCornersWithoutTouchingInterior() {
         let w = 20, h = 20
         var pixels = [UInt8](repeating: 0, count: w * h * 4)

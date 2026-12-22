@@ -2,6 +2,120 @@ import XCTest
 @testable import SRA
 
 final class LaunchStageWatchTests: XCTestCase {
+    @MainActor
+    private func makePopover() -> RemoteWindow {
+        let surface = RemoteSurface(window: .init(value: 2), app: nil, title: "Popup",
+                                    bounds: .init(x: 30, y: 50, width: 80, height: 48), parent: .init(value: 1))
+        return RemoteWindow(surface: surface, deliver: { _ in XCTFail("Unexpected input") })
+    }
+
+    @MainActor
+    func testPopoverSkipsLoadingAndWaitsForPaintAfterReconnect() async throws {
+        let child = makePopover()
+        let canvas = try XCTUnwrap(child.window?.contentView as? RemoteCanvas)
+        XCTAssertTrue(child.isWaitingForFrame)
+        XCTAssertFalse(canvas.showsWaitingForFrame)
+        XCTAssertNil(canvas.indicator.superview)
+        XCTAssertFalse(child.acceptsRemoteInteraction)
+        XCTAssertEqual(canvas.layer?.cornerRadius, 0)
+        child.showFrameFailure { XCTFail("Unexpected retry") }
+        XCTAssertFalse(canvas.indicator.failed)
+        var count = 0
+        child.firstFrameReady = { count += 1 }
+        var pixels = Data(repeating: 255, count: 80 * 48 * 4)
+        child.display(pixels, width: 80, height: 48)
+        XCTAssertEqual(count, 0)
+        pixels[0...3] = Data(count: 4)
+        pixels[4] = 0
+        child.display(pixels, width: 80, height: 48)
+        XCTAssertEqual(count, 1)
+        XCTAssertTrue(child.acceptsRemoteInteraction)
+        child.setReconnecting(true)
+        child.showInterruption { XCTFail("Unexpected retry") }
+        XCTAssertFalse(canvas.indicator.interrupted)
+        child.display(pixels, width: 80, height: 48)
+        child.setReconnecting(false)
+        try await Task.sleep(for: .milliseconds(115))
+        XCTAssertFalse(child.acceptsRemoteInteraction)
+        XCTAssertFalse(canvas.showsWaitingForFrame)
+        XCTAssertEqual(count, 1)
+        child.display(pixels, width: 80, height: 48)
+        XCTAssertEqual(count, 2)
+    }
+
+    @MainActor
+    func testPopoverAttachesOnlyAfterBothFramesAndDetachesOnInterruption() throws {
+        let surface = RemoteSurface(window: .init(value: 1), app: nil, title: "Parent",
+                                    bounds: .init(x: 0, y: 0, width: 400, height: 300))
+        let parent = RemoteWindow(surface: surface, deliver: { _ in })
+        let child = makePopover()
+        let window = try XCTUnwrap(parent.window)
+        let popup = try XCTUnwrap(child.window)
+        for w in [window, popup] {
+            w.alphaValue = 0
+            w.ignoresMouseEvents = true
+        }
+        window.orderFront(nil)
+        defer {
+            child.hideChild()
+            window.orderOut(nil)
+        }
+        XCTAssertTrue(window.isVisible)
+        var pixels = Data(repeating: 120, count: 16)
+        child.display(pixels, width: 2, height: 2)
+        XCTAssertTrue(child.isWaitingForFrame, "Premultiplied translucent white is still blank")
+        pixels[3] = 255
+        child.display(pixels, width: 2, height: 2)
+        XCTAssertTrue(child.acceptsRemoteInteraction)
+        XCTAssertFalse(child.presentChildIfReady(on: parent))
+        XCTAssertNil(popup.parent)
+        parent.display(pixels, width: 2, height: 2)
+        XCTAssertTrue(child.presentChildIfReady(on: parent))
+        XCTAssertTrue(popup.parent === window)
+        XCTAssertFalse(child.presentChildIfReady(on: parent))
+        child.setReconnecting(true)
+        XCTAssertNil(popup.parent)
+        XCTAssertFalse(popup.isVisible)
+        child.setReconnecting(false)
+        XCTAssertFalse(child.presentChildIfReady(on: parent))
+    }
+
+    @MainActor
+    func testSmallPopoverTracksLetterboxedPictureWithoutMainWindowMinimumSize() throws {
+        let surface = RemoteSurface(window: .init(value: 1), app: nil, title: "Parent",
+                                    bounds: .init(x: 0, y: 0, width: 800, height: 400))
+        let parent = RemoteWindow(surface: surface, deliver: { _ in })
+        let window = try XCTUnwrap(parent.window)
+        window.setContentSize(NSSize(width: 400, height: 400))
+        window.center()
+        parent.display(Data(repeating: 255, count: 8 * 4 * 4), width: 8, height: 4)
+        let child = makePopover()
+        child.resize(.init(width: 100, height: 60))
+        let popup = try XCTUnwrap(child.window)
+        XCTAssertEqual(popup.frame.size, NSSize(width: 100, height: 60))
+        child.positionRelative(to: parent)
+        XCTAssertEqual(popup.frame.size, NSSize(width: 50, height: 30))
+        XCTAssertEqual(popup.frame.minX, window.frame.minX + 15, accuracy: 1)
+        XCTAssertEqual(popup.frame.maxY, window.frame.maxY - 125, accuracy: 1)
+        XCTAssertFalse(popup.isVisible)
+    }
+
+    @MainActor
+    func testBlankPopoverHasDeadlineAndClosingCancelsIt() async throws {
+        let white = Data(repeating: 255, count: 80 * 48 * 4)
+        let closed = makePopover()
+        closed.display(white, width: 80, height: 48)
+        closed.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        let child = makePopover()
+        let ready = expectation(description: "White content is eventually presented")
+        child.firstFrameReady = { ready.fulfill() }
+        child.display(white, width: 80, height: 48)
+        XCTAssertFalse(child.acceptsRemoteInteraction)
+        await fulfillment(of: [ready], timeout: 2)
+        XCTAssertTrue(child.acceptsRemoteInteraction)
+        XCTAssertTrue(closed.isWaitingForFrame)
+    }
+
     func testWindowSatisfiesOnlyItsOwnLaunchAndFirstFrameSettlesWindow() {
         var watch = LaunchStageWatch()
         let first = watch.launched(1)

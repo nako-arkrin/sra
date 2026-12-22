@@ -209,6 +209,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private var liveResizeStart: LiveResize?
     private var lastResizeRequest: ContinuousClock.Instant?
     private var pendingImage: CGImage?
+    private var blankFrameTask: Task<Void, Never>?
+    private var blankFrame: CGImage?
+    var firstFrameReady: (() -> Void)?
     var didClose: (() -> Void)?
     var requestClose: (() -> Void)?
     var didSetMinimized: ((Bool) -> Void)?
@@ -241,7 +244,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             : Self.contentSize(surface.bounds, synchronized: requestResize != nil)
         self.requestResize = isChild ? nil : requestResize
         hostContentSize = size
-        canvas = RemoteCanvas(id: surface.id, localIME: localIME, waitingForFrame: true, wallpaper: wallpaper,
+        canvas = RemoteCanvas(id: surface.id, localIME: localIME, waitingForFrame: true,
+                              showsConnectionUI: !isChild, wallpaper: wallpaper,
                               hostName: hostName, hostModel: hostModel, appName: appName, animateEntry: animateEntry,
                               onDropFiles: onDropFiles, deliver: deliver)
         let style: NSWindow.StyleMask = isChild
@@ -273,12 +277,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             window.isOpaque = false
             window.backgroundColor = .clear
             canvas.layer?.backgroundColor = NSColor.clear.cgColor
-            if #available(macOS 26.0, *) {
-                canvas.clippingCornerRadius = 16
-            } else {
-                canvas.clippingCornerRadius = 10
-            }
-            window.invalidateShadow()
+            // The captured alpha already describes the actual shape, including
+            // unequal corner radii, square edges and popover arrows.
+            window.animationBehavior = .none
         } else {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
@@ -303,7 +304,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if !isChild {
             window.center()
         }
-        if requestResize != nil {
+        if self.requestResize != nil {
             canvas.layer?.masksToBounds = true
             applyHostSize()
         }
@@ -373,7 +374,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             width: bounds.width,
             height: bounds.height
         )
-        hostContentSize = Self.contentSize(surface.bounds, synchronized: requestResize != nil)
+        hostContentSize = Self.contentSize(surface.bounds, synchronized: isFloatingChild || requestResize != nil)
         applyHostSize()
         if let pendingImage { display(pendingImage) }
     }
@@ -390,6 +391,10 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     func setReconnecting(_ reconnecting: Bool) {
         if reconnecting {
+            if isFloatingChild {
+                hideChild()
+                canvas.setWaitingForFrame(true)
+            }
             liveResizeStart = nil
             lastResizeRequest = nil
             pendingResize = nil
@@ -444,6 +449,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        cancelBlankFrame()
+        firstFrameReady = nil
         didClose?()
     }
 
@@ -505,6 +512,28 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         requestResize(.init(width: max(1, Int(width.rounded())), height: max(1, Int(height.rounded()))), resizeRequestID)
     }
 
+    func hideChild() {
+        guard isFloatingChild, let window else { return }
+        cancelBlankFrame()
+        window.parent?.removeChildWindow(window)
+        window.orderOut(nil)
+    }
+
+    @discardableResult
+    func presentChildIfReady(on parent: RemoteWindow) -> Bool {
+        guard isFloatingChild, surface.parent?.value == parent.surface.id,
+              acceptsRemoteInteraction, parent.acceptsRemoteInteraction,
+              let window, let parentWindow = parent.window, parentWindow.isVisible,
+              !parentWindow.isMiniaturized, window.parent !== parentWindow else { return false }
+        positionRelative(to: parent)
+        window.level = parentWindow.level
+        window.parent?.removeChildWindow(window)
+        parentWindow.addChildWindow(window, ordered: .above)
+        window.orderFront(nil)
+        window.invalidateShadow()
+        return true
+    }
+
     func positionRelative(to parent: RemoteWindow) {
         guard isFloatingChild,
               let window,
@@ -513,7 +542,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
               let childBounds = surface.bounds,
               let parentX = parentBounds.x, let parentY = parentBounds.y,
               let childX = childBounds.x, let childY = childBounds.y else { return }
-        let parentFrame = parentWindow.frame
+        // Match the rendered pixels even when the remote picture is letterboxed.
+        let parentFrame = parentWindow.convertToScreen(parent.canvas.convert(parent.canvas.imageRect, to: nil))
+        guard !parentFrame.isEmpty else { return }
         let scaleX = parentBounds.width > 0 ? parentFrame.width / CGFloat(parentBounds.width) : 1
         let scaleY = parentBounds.height > 0 ? parentFrame.height / CGFloat(parentBounds.height) : 1
         let width = CGFloat(childBounds.width) * scaleX
@@ -544,11 +575,12 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
     func showInterruption(retry: @escaping () -> Void) {
         setReconnecting(true)
+        guard !isFloatingChild else { return }
         canvas.indicator.showInterruption(retry: retry)
     }
 
     func showFrameFailure(retry: @escaping () -> Void) {
-        guard canvas.isWaitingForFrame, !canvas.reconnecting else { return }
+        guard !isFloatingChild, canvas.isWaitingForFrame, !canvas.reconnecting else { return }
         canvas.indicator.fail(String(localized: "No picture received. Check Screen Recording permission on the remote Mac."), retry: retry)
     }
 
@@ -575,6 +607,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     var allowsContextPoll: Bool { canvas.allowsContextPoll }
 
     func display(_ data: Data, width: Int, height: Int) {
+        guard !isFloatingChild || !canvas.reconnecting else { return }
         guard width > 0, height > 0, width <= 4096, height <= 2160,
               data.count == width * height * 4,
               let provider = CGDataProvider(data: data as CFData),
@@ -584,7 +617,47 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { return }
+        if isFloatingChild, canvas.isWaitingForFrame, Self.looksBlank(data, width: width, height: height) {
+            // Chromium can publish an empty backing surface before painting.
+            // Never restart the deadline: a genuinely white popup must still open.
+            blankFrame = image
+            if blankFrameTask == nil {
+                blankFrameTask = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(66)) } catch { return }
+                    guard let self, let image = self.blankFrame, self.canvas.isWaitingForFrame,
+                          !self.canvas.reconnecting else { return }
+                    self.display(image)
+                }
+            }
+            return
+        }
         display(image)
+    }
+
+    private static func looksBlank(_ data: Data, width: Int, height: Int) -> Bool {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            for y in stride(from: 0, to: height, by: max(1, height / 48)) {
+                for x in stride(from: 0, to: width, by: max(1, width / 64)) {
+                    let i = (y * width + x) * 4
+                    let alpha = Int(bytes[i + 3])
+                    if alpha > 16, Int(min(bytes[i], bytes[i + 1], bytes[i + 2])) < alpha - 6 { return false }
+                }
+            }
+            return true
+        }
+    }
+
+    private func cancelBlankFrame() {
+        blankFrameTask?.cancel()
+        blankFrameTask = nil
+        blankFrame = nil
+    }
+
+    private func finishFirstFrame() {
+        cancelBlankFrame()
+        finishEntry()
+        firstFrameReady?()
+        if window?.isKeyWindow == true { canvas.refreshTextContext() }
     }
 
     private func display(_ image: CGImage) {
@@ -610,12 +683,12 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let wasWaiting = canvas.isWaitingForFrame
         canvas.recordDragFrame()
         canvas.setWaitingForFrame(false)
-        if wasWaiting { finishEntry() }
-        if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
+        if wasWaiting { finishFirstFrame() }
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
 
     func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool, deadlineNs: UInt64) -> Bool {
+        guard !isFloatingChild || !canvas.reconnecting else { return false }
         guard width > 0, height > 0, width <= 4096, height <= 2160 else { return false }
         let previous = canvas.imageRect
         if requestResize != nil, hostContentSize.width > 0 {
@@ -627,8 +700,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let wasWaiting = canvas.isWaitingForFrame
         canvas.recordDragFrame()
         canvas.setWaitingForFrame(false)
-        if wasWaiting { finishEntry() }
-        if wasWaiting, window?.isKeyWindow == true { canvas.refreshTextContext() }
+        if wasWaiting { finishFirstFrame() }
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
         return true
     }
@@ -745,6 +817,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var localIME: Bool
     private let composition = NSTextField(labelWithString: "")
     let indicator: WaitingFrameIndicator
+    private let showsConnectionUI: Bool
     private var animateEntry: Bool
     private var latencyHUD: StageLatencyHUD?
 
@@ -759,7 +832,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     func setWaitingForFrame(_ waiting: Bool) {
         guard waiting != isWaitingForFrame else { return }
         isWaitingForFrame = waiting
-        if !reconnecting { indicator.show(waiting, revealFrame: !waiting && animateEntry) }
+        if showsConnectionUI, !reconnecting { indicator.show(waiting, revealFrame: !waiting && animateEntry) }
         if !waiting { animateEntry = false }
     }
     var stageLatency: StageLatency? {
@@ -806,9 +879,9 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var requestTextContext: ((String) -> Void)?
     var reconnecting = false {
         didSet {
-            if reconnecting {
+            if showsConnectionUI && reconnecting {
                 indicator.showInterruption()
-            } else {
+            } else if showsConnectionUI {
                 indicator.show(isWaitingForFrame)
             }
             if reconnecting {
@@ -840,17 +913,8 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var requestResync: (() -> Void)?
     var onBeforePaste: (() -> Void)?
     var acceptsFileDrops: Bool { acceptsRemoteInteraction && onDropFiles != nil }
-    var clippingCornerRadius: CGFloat = 0 {
-        didSet { applyClippingCornerRadius() }
-    }
     var compositionView: NSView { composition }
 
-    private func applyClippingCornerRadius() {
-        guard clippingCornerRadius > 0 else { return }
-        layer?.cornerRadius = clippingCornerRadius
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = true
-    }
     private let videoLayer = AVSampleBufferDisplayLayer()
     var videoRendererBusy: Bool { !videoLayer.sampleBufferRenderer.isReadyForMoreMediaData }
     private var videoFormat: CMVideoFormatDescription?
@@ -884,11 +948,12 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
-    init(id: UInt64, localIME: Bool = false, waitingForFrame: Bool = false, wallpaper: Data? = nil,
+    init(id: UInt64, localIME: Bool = false, waitingForFrame: Bool = false, showsConnectionUI: Bool = true, wallpaper: Data? = nil,
          hostName: String = "", hostModel: String? = nil, appName: String = "", animateEntry: Bool = false,
          onDropFiles: ((RemoteFileDrop) -> Void)? = nil,
          deliver: @escaping (RemoteInput) -> Void) {
         self.id = id
+        self.showsConnectionUI = showsConnectionUI
         indicator = WaitingFrameIndicator(preview: wallpaper, name: hostName, model: hostModel, appName: appName)
         self.animateEntry = animateEntry
         self.isWaitingForFrame = waitingForFrame
@@ -909,15 +974,17 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         composition.backgroundColor = .textBackgroundColor
         composition.isHidden = true
         addSubview(composition)
-        indicator.translatesAutoresizingMaskIntoConstraints = false
-        indicator.show(waitingForFrame)
-        addSubview(indicator, positioned: .below, relativeTo: composition)
-        NSLayoutConstraint.activate([
-            indicator.leadingAnchor.constraint(equalTo: leadingAnchor),
-            indicator.trailingAnchor.constraint(equalTo: trailingAnchor),
-            indicator.topAnchor.constraint(equalTo: topAnchor),
-            indicator.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+        if showsConnectionUI {
+            indicator.translatesAutoresizingMaskIntoConstraints = false
+            indicator.show(waitingForFrame)
+            addSubview(indicator, positioned: .below, relativeTo: composition)
+            NSLayoutConstraint.activate([
+                indicator.leadingAnchor.constraint(equalTo: leadingAnchor),
+                indicator.trailingAnchor.constraint(equalTo: trailingAnchor),
+                indicator.topAnchor.constraint(equalTo: topAnchor),
+                indicator.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+        }
         registerForDraggedTypes([.fileURL])
     }
 
@@ -927,13 +994,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
 
     override func layout() {
         super.layout()
-        applyClippingCornerRadius()
         updateVideoLayerFrame()
-    }
-
-    override func updateLayer() {
-        super.updateLayer()
-        applyClippingCornerRadius()
     }
 
     func updateVideoLayerFrame() {

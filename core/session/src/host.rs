@@ -1979,11 +1979,20 @@ impl Runtime<'_> {
         }
     }
 
+    fn video_for_window(&self, window: u64) -> Option<Arc<dyn VideoEncoder>> {
+        // A popup's alpha mask is part of its shape. Keep it in the lossless
+        // path even if animated content would normally trigger video encoding.
+        if self.windows.get(&window)?.window.parent.is_some() {
+            return None;
+        }
+        self.video_encoder.clone()
+    }
+
     fn start_capture(&mut self, work: CaptureWork) {
         let window = work.window;
         let live = self.capture_live.clone();
         let platform = self.host.platform.clone();
-        let video = self.video_encoder.clone();
+        let video = self.video_for_window(window);
         let compression = self.compression;
         let read_start = Instant::now();
         let media_us = crate::media::now_us();
@@ -2530,7 +2539,7 @@ mod tests {
                 let work = self.capture_work(window, slot);
                 let captured = work.capture(
                     self.host.platform.as_ref(),
-                    self.video_encoder.as_deref(),
+                    self.video_for_window(window).as_deref(),
                     self.compression,
                 );
                 self.finish_capture(captured, CaptureDisposition::Commit);
@@ -2663,6 +2672,19 @@ mod tests {
     }
 
     struct GatedVideoSetup(Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
+
+    #[test]
+    fn popovers_keep_alpha_without_disabling_parent_video() {
+        let host = host();
+        let (tx, _) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2]);
+        runtime.video_encoder = Some(Arc::new(GatedVideoSetup(Mutex::new(None))));
+        runtime.windows.get_mut(&2).unwrap().window.parent = Some(WindowId { value: 1 });
+        assert!(runtime.video_for_window(1).is_some());
+        assert!(runtime.video_for_window(2).is_none());
+        runtime.windows.get_mut(&2).unwrap().window.parent = None;
+        assert!(runtime.video_for_window(2).is_some());
+    }
 
     impl VideoEncoder for GatedVideoSetup {
         fn encode(&self, _: u64, _: &Image, _: bool) -> Result<EncodedVideo> {
