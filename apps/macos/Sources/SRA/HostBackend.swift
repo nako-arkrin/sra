@@ -402,7 +402,7 @@ final class MacHostBackend {
         case "reset_input":
             releaseInput()
             return Data()
-        case "focus": return await focusWindow(body)
+        case "focus": return focusWindow(body)
         case "client_display":
             struct Metrics: Decodable { let width: UInt32; let height: UInt32; let scale: UInt32 }
             if let metrics = try? JSONDecoder().decode(Metrics.self, from: body) {
@@ -1432,8 +1432,8 @@ final class MacHostBackend {
                       height: min(height, max(60, requested.height)))
     }
 
-    private func focusWindow(_ body: Data) async -> Data? {
-        guard !stopped, AXIsProcessTrusted(), screenRecordingAllowed(), !HostLocalInput.isActive(),
+    private func focusWindow(_ body: Data) -> Data? {
+        guard !stopped, buttons == 0, keys.isEmpty, AXIsProcessTrusted(), screenRecordingAllowed(), !HostLocalInput.isActive(),
               let id = try? JSONDecoder().decode(UInt64.self, from: body),
               let surface = windows[id], model.policy.shares(surface.app.id),
               surface.app.launchURL != nil,
@@ -1441,13 +1441,15 @@ final class MacHostBackend {
               let launchDate = process.launchDate,
               launchDate == processes[surface.pid]?.launchDate else { return Data() }
         let app = AXUIElementCreateApplication(surface.pid)
+        inputFocusConfirmedAt = 0
         guard let target = accessibilityWindow(surface, in: app) else {
             Self.activateProcess(surface.pid, windowID: surface.window.windowID)
             return Data()
         }
         if !isFocused(target, in: app, pid: surface.pid) {
-            inputFocusConfirmedAt = 0
-            _ = await focusSurface(surface, target: target, in: app, process: process)
+            // The control stream is synchronous. Issue the raise here and let the
+            // actual input verify it, instead of making the first click wait twice.
+            raiseSurface(surface, target: target, in: app)
         }
         return Data()
     }
@@ -1496,30 +1498,41 @@ final class MacHostBackend {
         _ = NSRunningApplication(processIdentifier: pid)?.activate(options: windowID == 0 ? .activateAllWindows : [])
     }
 
+    private func raiseSurface(_ surface: Surface, target: AXUIElement, in app: AXUIElement) {
+        Self.activateProcess(surface.pid, windowID: surface.window.windowID)
+        // An attached Chromium panel does not mean its parent is frontmost.
+        // Raise the parent group without taking focus away from a sheet.
+        if hasAttachedChild(surface) {
+            if !isFocused(target, in: app, pid: surface.pid) {
+                _ = AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+            }
+            return
+        }
+        _ = AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        _ = AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+        _ = AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, target)
+    }
+
     private func focusSurface(_ surface: Surface, target: AXUIElement, in app: AXUIElement,
-                              process: NSRunningApplication) async -> Bool {
+                              process: NSRunningApplication, pointerVerified: () -> Bool) async -> Bool {
         var current = target
         var retry = false
         return await Self.raiseAndConfirmFocusAsync(shouldAbort: {
             self.stopped || HostLocalInput.isActive() || process.isTerminated ||
-                self.windows[surface.id]?.instance != surface.instance ||
+                self.windows[surface.id]?.pid != surface.pid ||
                 !self.model.policy.shares(surface.app.id)
         }, raise: {
             if retry, let fresh = self.accessibilityWindow(surface, in: app, exactIDOnly: true) {
                 current = fresh
             }
             retry = true
-            Self.activateProcess(surface.pid, windowID: surface.window.windowID)
-            if self.hasAttachedChild(surface) { return true }
-            _ = AXUIElementSetAttributeValue(current, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            _ = AXUIElementPerformAction(current, kAXRaiseAction as CFString)
-            _ = AXUIElementSetAttributeValue(current, kAXMainAttribute as CFString, kCFBooleanTrue)
-            _ = AXUIElementSetAttributeValue(current, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            _ = AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, current)
+            self.raiseSurface(surface, target: current, in: app)
             // Chromium may publish focus asynchronously even when an AX setter fails.
             return true
         }, focused: {
-            self.isFocused(current, in: app, pid: surface.pid)
+            self.isFocused(current, in: app, pid: surface.pid) || pointerVerified()
         })
     }
 
@@ -1557,7 +1570,11 @@ final class MacHostBackend {
               surface.app.launchURL != nil,
               let process = NSRunningApplication(processIdentifier: surface.pid),
               let launchDate = process.launchDate,
-              launchDate == processes[surface.pid]?.launchDate else { return Data() }
+              launchDate == processes[surface.pid]?.launchDate else {
+            // An empty reply means success to Rust. Never record a press that
+            // was discarded during a window enumeration gap.
+            return Data(#""input_target_unavailable""#.utf8)
+        }
         let pid = surface.pid
         let app = AXUIElementCreateApplication(pid)
         let localActivity = Data(#""local_input_active""#.utf8)
@@ -1580,43 +1597,41 @@ final class MacHostBackend {
             && inputTarget?.launchDate == launchDate
         var target: AXUIElement?
         var verifiedBounds: CGRect?
-        if cachedMatches, let cachedWindow = inputWindow, isContinuous,
+        func verifyPointer() -> Bool {
+            guard keys.isEmpty, buttons == 0 || cachedMatches,
+                  !HostLocalInput.isActive(), !process.isTerminated,
+                  let bounds = Self.verifiedPointerBounds(input.event, pid: pid, id: surface.window.windowID,
+                      active: process.isActive, windows: CGWindowListCopyWindowInfo(
+                          [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]])
+            else { return false }
+            verifiedBounds = bounds
+            return true
+        }
+        // A pointer-only press has no AX focus to cache. Keep checking the
+        // actual window under the pointer through the matching release.
+        if !isFloatingChild, cachedMatches, buttons != 0, inputWindow == nil, input.event.pointer != nil {
+            guard verifyPointer() else { return unresolved("held_input") }
+        } else if cachedMatches, let cachedWindow = inputWindow, isContinuous,
            now - inputFocusConfirmedAt < 0.15 {
             target = cachedWindow
         } else {
             target = accessibilityWindow(surface, in: app)
         }
-        if !isFloatingChild && target == nil {
+        if !isFloatingChild && target == nil && verifiedBounds == nil {
             if !hover && buttons == 0 && keys.isEmpty && Self.canRaiseForInput(input.event, previousButtons: 0) {
                 Self.activateProcess(pid, windowID: surface.window.windowID)
                 for _ in 0..<3 {
+                    if verifyPointer() { break }
                     try? await Task.sleep(for: .milliseconds(15))
                     guard !HostLocalInput.isActive(), !Task.isCancelled else { return localActivity }
-                    guard !stopped, !process.isTerminated, windows[surface.id]?.instance == surface.instance,
+                    guard !stopped, !process.isTerminated, windows[surface.id]?.pid == pid, screenRecordingAllowed(),
                           model.policy.shares(surface.app.id) else { return unresolved("no_ax_window") }
                     target = accessibilityWindow(surface, in: app)
                     if target != nil { break }
                 }
             }
-            if target == nil {
-                // Without an AX handle, only allow pointer events over the verified
-                // topmost native window. Never infer a keyboard target from the PID.
-                guard let point = input.event.pointer, process.isActive,
-                      let bounds = Self.liveWindowBounds(windowID: surface.window.windowID),
-                      Self.canHitWindow(pid: pid, id: surface.window.windowID,
-                          at: CGPoint(x: bounds.minX + max(0, min(0.999, point.x)) * bounds.width,
-                                      y: bounds.minY + max(0, min(0.999, point.y)) * bounds.height)) else {
-                    return hover ? Data() : unresolved("no_ax_window")
-                }
-                if !cachedMatches {
-                    guard buttons == 0, keys.isEmpty else { return unresolved("held_input") }
-                    releaseInput()
-                    inputTarget = (pid, surface.window.windowID, launchDate, bounds)
-                }
-                verifiedBounds = bounds
-                inputWindow = nil
-                inputBoundsCachedAt = 0
-                inputFocusConfirmedAt = 0
+            if target == nil && verifiedBounds == nil && !verifyPointer() {
+                return hover ? Data() : unresolved("no_ax_window")
             }
         }
         if isFloatingChild {
@@ -1633,34 +1648,45 @@ final class MacHostBackend {
             if !sameTarget && (buttons != 0 || !keys.isEmpty) { return unresolved("held_input") }
             let recentlyFocused = sameTarget && process.isActive && isContinuous
                 && (now - inputFocusConfirmedAt) < 0.15
-            var focusedNow = recentlyFocused || isFocused(resolvedTarget, in: app, pid: pid)
-            if !focusedNow {
-                guard buttons == 0, keys.isEmpty else { return unresolved("held_input") }
-                let previous = sameTarget ? buttons : 0
-                guard Self.canRaiseForInput(input.event, previousButtons: previous) else {
+            if !recentlyFocused && !isFocused(resolvedTarget, in: app, pid: pid) {
+                if buttons != 0 || !keys.isEmpty {
+                    guard sameTarget, verifyPointer() else { return unresolved("held_input") }
+                } else if Self.canRaiseForInput(input.event, previousButtons: 0) {
+                    guard !HostLocalInput.isActive() else { return localActivity }
+                    guard await focusSurface(surface, target: resolvedTarget, in: app, process: process,
+                                             pointerVerified: verifyPointer) else {
+                        return HostLocalInput.isActive() ? localActivity : unresolved("focus_not_confirmed")
+                    }
+                    guard !stopped, !process.isTerminated, windows[surface.id]?.pid == pid,
+                          model.policy.shares(surface.app.id), screenRecordingAllowed() else {
+                        return unresolved("focus_not_confirmed")
+                    }
+                    if verifiedBounds == nil, let fresh = accessibilityWindow(surface, in: app, exactIDOnly: true) {
+                        resolvedTarget = fresh
+                        target = fresh
+                    }
+                } else {
                     return hover ? Data() : unresolved("not_focused")
                 }
-                guard !HostLocalInput.isActive() else { return localActivity }
-                guard await focusSurface(surface, target: resolvedTarget, in: app, process: process) else {
-                    return HostLocalInput.isActive() ? localActivity : unresolved("focus_not_confirmed")
+            }
+            if verifiedBounds == nil {
+                if !sameTarget {
+                    releaseInput()
+                    inputTarget = (pid, surface.window.windowID, launchDate, surface.window.frame)
+                    inputBoundsCachedAt = 0
                 }
-                guard !stopped, !process.isTerminated, windows[input.window.value]?.instance == surface.instance,
-                      model.policy.shares(surface.app.id), screenRecordingAllowed() else { return Data() }
-                if let fresh = accessibilityWindow(surface, in: app, exactIDOnly: true) {
-                    resolvedTarget = fresh
-                    target = fresh
-                }
-                focusedNow = true
+                inputWindow = resolvedTarget
+                if !recentlyFocused { inputFocusConfirmedAt = CFAbsoluteTimeGetCurrent() }
             }
-            if !sameTarget {
-                releaseInput()
-                inputTarget = (pid, surface.window.windowID, launchDate, surface.window.frame)
-                inputBoundsCachedAt = 0
-            }
-            inputWindow = resolvedTarget
-            if focusedNow && !recentlyFocused {
-                inputFocusConfirmedAt = CFAbsoluteTimeGetCurrent()
-            }
+        }
+        if let verifiedBounds {
+            // This proves only this pointer event. Never extend it to typing,
+            // scrolling, menu commands or a later click.
+            if !cachedMatches { releaseInput() }
+            inputTarget = (pid, surface.window.windowID, launchDate, verifiedBounds)
+            inputWindow = nil
+            inputBoundsCachedAt = 0
+            inputFocusConfirmedAt = 0
         }
         guard !HostLocalInput.isActive() else { return localActivity }
         let flags = RemoteInput.flags(input.modifiers)
@@ -1711,8 +1737,7 @@ final class MacHostBackend {
                     inputBoundsCachedAt = now
                 }
             }
-            pointer = CGPoint(x: frame.minX + max(0, min(0.999, point.x)) * frame.width,
-                              y: frame.minY + max(0, min(0.999, point.y)) * frame.height)
+            pointer = Self.pointerLocation(point, in: frame)
             if buttonChanged {
                 HostLocalInput.recordSynthetic(.mouseMoved)
                 CGWarpMouseCursorPosition(pointer)
@@ -2023,7 +2048,9 @@ final class MacHostBackend {
         guard let target = inputTarget, let remoteEventSource, AXIsProcessTrusted(),
               NSRunningApplication(processIdentifier: target.pid)?.launchDate == target.launchDate else { return }
         for key in keys {
-            CGEvent(keyboardEventSource: remoteEventSource, virtualKey: key, keyDown: false)?.postToPid(target.pid)
+            let event = CGEvent(keyboardEventSource: remoteEventSource, virtualKey: key, keyDown: false)
+            event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+            event?.postToPid(target.pid)
         }
         let bounds = inputWindow.flatMap(accessibilityBounds).map(target.bounds.union) ?? target.bounds
         Self.mouseCancellationEvents(source: remoteEventSource, buttons: buttons, bounds: bounds,
@@ -2041,6 +2068,7 @@ final class MacHostBackend {
             [drag, up].compactMap { type in
                 guard let event = CGEvent(mouseEventSource: source, mouseType: type,
                                           mouseCursorPosition: outside, mouseButton: button) else { return nil }
+                event.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
                 event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
                 event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
                 return event
@@ -2057,10 +2085,25 @@ final class MacHostBackend {
         pid > 0 && pid == otherPID && id != 0 && id == otherID
     }
 
-    private static func canHitWindow(pid: pid_t, id: CGWindowID, at point: CGPoint) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                   kCGNullWindowID) as? [[String: Any]] else { return false }
-        return hitMatches(pid: pid, id: id, at: point, windows: list)
+    private static func pointerLocation(_ point: RemoteInput.Pointer, in frame: CGRect) -> CGPoint {
+        CGPoint(x: frame.minX + max(0, min(0.999, point.x)) * frame.width,
+                y: frame.minY + max(0, min(0.999, point.y)) * frame.height)
+    }
+
+    // Use one front-to-back snapshot for both the current geometry and hit
+    // test. A window may have moved to another display since the last scan.
+    static func verifiedPointerBounds(_ event: RemoteInput.Event, pid: pid_t, id: CGWindowID, active: Bool,
+                                      windows: @autoclosure () -> [[String: Any]]?) -> CGRect? {
+        guard active, let point = event.pointer, event.key == nil, event.scroll == nil,
+              !event.requiresWindowContext, let list = windows(),
+              let target = list.first(where: {
+                  ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id &&
+                  ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+              }),
+              let raw = target[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: raw), !bounds.isEmpty,
+              hitMatches(pid: pid, id: id, at: pointerLocation(point, in: bounds), windows: list) else { return nil }
+        return bounds
     }
 
     static func hitMatches(pid: pid_t, id: CGWindowID, at point: CGPoint, windows: [[String: Any]]) -> Bool {

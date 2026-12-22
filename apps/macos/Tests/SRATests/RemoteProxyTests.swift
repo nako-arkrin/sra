@@ -268,6 +268,9 @@ final class RemoteProxyTests: XCTestCase {
                                                             bounds: bounds, windowID: 29)
         XCTAssertEqual(events.map(\.type), [.leftMouseDragged, .leftMouseUp])
         XCTAssertTrue(events.allSatisfy { !bounds.contains($0.location) && !control.contains($0.location) })
+        XCTAssertTrue(events.allSatisfy {
+            $0.getIntegerValueField(.eventSourceUserData) == HostLocalInput.syntheticTag
+        })
         XCTAssertEqual(events.last?.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent), 29)
     }
 
@@ -290,6 +293,45 @@ final class RemoteProxyTests: XCTestCase {
         XCTAssertFalse(MacHostBackend.hitMatches(pid: 8, id: 2, at: CGPoint(x: 120, y: 10), windows: list))
         XCTAssertFalse(MacHostBackend.hitMatches(pid: 7, id: 2, at: CGPoint(x: 20, y: 10), windows: list))
         XCTAssertFalse(MacHostBackend.hitMatches(pid: 8, id: 2, at: .zero, windows: []))
+    }
+
+    @MainActor
+    func testDelayedFocusOnlyAcceptsPointerOnUncoveredPartOfLiveWindow() {
+        let frame = CGRect(x: 1920, y: -200, width: 1000, height: 720)
+        func info(_ pid: Int, _ id: Int, _ bounds: CGRect) -> [String: Any] {
+            [kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id,
+             kCGWindowBounds as String: bounds.dictionaryRepresentation]
+        }
+        let covered = CGRect(x: 2420, y: -200, width: 500, height: 720)
+        let target = info(8, 2, frame)
+        func point(_ x: Double, buttons: UInt32 = 1) -> RemoteInput.Event {
+            .init(pointer: .init(x: x, y: 0.25, buttons: buttons))
+        }
+        func verified(_ event: RemoteInput.Event, _ list: [[String: Any]]) -> CGRect? {
+            MacHostBackend.verifiedPointerBounds(event, pid: 8, id: 2, active: true, windows: list)
+        }
+        let windows = [info(8, 3, covered), target]
+        XCTAssertEqual(verified(point(0.25), windows), frame)
+        XCTAssertEqual(verified(point(0.25, buttons: 0), windows), frame)
+        XCTAssertNil(verified(point(0.75), windows))
+        XCTAssertNil(verified(point(0.75, buttons: 0), [info(9, 4, covered), target]))
+        XCTAssertNil(verified(point(0.25), [info(9, 2, frame)]))
+        XCTAssertNil(verified(point(0.25), []))
+        XCTAssertNil(MacHostBackend.verifiedPointerBounds(point(0.25), pid: 8, id: 2, active: false, windows: windows))
+    }
+
+    @MainActor
+    func testPointerVerificationCannotAuthorizeKeysTextMenusOrScroll() {
+        let list: [[String: Any]] = [[kCGWindowNumber as String: 2, kCGWindowOwnerPID as String: 8,
+                                     kCGWindowBounds as String: CGRect(x: 5, y: 7, width: 900, height: 600).dictionaryRepresentation]]
+        let events: [RemoteInput.Event] = [
+            .init(key: .init(usage: 4, pressed: true)), .init(text: "a"),
+            .init(menuAction: "item"), .init(scroll: .init(dx: 5, dy: 0)),
+            .init(pointer: .init(x: 0.5, y: 0.5, buttons: 1), text: "a")
+        ]
+        for event in events {
+            XCTAssertNil(MacHostBackend.verifiedPointerBounds(event, pid: 8, id: 2, active: true, windows: list))
+        }
     }
 
     @MainActor

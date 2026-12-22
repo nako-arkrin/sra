@@ -476,6 +476,7 @@ impl Host {
             paused,
             input: InputState::default(),
             pointer_buttons: BTreeMap::new(),
+            key_windows: BTreeMap::new(),
             interrupted_buttons: 0,
             local_input_paused: false,
             active_input_windows: BTreeSet::new(),
@@ -706,6 +707,7 @@ struct Runtime<'a> {
     paused: BTreeSet<u64>,
     input: InputState,
     pointer_buttons: BTreeMap<u64, u32>,
+    key_windows: BTreeMap<u32, u64>,
     interrupted_buttons: u32,
     local_input_paused: bool,
     active_input_windows: BTreeSet<u64>,
@@ -1060,6 +1062,10 @@ impl Runtime<'_> {
                             }
                             Err(error) => return Err(error),
                         }
+                    } else if allowed && let Some(window) = event.window {
+                        // A final event for an already dismissed popup can arrive
+                        // after the next window's mouse-down.
+                        self.release_window_input(window.value);
                     } else {
                         self.release_input();
                     }
@@ -1319,6 +1325,13 @@ impl Runtime<'_> {
     }
 
     fn record_input(&mut self, event: &sra_protocol::InputEvent) {
+        if let (Some(window), Some(input_event::Event::Key(key))) = (event.window, &event.event) {
+            if key.pressed {
+                self.key_windows.entry(key.usage).or_insert(window.value);
+            } else {
+                self.key_windows.remove(&key.usage);
+            }
+        }
         if let (Some(window), Some(input_event::Event::Pointer(pointer))) =
             (event.window, &event.event)
         {
@@ -1336,9 +1349,20 @@ impl Runtime<'_> {
 
     fn release_input(&mut self) {
         self.pointer_buttons.clear();
+        self.key_windows.clear();
         if self.input != InputState::default() {
             self.interrupted_buttons |= self.input.buttons;
             self.host.platform.reset(self.input.reset());
+        }
+    }
+
+    fn release_window_input(&mut self, id: u64) {
+        // A click can dismiss a different window between down and up. Only
+        // cancel the gesture if the target holding input actually went away.
+        if self.key_windows.values().any(|&window| window == id) {
+            self.release_input();
+        } else {
+            self.release_pointer_buttons(id);
         }
     }
 
@@ -1525,6 +1549,9 @@ impl Runtime<'_> {
             }
             Body::WindowFocus(reference) => {
                 if let Some(window) = reference.window
+                    && !self.paused.contains(&window.value)
+                    && self.input.buttons == 0
+                    && self.input.keys.is_empty()
                     && self
                         .windows
                         .get(&window.value)
@@ -1557,7 +1584,6 @@ impl Runtime<'_> {
                     self.paused.insert(window.value);
                     self.host.platform.stop_capture(window.value);
                     self.deactivate_input_window(window.value);
-                    self.release_input();
                 }
             }
             Body::WindowRestore(reference) => {
@@ -1722,6 +1748,7 @@ impl Runtime<'_> {
     }
 
     fn deactivate_input_window(&mut self, id: u64) {
+        self.release_window_input(id);
         self.active_input_windows.remove(&id);
         if self.active_input_windows.is_empty() {
             self.local_input_paused = false;
@@ -1794,9 +1821,6 @@ impl Runtime<'_> {
             .filter(|id| !updated.contains_key(id))
             .copied()
             .collect();
-        if !removed.is_empty() {
-            self.release_input();
-        }
         for id in removed {
             self.remove_capture(id);
             self.stale.remove(&id);
@@ -2466,6 +2490,7 @@ mod tests {
             paused: BTreeSet::new(),
             input: InputState::default(),
             pointer_buttons: BTreeMap::new(),
+            key_windows: BTreeMap::new(),
             interrupted_buttons: 0,
             local_input_paused: false,
             active_input_windows: BTreeSet::new(),
@@ -2813,6 +2838,45 @@ mod tests {
         assert_eq!(decoder.image(), Some(&latest));
         assert!(harness.frames.try_recv().is_err());
         harness.stop().await
+    }
+
+    #[test]
+    fn deactivation_only_interrupts_the_window_holding_input() {
+        let platform = Arc::new(MockPlatform::default());
+        let host = Host::new(Identity::generate(), Trust::default(), platform.clone());
+        let (tx, _) = mpsc::channel(2);
+        let mut runtime = capture_runtime(&host, tx, &[1, 2]);
+        let key = |pressed| sra_protocol::InputEvent {
+            window: Some(WindowId { value: 1 }),
+            event: Some(input_event::Event::Key(sra_protocol::Key {
+                usage: 4,
+                pressed,
+            })),
+            ..Default::default()
+        };
+        runtime.record_input(&key(true));
+        runtime.deactivate_input_window(2);
+        assert!(platform.take_resets().is_empty());
+        runtime.deactivate_input_window(1);
+        assert_eq!(platform.take_resets()[0].keys, BTreeSet::from([4]));
+        assert!(runtime.key_windows.is_empty());
+
+        runtime.record_input(&key(true));
+        runtime.record_input(&key(false));
+        runtime.record_input(&sra_protocol::InputEvent {
+            window: Some(WindowId { value: 2 }),
+            event: Some(input_event::Event::Pointer(sra_protocol::Pointer {
+                buttons: 1,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        runtime.deactivate_input_window(1);
+        assert!(platform.take_resets().is_empty());
+        assert_eq!(runtime.input.buttons, 1);
+        runtime.deactivate_input_window(2);
+        assert_eq!(platform.take_resets()[0].buttons, 1);
+        assert_eq!(runtime.input.buttons, 0);
     }
 
     #[test]

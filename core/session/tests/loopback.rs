@@ -252,6 +252,78 @@ async fn paired_catalog_does_not_replace_another_clients_suspended_session() -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_another_window_does_not_cancel_a_click() -> Result<()> {
+    tokio::time::timeout(WAIT, async {
+        let (fixture, mut client) = CatalogLoopback::start().await?;
+        let mut windows = Vec::new();
+        for _ in 0..2 {
+            client.channels.control.tx.send(launch("editor")).await?;
+            let Body::WindowCreate(created) =
+                until(&mut client, |b| matches!(b, Body::WindowCreate(_))).await?
+            else {
+                unreachable!()
+            };
+            windows.push(created.window.context("missing window ID")?);
+        }
+        let pointer = |buttons| InputEvent {
+            window: Some(windows[0]),
+            event: Some(input_event::Event::Pointer(sra_protocol::Pointer {
+                x: 0.5,
+                y: 0.5,
+                buttons,
+                click_count: Some(1),
+            })),
+            ..Default::default()
+        };
+        let platform = &fixture.platform;
+        platform.take_resets(); // Discard teardown of the fixture's pairing session.
+        let send = |buttons| Body::InputEvent(pointer(buttons));
+        client.channels.input.tx.send(send(1)).await?;
+        while platform.inputs().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A browser can dismiss a separate popup on mouse-down, before mouse-up.
+        platform.set_window_hidden(windows[1].value, true);
+        let removed = until(&mut client, |b| matches!(b, Body::WindowDestroy(_))).await?;
+        assert_eq!(
+            removed,
+            Body::WindowDestroy(WindowRef {
+                window: Some(windows[1])
+            })
+        );
+        assert_eq!(platform.take_resets(), []);
+        client
+            .channels
+            .input
+            .tx
+            .send(Body::InputEvent(InputEvent {
+                window: Some(windows[1]),
+                event: Some(input_event::Event::Pointer(Default::default())),
+                ..Default::default()
+            }))
+            .await?;
+        client.channels.input.tx.send(send(0)).await?;
+        while platform.inputs().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(platform.inputs(), [pointer(1), pointer(0)]);
+        assert!(platform.take_resets().is_empty());
+
+        // Losing the pressed window itself still cancels a held button.
+        client.channels.input.tx.send(send(1)).await?;
+        while platform.inputs().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        platform.set_window_hidden(windows[0].value, true);
+        until(&mut client, |b| matches!(b, Body::WindowDestroy(_))).await?;
+        assert_eq!(platform.take_resets()[0].buttons, 1);
+        client.close();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_window_stays_paused_through_rescans_and_reconnect() -> Result<()> {
     tokio::time::timeout(WAIT, async {
         let (mut fixture, mut client) = CatalogLoopback::start().await?;
