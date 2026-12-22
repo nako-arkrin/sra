@@ -130,8 +130,8 @@ impl Source {
             return;
         }
         let mut samples = [0i16; 480];
-        for (x, b) in samples.iter_mut().zip(pcm.chunks_exact(2)) {
-            *x = i16::from_le_bytes([b[0], b[1]]);
+        for (x, &b) in samples.iter_mut().zip(pcm.as_chunks::<2>().0) {
+            *x = i16::from_le_bytes(b);
         }
         let mut packet = [0; SIZE];
         if !matches!(self.codec.encode(&samples, &mut packet), Ok(SIZE)) {
@@ -347,8 +347,8 @@ impl Receiver {
                         }
                     }
                     let mut pcm = [0; AUDIO_PCM_BYTES];
-                    for (b, x) in pcm.chunks_exact_mut(2).zip(samples) {
-                        b.copy_from_slice(&x.to_le_bytes());
+                    for (b, x) in pcm.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+                        *b = x.to_le_bytes();
                     }
                     deliver(id, t.pts, &pcm);
                     t.pts += STEP;
