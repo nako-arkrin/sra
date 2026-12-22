@@ -118,6 +118,7 @@ private final class EventContext {
     private var frameInbox = RemoteFrameInbox()
     let audio = RemoteAudioPlayer()
     let mediaClock = MediaClock()
+    let outgoingVideo = VideoBacklog()
     let videoCodec = VideoToolboxCodec()
 
     init(_ session: CoreSession, generation: UUID, trust: CoreTrust) {
@@ -431,6 +432,9 @@ final class CoreSession: ObservableObject {
                         let contextObject = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
                         let data = Data(bytes: json, count: Int(count))
                         guard let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                        if message["event"] as? String == "reconnecting" {
+                            contextObject.outgoingVideo.reset()
+                        }
                         if message["event"] as? String == "reconnecting" ||
                            (message["data"] as? [String: Any])?["WindowCreate"] != nil {
                             contextObject.separateFrames()
@@ -478,6 +482,15 @@ final class CoreSession: ObservableObject {
                     }
                     let owner = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
                     let receivedNs = DispatchTime.now().uptimeNanoseconds
+                    guard let ticket = owner.outgoingVideo.reserve(window: window, keyframe: keyframe, resync: { [weak owner] in
+                        DispatchQueue.main.async {
+                            guard let owner, let session = owner.session, session.generation == owner.generation else { return }
+                            session.sendRemoteCommand(["command": "resync", "window": window])
+                        }
+                    }) else {
+                        sra_release_video(data, count)
+                        return
+                    }
                     let deadline = owner.mediaClock.deadline(pts: sra_media_time_us(), arrivalNs: receivedNs, video: window)
                     // The proxy writer may outlive the session. The final Data owner releases Rust memory.
                     let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: data), count: Int(count),
@@ -485,8 +498,8 @@ final class CoreSession: ObservableObject {
                         sra_release_video(pointer.assumingMemoryBound(to: UInt8.self), UInt(length))
                     })
                     DispatchQueue.main.async {
-                        guard let session = owner.session, session.generation == owner.generation else { return }
-                        session.displayRemoteVideo(payload, window: window, width: Int(width), height: Int(height),
+                        guard ticket.valid, let session = owner.session, session.generation == owner.generation else { return }
+                        session.displayRemoteVideo(payload, ticket: ticket, window: window, width: Int(width), height: Int(height),
                                                    codec: codec, keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
                     }
                 }
@@ -1572,18 +1585,18 @@ final class CoreSession: ObservableObject {
         }
     }
 
-    private func displayRemoteVideo(_ data: Data, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64, deadlineNs deadline: UInt64) {
+    private func displayRemoteVideo(_ data: Data, ticket: VideoBacklog.Ticket, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64, deadlineNs deadline: UInt64) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         guard connected != nil, !disconnecting, reconnectSnapshot?.missing.contains(window) != true else { return }
         if let app = remoteWindows[window] {
             if launchWatch.end(window: window) { recordFirstFrame(window) }
-            proxies[app]?.proxy.channel.displayVideo(data, id: window, width: width, height: height,
+            proxies[app]?.proxy.channel.displayVideo(data, ticket: ticket, id: window, width: width, height: height,
                                                      codec: codec, keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
         } else if pendingWindows[window] != nil {
             openPendingWindow(window)
             if let app = remoteWindows[window] {
                 if launchWatch.end(window: window) { recordFirstFrame(window) }
-                proxies[app]?.proxy.channel.displayVideo(data, id: window, width: width, height: height,
+                proxies[app]?.proxy.channel.displayVideo(data, ticket: ticket, id: window, width: width, height: height,
                                                          codec: codec, keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
             }
         }
@@ -1808,6 +1821,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func removeRemoteWindow(_ id: UInt64) {
+        mediaContext?.outgoingVideo.reset(id)
         pendingWindows.removeValue(forKey: id)
         windowLatencyThrottles.removeValue(forKey: id)
         deactivateProxy(id)
@@ -1988,6 +2002,7 @@ final class CoreSession: ObservableObject {
     #endif
 
     private func closeRemoteWindows(preservingBackground: Bool = false) {
+        mediaContext?.outgoingVideo.reset()
         stageLatency = nil
         summaryLatencyThrottle = LatencyThrottle()
         stopRemoteAudio()

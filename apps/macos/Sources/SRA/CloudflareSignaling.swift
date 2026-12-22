@@ -770,6 +770,13 @@ final class CloudflareHostSignalingDaemon: @unchecked Sendable {
 }
 
 enum CloudflareClientSignaling {
+    // The offer round trip includes the host gathering its own candidates.
+    // Preserve a wider retry window if there is no advertised alternative.
+    static func punchTimeoutMs(offerMs: Int, hasDirect: Bool) -> Int {
+        let estimate = min(1_000, max(0, offerMs)) * 2 + 300
+        return min(2_200, max(hasDirect ? 750 : 1_800, estimate))
+    }
+
     fileprivate static func parseDirectEndpoints(from json: [String: Any]) -> [String] {
         let raw = ((json["direct"] as? [String]) ?? []) + ((json["ipv6"] as? [String]) ?? [])
         var out: [String] = []
@@ -883,6 +890,7 @@ enum CloudflareClientSignaling {
                 return NegotiationResult(bridge: nil, directEndpoints: [])
             }
 
+            let offerStart = DispatchTime.now().uptimeNanoseconds
             let negotiated: (token: Data?, hostCandidates: [String], direct: [String]) = await withTaskGroup(
                 of: (Data?, [String], [String])?.self
             ) { group in
@@ -926,9 +934,11 @@ enum CloudflareClientSignaling {
 
             ws.cancel(with: .normalClosure, reason: nil)
 
+            let timeout = punchTimeoutMs(offerMs: Int((DispatchTime.now().uptimeNanoseconds - offerStart) / 1_000_000),
+                                         hasDirect: !negotiated.direct.isEmpty)
             guard let token = negotiated.token, !negotiated.hostCandidates.isEmpty,
                   let outcome = SignalingUDPPunch.punchHole(on: fd, peerCandidates: negotiated.hostCandidates,
-                                                            token: token, timeoutMs: 1_800),
+                                                            token: token, timeoutMs: timeout),
                   let bridge = SignalingUDPBridge(punchedFD: fd, outcome: outcome, hostQuicPort: nil) else {
                 Darwin.close(fd)
                 return NegotiationResult(bridge: nil, directEndpoints: negotiated.direct)

@@ -22,10 +22,6 @@ pub(crate) struct AdaptiveFec {
     healthy: u8,
 }
 impl AdaptiveFec {
-    pub fn loss(&mut self) {
-        self.level = 2;
-        self.healthy = 0;
-    }
     pub fn sample(&mut self, sent: u64, lost: u64) {
         let count = sent.saturating_sub(self.previous.0);
         let losses = lost.saturating_sub(self.previous.1);
@@ -165,12 +161,19 @@ pub(crate) async fn send(
     f: &FrameUpdate,
     profile: (usize, usize),
     span: Duration,
+    audio_active: bool,
 ) -> Option<Sent> {
     let mut packets = Packets::new(f, profile)?;
     let l = packets.layout;
     let start = tokio::time::Instant::now();
     let mut paced = Duration::ZERO;
+    // Shorten the FIFO ahead of Opus while sound is actually flowing.
+    // Yield between half-batches without introducing another pacing timer.
+    let queue_limit = if audio_active { 8 } else { 16 };
     for i in 0..l.total() {
+        if audio_active && i % 4 == 2 {
+            tokio::task::yield_now().await;
+        }
         if i > 0 && i % 4 == 0 {
             let before = tokio::time::Instant::now();
             let at = start + span * i as u32 / l.total() as u32;
@@ -181,9 +184,8 @@ pub(crate) async fn send(
                 tokio::task::yield_now().await;
             }
         }
-        // Cap queued video at about sixteen packets. Audio uses the reserved
-        // headroom, and the writer enforces one deadline across all waits.
-        while conn.datagram_send_buffer_space() < 64 * 1024 - 16 * SIZE {
+        // The writer enforces one deadline across all waits.
+        while conn.datagram_send_buffer_space() < 64 * 1024 - queue_limit * SIZE {
             tokio::time::sleep(Duration::from_micros(200)).await;
         }
         conn.send_datagram_wait(packets.packet(i).into())
@@ -292,6 +294,11 @@ fn long(b: &[u8], i: usize) -> u64 {
 struct Track {
     last: u64,
     fenced: u64,
+    // A fence covers the numbers since the previous fence (including gaps).
+    // Remember the first deadline covering each range, not one per window.
+    fences: BTreeMap<u64, Instant>,
+    last_rtt: Option<Duration>,
+    jitter: Duration,
     deadline: Option<Instant>,
     waiting_key: bool,
     retries: u8,
@@ -303,9 +310,8 @@ impl Track {
         self.last = number;
         self.pending.retain(|&n, _| n > number);
         self.reliable.retain(|&n, _| n > number);
-        if self.last >= self.fenced {
-            self.deadline = None;
-        }
+        self.fences.retain(|&end, _| end > number);
+        self.deadline = self.fences.first_key_value().map(|(_, &at)| at);
     }
 }
 #[derive(Default)]
@@ -365,6 +371,7 @@ impl Receiver {
     pub fn requested(&mut self, id: u64, now: Instant) {
         if let Some(t) = self.tracks.get_mut(&id) {
             t.waiting_key = true;
+            t.fences.clear();
             t.retries = 0;
             t.deadline = Some(now + Duration::from_millis(300));
             t.reliable.clear();
@@ -456,10 +463,25 @@ impl Receiver {
                 t.fenced = t.fenced.max(number);
                 return;
             }
-            t.fenced = t.fenced.max(number);
-            t.deadline.get_or_insert(
-                now + (rtt / 2).clamp(Duration::from_millis(20), Duration::from_millis(50)),
-            );
+            if number <= t.fenced {
+                return;
+            }
+            t.fenced = number;
+            if let Some(previous) = t.last_rtt.replace(rtt) {
+                t.jitter =
+                    (t.jitter * 3 + previous.abs_diff(rtt).min(Duration::from_millis(50))) / 4;
+            }
+            let wait = (rtt / 2 + t.jitter * 2)
+                .clamp(Duration::from_millis(20), Duration::from_millis(50));
+            // Five pending datagrams and two ordered frames fit this window.
+            // Merge excess hints without ever extending the oldest gap.
+            let at = if t.fences.len() >= 8 {
+                t.fences.pop_last().unwrap().1
+            } else {
+                now + wait
+            };
+            t.fences.insert(number, at);
+            t.deadline.get_or_insert(at);
         }
     }
     pub fn deadline(&self) -> Option<Instant> {
@@ -474,6 +496,7 @@ impl Receiver {
                 t.deadline = (t.retries < 3).then(|| now + Duration::from_millis(300 << t.retries));
                 t.reliable.clear();
                 t.waiting_key = true;
+                t.fences.clear();
                 t.pending.retain(|&n, _| n > t.fenced);
                 self.resyncs += 1;
                 return Some(id);
@@ -552,6 +575,42 @@ mod tests {
         assert_eq!(r.pop_ready(), Some(next));
         assert!(r.deadline().is_none());
     }
+    #[test]
+    fn each_fence_gets_its_own_wait_even_when_the_last_frame_is_late() {
+        let mut r = rx();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        r.fence(7, 2, now, ms(30));
+        r.fence(7, 3, now + ms(16), ms(30));
+        assert_eq!(r.deadline(), Some(now + ms(20)));
+        r.push(&packets(&frame(2, 42), (8, 1))[0]);
+        assert_eq!(r.pop_ready().unwrap().number, 2);
+        assert_eq!(r.deadline(), Some(now + ms(36)));
+        assert_eq!(r.expire(now + ms(21)), None);
+        r.push(&packets(&frame(3, 42), (8, 1))[0]);
+        assert_eq!(r.pop_ready().unwrap().number, 3);
+        assert_eq!(r.deadline(), None);
+        assert_eq!(r.resyncs, 0);
+    }
+
+    #[test]
+    fn new_or_duplicate_hints_cannot_postpone_real_loss() {
+        let mut r = rx();
+        let now = Instant::now();
+        r.fence(7, 2, now, Duration::ZERO);
+        for n in 2..200 {
+            r.fence(
+                7,
+                n,
+                now + Duration::from_millis(10),
+                Duration::from_millis(90),
+            );
+        }
+        assert_eq!(r.tracks[&7].fences.len(), 8);
+        assert_eq!(r.expire(now + Duration::from_millis(20)), Some(7));
+        assert!(r.tracks[&7].fences.is_empty());
+    }
+
     #[test]
     fn whole_or_unrepairable_frame_retries_until_refresh() {
         for partial in [false, true] {
@@ -647,8 +706,6 @@ mod tests {
         assert_eq!(a.profile(), (4, 2));
         a.sample(600, 5);
         assert_eq!(a.profile(), (8, 2));
-        a.loss();
-        assert_eq!(a.profile(), (4, 2));
     }
     #[tokio::test]
     async fn loopback_with_two_erased_shards() -> anyhow::Result<()> {
@@ -663,7 +720,7 @@ mod tests {
         let tx = tx?;
         let rx_conn = rx_conn?;
         let f = frame(2, 7700);
-        let sent = send(&tx, &f, (8, 2), Duration::ZERO).await.unwrap();
+        let sent = send(&tx, &f, (8, 2), Duration::ZERO, true).await.unwrap();
         let mut r = rx();
         tokio::time::timeout(Duration::from_secs(3), async {
             for _ in 0..sent.shards {

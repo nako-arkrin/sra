@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -84,6 +85,122 @@ pub(crate) async fn register_host(
     }
 }
 
+// Only retain recent transport timings in memory. A LAN success should not
+// shorten the first WAN attempt after leaving home.
+#[derive(Clone, Copy, PartialEq)]
+enum ProbeKind {
+    Lan,
+    Remote,
+    Punch,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProbeStats {
+    handshake: Option<Duration>,
+    failures: u8,
+}
+
+impl ProbeStats {
+    fn budget(self, kind: ProbeKind, fallback: bool, punch: Duration) -> Duration {
+        if !fallback {
+            // The only route must get time for QUIC retries, even on a fast LAN.
+            return self.handshake.map_or(DIRECT_TIMEOUT, |sample| {
+                (sample * 4 + Duration::from_secs(2)).clamp(Duration::from_secs(3), DIRECT_TIMEOUT)
+            });
+        }
+        let ms = Duration::from_millis;
+        let initial = match kind {
+            ProbeKind::Lan => ms(450),
+            ProbeKind::Remote => PROBE,
+            ProbeKind::Punch => (punch * 2).clamp(ms(500), ms(1800)),
+        };
+        let expected = self
+            .handshake
+            .map_or(initial, |sample| sample * 3 + ms(200));
+        let estimate = if kind == ProbeKind::Punch {
+            expected.max(initial)
+        } else {
+            expected
+        };
+        (estimate.min(ms(1800)) / (1 + u32::from(self.failures))).max(ms(350))
+    }
+
+    fn observe(&mut self, elapsed: Duration, success: bool) {
+        if success {
+            self.handshake = Some(
+                self.handshake
+                    .map_or(elapsed, |old| (old * 3 + elapsed) / 4),
+            );
+            self.failures = 0;
+        } else {
+            // Periodically try a full budget after a route change. Otherwise
+            // short timeouts can permanently lock a slower but healthy peer out.
+            self.failures += 1;
+            if self.failures == 3 {
+                *self = Self::default();
+            }
+        }
+    }
+}
+
+struct ProbeRecord {
+    host: DeviceId,
+    kind: ProbeKind,
+    stats: ProbeStats,
+    updated: Instant,
+}
+static PROBES: Mutex<Vec<ProbeRecord>> = Mutex::new(Vec::new());
+
+async fn probe<T>(
+    host: DeviceId,
+    kind: ProbeKind,
+    fallback: bool,
+    punch: Duration,
+    attempt: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let stats = {
+        let mut history = PROBES.lock().unwrap();
+        history.retain(|r| r.updated.elapsed() < Duration::from_secs(600));
+        history
+            .iter()
+            .find(|r| r.host == host && r.kind == kind)
+            .map(|r| r.stats)
+            .unwrap_or_default()
+    };
+    let start = Instant::now();
+    let result = tokio::time::timeout(stats.budget(kind, fallback, punch), attempt)
+        .await
+        .context("direct connection timed out")
+        .and_then(std::convert::identity);
+    let mut history = PROBES.lock().unwrap();
+    if let Some(i) = history
+        .iter()
+        .position(|r| r.host == host && r.kind == kind)
+    {
+        history[i].stats.observe(start.elapsed(), result.is_ok());
+        history[i].updated = Instant::now();
+    } else {
+        if history.len() >= 128 {
+            let i = history
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| r.updated)
+                .unwrap()
+                .0;
+            history.swap_remove(i);
+        }
+        let mut stats = ProbeStats::default();
+        stats.observe(start.elapsed(), result.is_ok());
+        history.push(ProbeRecord {
+            host,
+            kind,
+            stats,
+            updated: Instant::now(),
+        });
+    }
+    result
+}
+
 pub(crate) async fn connect(
     addresses: &Addresses,
     relay: Option<Relay>,
@@ -92,16 +209,25 @@ pub(crate) async fn connect(
     can_punch: bool,
 ) -> Result<(quinn::Connection, Path)> {
     let relay = relay.filter(|_| !addresses.no_relay);
-    let direct = race_direct(addresses, host);
-    let direct_result = if relay.is_some() {
-        tokio::time::timeout(PROBE, direct)
-            .await
-            .context("direct connection timed out")
-            .and_then(std::convert::identity)
+    let remote = !addresses.direct.is_empty()
+        || addresses.tailscale.is_some()
+        || addresses.discovered_tailscale.is_some();
+    let direct_result = if remote || addresses.lan.is_some() {
+        let kind = if remote {
+            ProbeKind::Remote
+        } else {
+            ProbeKind::Lan
+        };
+        probe(
+            host,
+            kind,
+            relay.is_some(),
+            Duration::ZERO,
+            race_direct(addresses, host),
+        )
+        .await
     } else {
-        tokio::time::timeout(DIRECT_TIMEOUT, direct)
-            .await
-            .context("direct connection timed out")?
+        Err(anyhow::anyhow!("no connection path configured"))
     };
     let direct_error = match direct_result {
         Ok(path) => return Ok(path),
@@ -110,10 +236,14 @@ pub(crate) async fn connect(
     if let Some(relay) = relay {
         let endpoint = sra_transport::client((Ipv4Addr::LOCALHOST, 0).into())?;
         let local = endpoint.local_addr()?;
+        let started = Instant::now();
         if can_punch
             && let Ok(route) = relay.punch(identity, host, local).await
-            && let Ok(Ok(connection)) = tokio::time::timeout(
-                PROBE,
+            && let Ok(connection) = probe(
+                host,
+                ProbeKind::Punch,
+                true,
+                started.elapsed(),
                 sra_transport::connect_session(&endpoint, route.address, host),
             )
             .await
@@ -199,6 +329,28 @@ async fn race_direct(addresses: &Addresses, host: DeviceId) -> Result<(quinn::Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_budgets_follow_route_latency_and_failure_history() {
+        let ms = Duration::from_millis;
+        let mut stats = ProbeStats::default();
+        let remote = |s: ProbeStats| s.budget(ProbeKind::Remote, true, Duration::ZERO);
+        assert!(stats.budget(ProbeKind::Lan, true, ms(0)) < remote(stats));
+        assert!(stats.budget(ProbeKind::Punch, true, ms(800)) > remote(stats));
+        assert_eq!(
+            stats.budget(ProbeKind::Remote, false, ms(0)),
+            DIRECT_TIMEOUT
+        );
+        stats.observe(ms(500), true);
+        let slow = remote(stats);
+        assert!(slow > PROBE);
+        stats.observe(slow, false);
+        assert!(remote(stats) < slow);
+        assert!(stats.budget(ProbeKind::Remote, false, ms(0)) >= Duration::from_secs(3));
+        stats.observe(ms(500), true);
+        assert_eq!(remote(stats), slow);
+        assert_eq!(stats.budget(ProbeKind::Punch, true, ms(3000)), ms(1800));
+    }
 
     #[tokio::test]
     async fn direct_candidates_are_probed_in_parallel() -> Result<()> {

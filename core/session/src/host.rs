@@ -394,7 +394,15 @@ impl Host {
                     && let Body::FrameUpdate(f) = &frame.body
                     && f.video.as_ref().is_some_and(|v| !v.keyframe)
                 {
-                    let profile = sender_feedback.lock().unwrap().fec.profile();
+                    let (profile, audio_active) = {
+                        let feedback = sender_feedback.lock().unwrap();
+                        (
+                            feedback.fec.profile(),
+                            feedback
+                                .last_audio
+                                .is_some_and(|at| at.elapsed() < Duration::from_millis(120)),
+                        )
+                    };
                     if crate::video_datagram::eligible(f) {
                         // Never retransmit a partially sent delta on the graphics stream.
                         // The fence also covers a completely abandoned frame.
@@ -405,7 +413,13 @@ impl Host {
                         } else {
                             tokio::time::timeout(
                                 budget,
-                                crate::video_datagram::send(connection, f, profile, span),
+                                crate::video_datagram::send(
+                                    connection,
+                                    f,
+                                    profile,
+                                    span,
+                                    audio_active,
+                                ),
                             )
                             .await
                             .ok()
@@ -738,6 +752,7 @@ struct Runtime<'a> {
 #[derive(Default)]
 struct VideoFeedback {
     fec: crate::video_datagram::AdaptiveFec,
+    last_audio: Option<Instant>,
     datagrams: bool,
     controls: BTreeMap<u64, crate::video_quality::VideoControl>,
     next_due: BTreeMap<u64, Instant>,
@@ -1112,6 +1127,9 @@ impl Runtime<'_> {
                     if let Some((targets, blocks)) = pulled?
                         && *audio_setting.borrow() && self.audio_enabled && self.audio_targets()? == targets {
                         let allowed = targets.into_iter().map(|(_, instance)| instance).collect();
+                        if !blocks.is_empty() {
+                            self.feedback.lock().unwrap().last_audio = Some(Instant::now());
+                        }
                         self.media.send(connection, &allowed, blocks);
                     }
                 }
@@ -1616,7 +1634,8 @@ impl Runtime<'_> {
                     self.host
                         .platform
                         .window_stage("stream_resync_requested", window.value);
-                    self.feedback.lock().unwrap().fec.loss();
+                    // Decoder and renderer resets also request refreshes. Only
+                    // transport loss samples should change the shared FEC level.
                     self.resync_capture(window.value);
                 }
             }

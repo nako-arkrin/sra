@@ -5,6 +5,13 @@ import XCTest
 @testable import SRA
 
 final class CloudflareSignalingTests: XCTestCase {
+    func testPunchTimeoutProtectsOnlyRouteAndCapsSlowNegotiations() {
+        XCTAssertEqual(CloudflareClientSignaling.punchTimeoutMs(offerMs: 40, hasDirect: true), 750)
+        XCTAssertEqual(CloudflareClientSignaling.punchTimeoutMs(offerMs: 40, hasDirect: false), 1_800)
+        XCTAssertEqual(CloudflareClientSignaling.punchTimeoutMs(offerMs: 500, hasDirect: true), 1_300)
+        XCTAssertEqual(CloudflareClientSignaling.punchTimeoutMs(offerMs: 2_000, hasDirect: false), 2_200)
+    }
+
     func testConfigurationNormalizesHTTPSAndLoopbackHTTPAndRejectsInsecureURLs() {
         let https = CloudflareSignalingConfiguration(urlString: "  https://signal.example.com///  ", token: " secret-token ")
         XCTAssertNotNil(https)

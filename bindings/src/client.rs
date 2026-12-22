@@ -467,31 +467,30 @@ impl Node {
                 .negotiated
                 .capabilities
                 .contains(&(Capability::Audio as i32));
-        // One QUIC reader, independent bounded queues. A slow video decoder
-        // cannot hold audio behind a burst of video shards in the application.
-        let (audio_tx, mut audio_rx) = mpsc::channel(96);
+        let playout = Arc::new(crate::playout::Playout::default());
+        let mut workers = tokio::task::JoinSet::new();
+        let subscription = crate::playout::Subscription(playout.clone());
+        if audio_cap {
+            let audio = playout.clone();
+            let callbacks = self.callbacks;
+            workers.spawn(async move { audio.run(callbacks).await });
+        }
         let (video_tx, mut video_packets) = mpsc::channel(1024);
         if audio_cap || dg {
-            tokio::spawn(async move {
-                loop {
-                    let packet = tokio::select! {
-                        _=video_tx.closed()=>break,
-                        result=audio.receive_media()=>match result{Ok(packet)=>packet,Err(_)=>break}
-                    };
+            let queue = playout.clone();
+            workers.spawn(async move {
+                while let Ok(packet) = audio.receive_media().await {
                     let data = packet.as_ref();
                     if dg && sra_session::video_datagram::Receiver::is_video(data) {
                         let _ = video_tx.try_send(packet);
                     } else if audio_cap && let Some(block) = sra_protocol::decode_audio(data) {
-                        let _ = audio_tx.try_send(block);
+                        queue.push(block);
                     }
                 }
             });
         }
         let mut audio_enabled = false;
         let mut window_instances = BTreeMap::new();
-        let mut media = sra_session::media::Receiver::default();
-
-        let mut report_at = Instant::now();
         let mut files_allowed = false;
         let rtt = client.rtt_sampler();
         let rtt_us = || rtt().as_micros().min(u32::MAX as u128) as u32;
@@ -515,40 +514,9 @@ impl Node {
 
         let main_loop = async {
             loop {
-                // Give input and audio a fair turn even when an ordered graphics
-                // stream releases a burst of frames after retransmission.
                 if commands.disconnect.has_changed().unwrap_or(true) {
                     return Ok(());
                 }
-                // Drain ready audio before decoding another video frame.
-                if audio_cap {
-                    for _ in 0..32 {
-                        let Ok(block) = audio_rx.try_recv() else {
-                            break;
-                        };
-                        if audio_enabled
-                            && window_instances
-                                .values()
-                                .any(|value| *value == block.instance.unwrap().value)
-                        {
-                            media.push(block, std::time::Instant::now());
-                        }
-                    }
-                    if audio_enabled && media.pending() {
-                        media.drain(std::time::Instant::now(), |id, pts, pcm| {
-                            crate::with_media_time(pts, || self.callbacks.audio(id, pcm))
-                        });
-                    }
-                }
-                if audio_enabled
-                    && report_at.elapsed() >= Duration::from_secs(5)
-                    && media.stats.received > 0
-                {
-                    self.callbacks
-                        .event("audio_flow", json!(std::mem::take(&mut media.stats)));
-                    report_at = Instant::now();
-                }
-                let audio_deadline = media.deadline();
                 if dg && let Some(frame) = video_rx.pop_ready() {
                     if let Some(decoder) = windows.windows.get_mut(&frame.window.unwrap().value) {
                         self.frame(frame, decoder, &mut control.tx, rtt_us(), &mut video_rx)
@@ -568,6 +536,18 @@ impl Node {
                 let deadline = video_rx.deadline();
                 tokio::select! {
                     _ = async {tokio::time::sleep_until(deadline.unwrap().into()).await}, if deadline.is_some()=>{
+                        // A timer and the last shard can already be ready together.
+                        // Check the bounded snapshot before declaring a gap.
+                        for _ in 0..video_packets.len() {
+                            let Ok(packet) = video_packets.try_recv() else { break };
+                            video_rx.push(packet.as_ref());
+                        }
+                        if let Some(frame) = video_rx.pop_ready() {
+                            if let Some(decoder) = windows.windows.get_mut(&frame.window.unwrap().value) {
+                                self.frame(frame, decoder, &mut control.tx, rtt_us(), &mut video_rx).await?;
+                            }
+                            continue;
+                        }
                         if let Some(id)=video_rx.expire(std::time::Instant::now()){
                             control.tx.send(Body::StreamResync(Stream{window:Some(WindowId{value:id}),stream:Some(StreamId{value:id})})).await?;
                         }
@@ -584,6 +564,9 @@ impl Node {
                                     video_rx.open(id.value);
                                     if let Some(instance) = window.instance {
                                         window_instances.insert(id.value, instance.value);
+                                        if audio_enabled {
+                                            playout.subscribe(window_instances.values().copied());
+                                        }
                                     }
                                     if let Some(frame) = pending.take(id.value) {
                                         video_rx.reliable(&frame);
@@ -603,7 +586,9 @@ impl Node {
                                     if let Some(instance) = window_instances.remove(&id.value)
                                         && !window_instances.values().any(|value| *value == instance)
                                     {
-                                        media.remove(instance);
+                                        if audio_enabled {
+                                            playout.subscribe(window_instances.values().copied());
+                                        }
                                         self.callbacks.audio(instance, &[]);
                                     }
                                 }
@@ -741,7 +726,7 @@ impl Node {
                             Command::Audio { enabled } => {
                                 if audio_cap {
                                     audio_enabled = enabled;
-                                    if !enabled { media = Default::default(); while audio_rx.try_recv().is_ok(){} }
+                                    playout.subscribe(window_instances.values().copied().filter(|_| enabled));
                                     control.send(Body::AudioSubscription(AudioSubscription { enabled })).await?;
                                 }
                             }
@@ -776,13 +761,6 @@ impl Node {
                             Command::Disconnect => return Ok(()),
                         }
                     }
-                    _ = async {tokio::time::sleep_until(audio_deadline.unwrap().into()).await}, if audio_enabled && audio_deadline.is_some()=>{}
-                    block=audio_rx.recv(), if audio_cap=>{
-                        let block=block.context("media receiver closed")?;
-                        if audio_enabled && window_instances.values().any(|value|*value==block.instance.unwrap().value){
-                            media.push(block,std::time::Instant::now());
-                        }
-                    }
                     packet=video_packets.recv(), if dg=>{
                         let packet=packet.context("media receiver closed")?;
                         video_rx.push(packet.as_ref());
@@ -790,10 +768,14 @@ impl Node {
                 }
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = main_loop => result,
             _ = upload_loop => Ok(()),
-        }
+            _ = workers.join_next(), if !workers.is_empty() => Err(anyhow::anyhow!("media receiver closed")),
+        };
+        drop(subscription);
+        workers.shutdown().await;
+        result
     }
 
     fn file_error(&self, transfer_id: u64, error: &str) {

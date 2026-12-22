@@ -71,8 +71,7 @@ final class ProxyChannel: @unchecked Sendable {
         hasNewer && queuedUs >= 16_667
     }
 
-    private let videoLock = NSLock()
-    private var queued: [UInt64: Int] = [:]
+    private let incomingVideo = VideoBacklog(limit: 3)
 
     func startReader(prepareVideo: Bool, receive: @escaping @MainActor
                      (ProxyMessage, Data, VideoToolboxCodec.DisplayPacket?, Bool) -> Void,
@@ -80,20 +79,25 @@ final class ProxyChannel: @unchecked Sendable {
         reader.async {
             while let (message, data) = try? self.read() {
                 guard prepareVideo, message.kind == .videoFrame, let codec = message.codec else {
+                    if message.kind == .close || message.kind == .reconnecting {
+                        self.incomingVideo.reset(message.id)
+                    }
                     DispatchQueue.main.async { receive(message, data, nil, false) }
                     continue
                 }
-                guard let packet = VideoToolboxCodec.DisplayPacket(data, codec: codec) else { continue }
-                self.videoLock.withLock { self.queued[message.id, default: 0] += 1 }
+                let id = message.id
+                let refresh: () -> Void = { [weak channel = self] in
+                    channel?.send(.init(kind: .resync, id: id))
+                }
+                guard let ticket = self.incomingVideo.reserve(window: id, keyframe: message.keyframe == true,
+                                                              resync: refresh) else { continue }
+                guard let packet = VideoToolboxCodec.DisplayPacket(data, codec: codec) else {
+                    refresh()
+                    continue
+                }
                 DispatchQueue.main.async {
-                    let newer = self.videoLock.withLock {
-                        let count = (self.queued[message.id] ?? 1) - 1
-                        self.queued[message.id] = count > 0 ? count : nil
-                        return count
-                    }
-                    // Decode all reference frames, but don't present a backlog
-                    // of old images when a newer frame is already ready.
-                    receive(message, Data(), packet, newer > 0)
+                    guard ticket.valid else { return }
+                    receive(message, Data(), packet, ticket.hasNewer)
                 }
             }
             DispatchQueue.main.async { ended() }
@@ -113,8 +117,10 @@ final class ProxyChannel: @unchecked Sendable {
         }
     }
 
-    func displayVideo(_ data: Data, id: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64, deadlineNs: UInt64) {
+    func displayVideo(_ data: Data, ticket: VideoBacklog.Ticket, id: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64, deadlineNs: UInt64) {
         writer.async {
+            guard ticket.valid else { return }
+            defer { withExtendedLifetime(ticket) {} }
             try? self.write(.init(kind: .videoFrame, id: id, width: width, height: height,
                                   codec: codec, keyframe: keyframe, payloadLength: data.count, receivedNs: receivedNs, deadlineNs: deadlineNs), data: data)
         }
@@ -468,20 +474,23 @@ enum RemoteProxyHelper {
                       let codec = message.codec, let packet else { return }
                 let now = DispatchTime.now().uptimeNanoseconds
                 let arrival = min(now, message.receivedNs ?? now)
-                window.videoQueueUs = UInt32(clamping: (now - arrival) / 1_000)
                 let deadline = message.deadlineNs ?? arrival
                 let lateUs = UInt32(clamping: (now - min(now, deadline)) / 1_000)
                 let behind = ProxyChannel.shouldCatchUp(queuedUs: lateUs, hasNewer: hasNewer)
                 let busy = window.videoRendererBusy
-                let submitted = window.displayVideo(packet, width: w, height: h, codec: codec,
-                                                    keyframe: message.keyframe == true, decodeOnly: behind, deadlineNs: deadline)
-                if let quality = window.qualityMeter.sample(arrival: arrival, now: DispatchTime.now().uptimeNanoseconds,
-                                                            deadline: deadline, presented: submitted, rendererBusy: busy) {
-                    channel.send(.init(kind: .videoQuality, id: message.id, quality: quality))
-                }
-                if let report = window.videoMeter.sample(arrival: arrival, now: now, submitted: submitted,
-                                                         latency: window.stageLatency) {
-                    window.reportFlow?(report)
+                window.displayVideo(packet, width: w, height: h, codec: codec, keyframe: message.keyframe == true,
+                                    decodeOnly: behind, deadlineNs: deadline) { [weak window] submitted in
+                    guard let window else { return }
+                    let finished = DispatchTime.now().uptimeNanoseconds
+                    window.videoQueueUs = UInt32(clamping: (finished - arrival) / 1_000)
+                    if let quality = window.qualityMeter.sample(arrival: arrival, now: finished, deadline: deadline,
+                                                               presented: submitted, rendererBusy: busy) {
+                        channel.send(.init(kind: .videoQuality, id: message.id, quality: quality))
+                    }
+                    if let report = window.videoMeter.sample(arrival: arrival, now: finished, submitted: submitted,
+                                                            latency: window.stageLatency) {
+                        window.reportFlow?(report)
+                    }
                 }
             case .focus:
                 if message.id == 0 {

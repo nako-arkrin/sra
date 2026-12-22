@@ -1,6 +1,7 @@
 mod client;
 mod network;
 mod platform;
+mod playout;
 #[cfg(test)]
 mod trusted_client_tests;
 #[cfg(unix)]

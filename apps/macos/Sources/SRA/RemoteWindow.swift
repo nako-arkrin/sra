@@ -391,6 +391,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     func setReconnecting(_ reconnecting: Bool) {
         if reconnecting {
+            cancelVideoRetry()
             if isFloatingChild {
                 hideChild()
                 canvas.setWaitingForFrame(true)
@@ -449,6 +450,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        cancelVideoRetry()
         cancelBlankFrame()
         firstFrameReady = nil
         didClose?()
@@ -672,6 +674,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             canvas.layer?.contentsScale = scale
         }
         pendingImage = nil
+        cancelVideoRetry()
         canvas.clearVideo()
         let previousSize = (canvas.layer?.contents as AnyObject?).flatMap {
             CFGetTypeID($0 as CFTypeRef) == CGImage.typeID ? unsafeDowncast($0, to: CGImage.self) : nil
@@ -687,9 +690,79 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if previous != canvas.imageRect { canvas.updateCaretAnchor() }
     }
 
-    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool, deadlineNs: UInt64) -> Bool {
-        guard !isFloatingChild || !canvas.reconnecting else { return false }
-        guard width > 0, height > 0, width <= 4096, height <= 2160 else { return false }
+    private struct PendingVideo {
+        let packet: VideoToolboxCodec.DisplayPacket
+        let width: Int
+        let height: Int
+        let codec: UInt8
+        let keyframe: Bool
+        let decodeOnly: Bool
+        let deadline: UInt64
+        let complete: (Bool) -> Void
+    }
+
+    private var pendingVideo: [PendingVideo] = []
+    private var videoRetry: Task<Void, Never>?
+
+    private func cancelVideoRetry() {
+        videoRetry?.cancel()
+        videoRetry = nil
+        let cancelled = pendingVideo
+        pendingVideo.removeAll()
+        for frame in cancelled { frame.complete(false) }
+    }
+
+    private func retryVideoWhenReady() {
+        guard videoRetry == nil else { return }
+        videoRetry = Task { @MainActor [weak self] in
+            let timeout = ContinuousClock.now.advanced(by: .milliseconds(45))
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(5)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.drainVideo()
+                if self.pendingVideo.isEmpty {
+                    self.videoRetry = nil
+                    return
+                }
+                if ContinuousClock.now >= timeout {
+                    self.cancelVideoRetry()
+                    self.canvas.resetVideoChain()
+                    return
+                }
+            }
+        }
+    }
+
+    private func drainVideo() {
+        while !pendingVideo.isEmpty && !canvas.videoRendererBusy {
+            let frame = pendingVideo.removeFirst()
+            let skip = frame.decodeOnly || (!pendingVideo.isEmpty && frame.deadline < DispatchTime.now().uptimeNanoseconds)
+            let submitted = submitVideo(frame.packet, width: frame.width, height: frame.height, codec: frame.codec,
+                                        keyframe: frame.keyframe, decodeOnly: skip, deadlineNs: frame.deadline)
+            frame.complete(submitted)
+        }
+    }
+
+    func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8,
+                      keyframe: Bool, decodeOnly: Bool, deadlineNs: UInt64, complete: @escaping (Bool) -> Void) {
+        guard !isFloatingChild || !canvas.reconnecting,
+              width > 0, height > 0, width <= 4096, height <= 2160 else { return complete(false) }
+        if keyframe { cancelVideoRetry() }
+        if pendingVideo.count >= 2 {
+            drainVideo()
+            guard pendingVideo.count < 2 else {
+                cancelVideoRetry()
+                canvas.resetVideoChain()
+                return complete(false)
+            }
+        }
+        pendingVideo.append(PendingVideo(packet: packet, width: width, height: height, codec: codec,
+                                         keyframe: keyframe, decodeOnly: decodeOnly, deadline: deadlineNs, complete: complete))
+        drainVideo()
+        if !pendingVideo.isEmpty { retryVideoWhenReady() }
+    }
+
+    private func submitVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool, deadlineNs: UInt64) -> Bool {
         let previous = canvas.imageRect
         if requestResize != nil, hostContentSize.width > 0 {
             canvas.layer?.contentsScale = CGFloat(width) / hostContentSize.width
@@ -916,7 +989,11 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var compositionView: NSView { composition }
 
     private let videoLayer = AVSampleBufferDisplayLayer()
-    var videoRendererBusy: Bool { !videoLayer.sampleBufferRenderer.isReadyForMoreMediaData }
+    var videoRendererBusy: Bool {
+        let renderer = videoLayer.sampleBufferRenderer
+        return renderer.status != .failed && !renderer.isReadyForMoreMediaData
+    }
+    private var waitingForVideoKeyframe = false
     private var videoFormat: CMVideoFormatDescription?
     private var videoCodecTag: UInt8 = 0
     private var videoPixelSize: CGSize = .zero
@@ -1017,6 +1094,13 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
     }
 
+    func resetVideoChain() {
+        videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: false, completionHandler: nil)
+        videoFormat = nil
+        waitingForVideoKeyframe = true
+        triggerVideoResync()
+    }
+
     private func triggerVideoResync() {
         let now = CFAbsoluteTimeGetCurrent()
         guard now - lastVideoResyncAt >= 0.25 else { return }
@@ -1026,12 +1110,12 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
 
     func displayVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool, deadlineNs: UInt64) -> Bool {
         if videoLayer.sampleBufferRenderer.status == .failed {
-            videoLayer.sampleBufferRenderer.flush()
-            videoFormat = nil
-            if !keyframe {
-                triggerVideoResync()
-                return false
-            }
+            resetVideoChain()
+            return false
+        }
+        if waitingForVideoKeyframe && !keyframe {
+            triggerVideoResync()
+            return false
         }
         let dimensionsChanged = Int(videoPixelSize.width) != width || Int(videoPixelSize.height) != height
         let codecChanged = videoCodecTag != codec
@@ -1042,16 +1126,19 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
                 }
                 videoFormat = format
                 videoCodecTag = codec
-            } else if videoFormat == nil || dimensionsChanged || codecChanged {
-                triggerVideoResync()
+            } else if keyframe || videoFormat == nil || dimensionsChanged || codecChanged {
+                resetVideoChain()
                 return false
             }
         }
         let skip = decodeOnly && hasVideoFrame && !dimensionsChanged && !codecChanged && !keyframe
         guard let activeFormat = videoFormat,
-              let sampleBuffer = VideoToolboxCodec.makeDisplaySampleBuffer(from: packet, format: activeFormat, decodeOnly: skip, deadlineNs: deadlineNs) else {
+              let sampleBuffer = VideoToolboxCodec.makeDisplaySampleBuffer(from: packet, format: activeFormat, decodeOnly: skip, deadlineNs: deadlineNs),
+              videoLayer.sampleBufferRenderer.isReadyForMoreMediaData else {
+            resetVideoChain()
             return false
         }
+        waitingForVideoKeyframe = false
         videoLayer.sampleBufferRenderer.enqueue(sampleBuffer)
         if skip { return false }
         videoPixelSize = CGSize(width: width, height: height)

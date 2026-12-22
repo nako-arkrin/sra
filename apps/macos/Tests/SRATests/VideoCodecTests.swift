@@ -1,9 +1,29 @@
+import AppKit
 import Foundation
 import CoreMedia
 import XCTest
 @testable import SRA
 
 final class VideoCodecTests: XCTestCase {
+    @MainActor
+    func testWindowSubmitsARealKeyframe() async throws {
+        guard VideoToolboxCodec.isAvailable else { throw XCTSkip("VideoToolbox unavailable") }
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 11), app: .init(value: "mock"),
+                                    title: "Video test", bounds: .init(width: 128, height: 128))
+        let window = RemoteWindow(surface: surface) { _ in }
+        defer { window.close() }
+        let codec = VideoToolboxCodec()
+        let pixels = makeColorFrame(width: 128, height: 128, r: 120, g: 80, b: 20)
+        let frame = try XCTUnwrap(codec.encode(window: 11, width: 128, height: 128, forceKeyframe: true, rgba: pixels))
+        let packet = try XCTUnwrap(VideoToolboxCodec.DisplayPacket(frame.data, codec: frame.codec))
+        var results: [Bool] = []
+        window.displayVideo(packet, width: 128, height: 128, codec: frame.codec, keyframe: true,
+                            decodeOnly: false, deadlineNs: DispatchTime.now().uptimeNanoseconds) { results.append($0) }
+        if results.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(results, [true])
+    }
+
     func testPreparedVideoKeepsReferenceFramesButOnlyDisplaysCurrentFrame() throws {
         guard VideoToolboxCodec.isAvailable else { throw XCTSkip("VideoToolbox unavailable") }
         let codec = VideoToolboxCodec()
