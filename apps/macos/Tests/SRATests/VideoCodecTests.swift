@@ -24,6 +24,28 @@ final class VideoCodecTests: XCTestCase {
         XCTAssertEqual(results, [true])
     }
 
+    @MainActor
+    func testPersistentAspectMismatchRefitsTheWindowWithoutResizingTheHost() async throws {
+        guard VideoToolboxCodec.isAvailable else { throw XCTSkip("VideoToolbox unavailable") }
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 11), app: nil, title: "Sizing",
+                                    bounds: .init(width: 480, height: 256))
+        let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: { _, _ in XCTFail() })
+        defer { controller.close() }
+        let canvas = try XCTUnwrap(controller.window?.contentView as? RemoteCanvas)
+        let codec = VideoToolboxCodec()
+        let pixels = makeColorFrame(width: 440, height: 256, r: 120, g: 80, b: 20)
+        let frame = try XCTUnwrap(codec.encode(window: 11, width: 440, height: 256, forceKeyframe: true, rgba: pixels))
+        let packet = try XCTUnwrap(VideoToolboxCodec.DisplayPacket(frame.data, codec: frame.codec))
+        controller.displayVideo(packet, width: 440, height: 256, codec: frame.codec, keyframe: true,
+                                decodeOnly: false, deadlineNs: DispatchTime.now().uptimeNanoseconds) { XCTAssertTrue($0) }
+        XCTAssertEqual(canvas.bounds.width, 480)
+        try await Task.sleep(for: .milliseconds(430))
+        XCTAssertEqual(canvas.bounds.size, CGSize(width: 440, height: 256))
+        XCTAssertEqual(canvas.imageRect, canvas.bounds)
+        XCTAssertEqual(controller.surface.bounds?.width, 480)
+    }
+
     func testPreparedVideoKeepsReferenceFramesButOnlyDisplaysCurrentFrame() throws {
         guard VideoToolboxCodec.isAvailable else { throw XCTSkip("VideoToolbox unavailable") }
         let codec = VideoToolboxCodec()

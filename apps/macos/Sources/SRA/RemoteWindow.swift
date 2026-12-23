@@ -206,6 +206,12 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private var resizeRequestID: UInt64 = 0
     private var pendingResize: (id: UInt64, viewport: NSSize)?
     private var resizeViewport: NSSize?
+    private var appliedSize: NSSize = .zero
+    private var externalResize: Task<Void, Never>?
+    private var resizeTimeout: Task<Void, Never>?
+    private var aspectCheck: Task<Void, Never>?
+    private var lastFrameSize: CGSize?
+    private var correctedContentSize: CGSize?
     private var liveResizeStart: LiveResize?
     private var lastResizeRequest: ContinuousClock.Instant?
     private var pendingImage: CGImage?
@@ -356,18 +362,27 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if synchronized {
             return NSSize(width: max(1, bounds?.width ?? 640), height: max(1, bounds?.height ?? 480))
         }
-        return NSSize(width: max(200, min(1000, bounds?.width ?? 640)),
-                      height: max(140, min(720, bounds?.height ?? 480)))
+        let original = NSSize(width: max(1, bounds?.width ?? 640), height: max(1, bounds?.height ?? 480))
+        return fit(original, within: NSSize(width: 1000, height: 720)).size
     }
 
-    func resize(_ bounds: RemoteSurface.Bounds, requestID: UInt64? = nil) {
+    func resize(_ bounds: RemoteSurface.Bounds, requestID: UInt64? = nil,
+                updatedSurface: RemoteSurface? = nil, localIME: Bool? = nil) {
         if let requestID, requestID != 0 {
             guard let pendingResize, pendingResize.id == requestID else { return }
+            resizeTimeout?.cancel()
             resizeViewport = pendingResize.viewport
             self.pendingResize = nil
         } else {
             resizeViewport = nil
         }
+        if let updatedSurface {
+            surface = updatedSurface
+            window?.title = updatedSurface.title
+        }
+        if let localIME { canvas.localIME = localIME }
+        correctedContentSize = nil
+        aspectCheck?.cancel()
         surface.bounds = RemoteSurface.Bounds(
             x: bounds.x ?? surface.bounds?.x,
             y: bounds.y ?? surface.bounds?.y,
@@ -376,6 +391,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         )
         hostContentSize = Self.contentSize(surface.bounds, synchronized: isFloatingChild || requestResize != nil)
         applyHostSize()
+        checkFrameAspect()
         if let pendingImage { display(pendingImage) }
     }
 
@@ -391,6 +407,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     func setReconnecting(_ reconnecting: Bool) {
         if reconnecting {
+            cancelSizeChecks()
             cancelVideoRetry()
             if isFloatingChild {
                 hideChild()
@@ -417,7 +434,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     private func applyHostSize() {
-        guard liveResizeStart == nil, let window else { return }
+        guard liveResizeStart == nil, let window, !window.styleMask.contains(.fullScreen) else { return }
+        externalResize?.cancel()
         entryFrame = nil
         restoreEntryGravity(entryGravity)
         guard requestResize != nil else {
@@ -430,10 +448,12 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let viewport = resizeViewport.map {
             NSSize(width: min($0.width, available.width), height: min($0.height, available.height))
         }
-        let (fittedSize, scale) = Self.fit(hostContentSize, within: viewport ?? available)
-        let size = viewport ?? fittedSize
+        // The dragged viewport is an upper bound. Apps may reject or clamp
+        // either dimension, so fitting the picture alone would leave gutters.
+        let (size, scale) = Self.fit(correctedContentSize ?? hostContentSize, within: viewport ?? available)
+        appliedSize = size
         displayScale = scale
-        canvas.layer?.contentsGravity = scale == 1 ? .topLeft : .resizeAspect
+        canvas.layer?.contentsGravity = scale == 1 && correctedContentSize == nil ? .topLeft : .resizeAspect
         canvas.updateVideoLayerFrame()
         guard let visible else {
             window.setContentSize(size)
@@ -449,7 +469,16 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         canvas.updateCaretAnchor()
     }
 
+    private func cancelSizeChecks() {
+        resizeTimeout?.cancel()
+        externalResize?.cancel()
+        aspectCheck?.cancel()
+        lastFrameSize = nil
+        correctedContentSize = nil
+    }
+
     func windowWillClose(_ notification: Notification) {
+        cancelSizeChecks()
         cancelVideoRetry()
         cancelBlankFrame()
         firstFrameReady = nil
@@ -478,6 +507,8 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if requestResize != nil, entryFrame == nil { applyHostSize() }
     }
     func windowWillStartLiveResize(_ notification: Notification) {
+        externalResize?.cancel()
+        aspectCheck?.cancel()
         entryFrame = nil
         restoreEntryGravity(entryGravity)
         guard requestResize != nil, canvas.acceptsRemoteInteraction else { return }
@@ -487,6 +518,24 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     func windowDidResize(_ notification: Notification) {
         canvas.updateCaretAnchor()
+        if liveResizeStart == nil {
+            // Native zoom and tiling may not send live-resize notifications.
+            // Never echo an acknowledged or animated programmatic resize.
+            externalResize?.cancel()
+            let size = canvas.bounds.size
+            guard requestResize != nil, canvas.acceptsRemoteInteraction,
+                  entryFrame == nil, entryGravity == nil, appliedSize.width > 0,
+                  size != appliedSize, size != pendingResize?.viewport,
+                  window?.styleMask.contains(.fullScreen) == false else { return }
+            externalResize = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
+                guard let self, self.canvas.bounds.size == size, self.liveResizeStart == nil,
+                      self.canvas.acceptsRemoteInteraction, self.appliedSize != size else { return }
+                self.sendResize(from: LiveResize(clientSize: self.appliedSize, hostSize: self.hostContentSize,
+                                                 scale: self.displayScale))
+            }
+            return
+        }
         guard let start = liveResizeStart, canvas.bounds.size != start.clientSize || lastResizeRequest != nil,
               lastResizeRequest.map({ $0.duration(to: .now) >= .milliseconds(100) }) ?? true else { return }
         sendResize(from: start)
@@ -499,6 +548,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             sendResize(from: start)
         } else {
             applyHostSize()
+            checkFrameAspect()
         }
         lastResizeRequest = nil
     }
@@ -511,6 +561,14 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         let height = start.hostSize.height + (size.height - start.clientSize.height) / start.scale
         resizeRequestID += 1
         pendingResize = (resizeRequestID, size)
+        resizeTimeout?.cancel()
+        resizeTimeout = Task { @MainActor [weak self, id = resizeRequestID] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, self.pendingResize?.id == id else { return }
+            self.pendingResize = nil
+            self.applyHostSize()
+            self.checkFrameAspect()
+        }
         requestResize(.init(width: max(1, Int(width.rounded())), height: max(1, Int(height.rounded()))), resizeRequestID)
     }
 
@@ -584,6 +642,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     func showFrameFailure(retry: @escaping () -> Void) {
         guard !isFloatingChild, canvas.isWaitingForFrame, !canvas.reconnecting else { return }
         canvas.indicator.fail(String(localized: "No picture received. Check Screen Recording permission on the remote Mac."), retry: retry)
+    }
+
+    func updateWallpaper(_ bytes: Data) {
+        guard !isFloatingChild else { return }
+        canvas.indicator.updateWallpaper(bytes)
     }
 
     func setInputPaused(_ paused: Bool) { canvas.inputPaused = paused }
@@ -665,13 +728,16 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     private func display(_ image: CGImage) {
         let previous = canvas.imageRect
         if requestResize != nil {
-            let scale = CGFloat(image.width) / hostContentSize.width
-            guard abs(CGFloat(image.height) - hostContentSize.height * scale) <=
-                    max(2, 2 * hostContentSize.height / hostContentSize.width) else {
+            let pixels = CGSize(width: image.width, height: image.height)
+            if lastFrameSize != pixels {
+                lastFrameSize = pixels
+                checkFrameAspect()
+            }
+            guard correctedContentSize == correction(for: pixels) else {
                 pendingImage = image
                 return
             }
-            canvas.layer?.contentsScale = scale
+            canvas.layer?.contentsScale = CGFloat(image.width) / hostContentSize.width
         }
         pendingImage = nil
         cancelVideoRetry()
@@ -762,6 +828,34 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         if !pendingVideo.isEmpty { retryVideoWhenReady() }
     }
 
+    private func correction(for pixels: CGSize) -> CGSize? {
+        let scale = min(hostContentSize.width / pixels.width, hostContentSize.height / pixels.height)
+        let picture = CGSize(width: pixels.width * scale, height: pixels.height * scale)
+        // Account for backing scale and even dimensions required by the encoder.
+        let tolerance = max(2, 2 * scale)
+        if abs(picture.width - hostContentSize.width) <= tolerance &&
+           abs(picture.height - hostContentSize.height) <= tolerance { return nil }
+        return picture
+    }
+
+    // Geometry and frames travel on different streams. Give geometry a
+    // chance to arrive before correcting a persistent mismatch locally.
+    private func checkFrameAspect() {
+        aspectCheck?.cancel()
+        guard requestResize != nil, let pixels = lastFrameSize,
+              liveResizeStart == nil, pendingResize == nil else { return }
+        let correction = correction(for: pixels)
+        guard correctedContentSize != correction else { return }
+        aspectCheck = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
+            guard let self, self.lastFrameSize == pixels, self.liveResizeStart == nil,
+                  self.pendingResize == nil, !self.canvas.reconnecting else { return }
+            self.correctedContentSize = correction
+            self.applyHostSize()
+            if let image = self.pendingImage { self.display(image) }
+        }
+    }
+
     private func submitVideo(_ packet: VideoToolboxCodec.DisplayPacket, width: Int, height: Int, codec: UInt8, keyframe: Bool, decodeOnly: Bool, deadlineNs: UInt64) -> Bool {
         let previous = canvas.imageRect
         if requestResize != nil, hostContentSize.width > 0 {
@@ -770,6 +864,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         guard canvas.displayVideo(packet, width: width, height: height, codec: codec, keyframe: keyframe,
                                   decodeOnly: decodeOnly && !canvas.isWaitingForFrame, deadlineNs: deadlineNs) else { return false }
         pendingImage = nil
+        let pixels = CGSize(width: width, height: height)
+        if lastFrameSize != pixels {
+            lastFrameSize = pixels
+            checkFrameAspect()
+        }
         let wasWaiting = canvas.isWaitingForFrame
         canvas.recordDragFrame()
         canvas.setWaitingForFrame(false)
@@ -1012,8 +1111,10 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         } else {
             return bounds
         }
-        if let layer, layer.contentsGravity == .topLeft {
-            let scale = max(1, layer.contentsScale)
+        // The video renderer fits pixels to its layer independently of
+        // AppKit's backing scale, including when crossing Retina displays.
+        if !hasVideoFrame, let layer, layer.contentsGravity == .topLeft {
+            let scale = layer.contentsScale > 0 ? layer.contentsScale : 1
             let width = pixelSize.width / scale
             let height = pixelSize.height / scale
             return CGRect(x: bounds.minX, y: bounds.maxY - height, width: width, height: height)

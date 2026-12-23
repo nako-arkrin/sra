@@ -171,7 +171,13 @@ final class CoreSession: ObservableObject {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
     @Published private(set) var prompt: PairingPrompt?
-    @Published private(set) var connected: String?
+    @Published private(set) var connected: String? {
+        didSet {
+            wallpaperRetry?.cancel()
+            wallpaperRetry = nil
+            wallpaperRetries = 0
+        }
+    }
     @Published private(set) var connectionRoute: ConnectionRoute?
     @Published private(set) var stageLatency: StageLatency?
     @Published var showLatencyOverlay = false {
@@ -246,6 +252,7 @@ final class CoreSession: ObservableObject {
     private var reconnectMinimized: Set<UInt64> = []
     private var remoteWindowContext = false
     private var remoteWindowResize = false
+    private var resizeRequests: [UInt64: UInt64] = [:]
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
     private struct InterruptedApp {
         let peer: String
@@ -269,6 +276,8 @@ final class CoreSession: ObservableObject {
         }
     }
     private var wallpapers: [String: Data] = [:]
+    private var wallpaperRetry: Task<Void, Never>?
+    private var wallpaperRetries = 0
     private var publishedTrustSnapshot: Data?
     private var addresses: [String: String] = [:]
     @Published private(set) var preferredHostPort: UInt16?
@@ -1065,6 +1074,34 @@ final class CoreSession: ObservableObject {
         _ = sra_set_peer_policy(handle, peer, String(decoding: data, as: UTF8.self))
     }
 
+    private func acceptWallpaper(_ payload: Any?, peer: String, hasApps: Bool) {
+        guard Self.experimentalRemoteWindows, hasApps else { return }
+        guard let preview = WallpaperPreview.decode(payload) else {
+            // The host prewarms asynchronously. Never discard a good preview
+            // because one catalog arrived before the image was ready.
+            guard wallpaperRetry == nil, wallpaperRetries < 2 else { return }
+            wallpaperRetries += 1
+            let delay = wallpaperRetries == 1 ? 750 : 2_000
+            wallpaperRetry = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, self.connected == peer else { return }
+                self.wallpaperRetry = nil
+                self.requestCatalog()
+            }
+            return
+        }
+        wallpaperRetry?.cancel()
+        wallpaperRetry = nil
+        guard wallpapers[peer] != preview else { return }
+        wallpapers[peer] = preview
+        StageDiagnostics.record(.client, .wallpaperPreview, .ok)
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        for (id, app) in remoteWindows where windowSurfaces[id]?.parent == nil {
+            proxies[app]?.proxy.channel.send(.init(kind: .wallpaper, id: id, wallpaper: preview))
+        }
+        #endif
+    }
+
     private func requestCatalog() {
         guard let handle, connected != nil, !disconnecting, !reconnecting else { return }
         _ = sra_client_send(handle, #"{"command":"list_apps"}"#)
@@ -1502,6 +1539,11 @@ final class CoreSession: ObservableObject {
         } else if let resize = payload["WindowResize"] as? [String: Any],
                   let id = (resize["window"] as? [String: NSNumber])?["value"]?.uint64Value,
                   let bounds = resize["bounds"] as? [String: Int], let w = bounds["width"], let h = bounds["height"] {
+            let requestID = (resize["request_id"] as? NSNumber)?.uint64Value
+            if let requestID, requestID != 0 {
+                guard resizeRequests[id] == requestID else { return }
+                resizeRequests[id] = nil
+            }
             let bx = bounds["x"] ?? windowSurfaces[id]?.bounds?.x
             let by = bounds["y"] ?? windowSurfaces[id]?.bounds?.y
             let nextBounds = RemoteSurface.Bounds(x: bx, y: by, width: w, height: h)
@@ -1509,7 +1551,6 @@ final class CoreSession: ObservableObject {
             windowSurfaces[id]?.bounds = nextBounds
             detachedWindows.resize(id, bounds: nextBounds)
             if let app = remoteWindows[id] {
-                let requestID = (resize["request_id"] as? NSNumber)?.uint64Value
                 proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, surface: windowSurfaces[id],
                                                        width: w, height: h, localIME: remoteWindowContext,
                                                        resizeRequestID: requestID))
@@ -1834,6 +1875,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func deactivateProxy(_ id: UInt64) {
+        resizeRequests[id] = nil
         activeProxyWindows.remove(id)
         if activeProxyWindows.isEmpty { remoteInputPaused = false }
     }
@@ -1933,8 +1975,10 @@ final class CoreSession: ObservableObject {
                   let width = message.width, let height = message.height else { return }
             var command: [String: Any] = ["command": "resize_window", "window": message.id, "width": width, "height": height]
             if let requestID = message.resizeRequestID { command["request_id"] = requestID }
-            if !sendRemoteCommand(command),
-               let bounds = windowSurfaces[message.id]?.bounds {
+            if sendRemoteCommand(command) {
+                resizeRequests[message.id] = message.resizeRequestID
+            } else if let bounds = windowSurfaces[message.id]?.bounds {
+                resizeRequests[message.id] = nil
                 proxies[appID]?.proxy.channel.send(.init(kind: .resize, id: message.id, width: bounds.width, height: bounds.height,
                                                           resizeRequestID: message.resizeRequestID))
             }
@@ -2026,6 +2070,7 @@ final class CoreSession: ObservableObject {
         }
         remoteWindows.removeAll()
         windowLatencyThrottles.removeAll()
+        resizeRequests.removeAll()
         activeProxyWindows.removeAll()
         let active = proxies
         proxies.removeAll()
@@ -2737,7 +2782,7 @@ final class CoreSession: ObservableObject {
                let list = payload["AppList"] as? [String: Any],
                let catalog = RemoteApp.catalog(from: list, device: RemoteDevice(id: id, name: displayName(id))) {
                 hostModels[id] = MacDeviceModel.validated(list["host_model"] as? String)
-                wallpapers[id] = WallpaperPreview.decode(list["wallpaper_rgba"])
+                acceptWallpaper(list["wallpaper_rgba"], peer: id, hasApps: !catalog.isEmpty)
                 tailscaleAddresses.record(list["tailscale_address"] as? String, for: id, trusted: true)
                 if catalog != activeApplications || !library.availablePeers.contains(id) {
                     activeApplications = catalog
@@ -2763,6 +2808,7 @@ final class CoreSession: ObservableObject {
             remoteInputPaused = false
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             reconnectSnapshot = nil
+            resizeRequests.removeAll()
             dockInstances.invalidate()
             launchWatch.keepFrameWaits(for: Set(remoteWindows.keys))
             if error == String(localized: "A window was found, but no picture has arrived yet.") {

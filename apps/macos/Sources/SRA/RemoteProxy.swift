@@ -4,7 +4,7 @@ import CryptoKit
 
 struct ProxyMessage: Codable {
     enum Kind: String, Codable {
-        case open, close, frame, videoFrame, resync, launching, stopLaunching, quitApp, syncClipboard, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
+        case open, close, wallpaper, frame, videoFrame, resync, launching, stopLaunching, quitApp, syncClipboard, input, minimize, restore, resize, context, requestContext, inputPaused, dropFiles
         case videoQuality, frameFlow, interrupted, retryConnection, frameFailed, retryFrame, latency, latencyVisibility, updateSurface, reconnecting, focus, requestResize
     }
     let kind: Kind
@@ -507,10 +507,9 @@ enum RemoteProxyHelper {
                 app.activate()
             case .resize:
                 guard let w = message.width, let h = message.height, let window = windows[message.id] else { return }
-                if let updated = message.surface {
-                    window.updateSurface(updated, localIME: message.localIME ?? (window.surface.parent == nil))
-                }
-                window.resize(.init(width: w, height: h), requestID: message.resizeRequestID)
+                // Validate the request ID before changing either size or surface.
+                window.resize(message.surface?.bounds ?? .init(width: w, height: h),
+                              requestID: message.resizeRequestID, updatedSurface: message.surface, localIME: message.localIME)
                 if let parentID = window.surface.parent?.value, let parentWindow = windows[parentID] {
                     window.positionRelative(to: parentWindow)
                 } else {
@@ -526,6 +525,8 @@ enum RemoteProxyHelper {
                 if keyID == message.id { menu.update(window: message.id, items: context.menus) }
             case .inputPaused:
                 windows[message.id]?.setInputPaused(message.paused == true)
+            case .wallpaper:
+                if let data = message.wallpaper { windows[message.id]?.updateWallpaper(data) }
             case .updateSurface:
                 guard let window = windows[message.id], let surface = message.surface, surface.id == message.id else { return }
                 window.updateSurface(surface, localIME: message.localIME == true)

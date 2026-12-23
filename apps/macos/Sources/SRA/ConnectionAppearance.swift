@@ -136,6 +136,15 @@ final class WaitingFrameIndicator: NSView {
         isHidden = true
     }
 
+    func updateWallpaper(_ bytes: Data) {
+        guard let image = WallpaperPreview.image(bytes) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        wallpaper.contents = image
+        if interrupted && !failed { background.isHidden = false }
+        CATransaction.commit()
+    }
+
     required init?(coder: NSCoder) { fatalError() }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -255,7 +264,7 @@ final class WaitingFrameIndicator: NSView {
     private func updateMotion() {
         sweep.removeAllAnimations()
         let showsDevice = failed || interrupted
-        background.isHidden = showsDevice
+        background.isHidden = failed || (interrupted && wallpaper.contents == nil)
         for view in [caption, nameLabel, highlight] { view.isHidden = showsDevice }
         for view in [device, title, detail] { view.isHidden = !showsDevice }
         button.isHidden = !failed

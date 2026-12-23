@@ -762,7 +762,12 @@ final class RemoteProxyTests: XCTestCase {
         dragBottom(to: shorter)
         let rejected = try XCTUnwrap(requests.last)
         controller.resize(latest.bounds, requestID: rejected.id)
-        XCTAssertEqual(canvas.bounds.size, shorter)
+        // The host rejected a shorter aspect ratio. Keep the height, trim
+        // the excess width and preserve the actual proportions.
+        XCTAssertEqual(canvas.bounds.height, shorter.height, accuracy: 1)
+        XCTAssertLessThan(canvas.bounds.width, shorter.width)
+        let fittedWidth = shorter.height * CGFloat(latest.bounds.width) / CGFloat(latest.bounds.height)
+        XCTAssertEqual(canvas.bounds.width, fittedWidth, accuracy: 1)
 
         dragBottom(to: NSSize(width: shorter.width, height: shorter.height - 25))
         controller.resize(original)
@@ -791,8 +796,8 @@ final class RemoteProxyTests: XCTestCase {
                                                                origin: CGPoint(x: 100, y: 100),
                                                                visibleFrames: [CGRect(x: 0, y: 0, width: 400, height: 300)]))
         XCTAssertEqual(actual, NSSize(width: 300, height: 200))
-        controller.resize(.init(width: Int(actual.width), height: Int(actual.height)), requestID: id)
-        controller.display(Data(count: 300 * 200 * 4), width: 300, height: 200)
+        // Before acknowledgement, clicks in the temporary padding must
+        // still be ignored and drags must finish at the edge of the picture.
         XCTAssertEqual(canvas.bounds.size, viewport)
         XCTAssertEqual(canvas.imageRect.size, actual)
         let inside = CGPoint(x: canvas.imageRect.midX, y: canvas.imageRect.midY)
@@ -855,6 +860,67 @@ final class RemoteProxyTests: XCTestCase {
         lineEvent.location = CGPoint(x: insideWindow.x, y: CGDisplayBounds(CGMainDisplayID()).height - insideWindow.y)
         canvas.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: lineEvent)))
         XCTAssertEqual(input.last?.event.scroll?.dy, -56)
+
+        controller.resize(.init(width: Int(actual.width), height: Int(actual.height)), requestID: id)
+        controller.display(Data(count: 300 * 200 * 4), width: 300, height: 200)
+        XCTAssertEqual(canvas.bounds.size, actual)
+        XCTAssertEqual(canvas.imageRect, canvas.bounds)
+        input.removeAll()
+        canvas.mouseDown(with: try mouse(.leftMouseDown, at: CGPoint(x: 297, y: 10)))
+        let edge = try XCTUnwrap(input.last?.event.pointer)
+        XCTAssertEqual(edge.x, 0.99, accuracy: 0.001)
+        XCTAssertEqual(edge.y, 0.95, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testStillFramesRecoverFromMissingGeometryAndReturnToOriginalAspect() async throws {
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 3), app: nil, title: "Still",
+                                    bounds: .init(width: 500, height: 300))
+        let controller = RemoteWindow(surface: surface, deliver: { _ in }, requestResize: { _, _ in XCTFail() })
+        defer { controller.close() }
+        let canvas = try XCTUnwrap(controller.window?.contentView as? RemoteCanvas)
+        controller.display(Data(count: 450 * 300 * 4), width: 450, height: 300)
+        XCTAssertTrue(controller.isWaitingForFrame)
+        try await Task.sleep(for: .milliseconds(380))
+        XCTAssertFalse(controller.isWaitingForFrame)
+        XCTAssertEqual(canvas.bounds.size, CGSize(width: 450, height: 300))
+        XCTAssertEqual(canvas.imageRect, canvas.bounds)
+        controller.display(Data(count: 500 * 300 * 4), width: 500, height: 300)
+        try await Task.sleep(for: .milliseconds(380))
+        XCTAssertEqual(canvas.bounds.size, CGSize(width: 500, height: 300))
+        XCTAssertEqual(canvas.imageRect, canvas.bounds)
+    }
+
+    @MainActor
+    func testNativeZoomUsesConfirmedSizeOnceAndIgnoresStaleSurface() async throws {
+        _ = NSApplication.shared
+        var requests: [(RemoteSurface.Bounds, UInt64)] = []
+        let surface = RemoteSurface(window: .init(value: 3), app: nil, title: "Original",
+                                    bounds: .init(width: 400, height: 250))
+        let controller = RemoteWindow(surface: surface, deliver: { _ in },
+                                      requestResize: { requests.append(($0, $1)) })
+        defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(window.contentView as? RemoteCanvas)
+        controller.display(Data(count: 400 * 250 * 4), width: 400, height: 250)
+        window.setContentSize(NSSize(width: 650, height: 340))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
+        try await Task.sleep(for: .milliseconds(240))
+        let (target, id) = try XCTUnwrap(requests.last)
+        XCTAssertEqual(target.width, 650)
+        XCTAssertEqual(target.height, 340)
+        var stale = surface
+        stale.bounds = .init(width: 640, height: 340)
+        controller.resize(stale.bounds!, requestID: id + 1, updatedSurface: stale)
+        XCTAssertEqual(controller.surface.bounds?.width, 400)
+        XCTAssertEqual(canvas.bounds.width, 650)
+        controller.resize(.init(width: 604, height: 340), requestID: id)
+        controller.display(Data(count: 604 * 340 * 4), width: 604, height: 340)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(canvas.bounds.size, CGSize(width: 604, height: 340))
+        XCTAssertEqual(canvas.bounds, canvas.imageRect)
     }
 
     func testClipboardPayloadEncodesByteArrayForRust() throws {

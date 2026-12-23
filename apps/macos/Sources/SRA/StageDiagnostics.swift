@@ -7,6 +7,7 @@ enum StageDiagnostics {
 
     enum Event: String {
         case hostStarted = "host_started", peerConnected = "host_peer_connected", peerDisconnected = "host_peer_disconnected"
+        case wallpaperPreview = "wallpaper_preview"
         case hostConnectionError = "host_connection_error"
         case discovered, connectAttempt = "connect_attempt", connectRejected = "connect_rejected"
         case pairingRequested = "pairing_requested", pairingDecision = "pairing_decision"

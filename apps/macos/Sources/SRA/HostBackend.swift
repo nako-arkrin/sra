@@ -236,12 +236,34 @@ final class MacHostBackend {
             return pending.values.map { $0.0 }
         }
     }
-    private var wallpaperTask: Task<Data?, Never>?
+    private var wallpaperTask: Task<Void, Never>?
+    private var wallpaperDesktop: WallpaperPreview.Desktop?
+    private var wallpaperBytes: Data?
+
+    private func clearWallpaper() {
+        wallpaperTask?.cancel()
+        wallpaperTask = nil
+        wallpaperDesktop = nil
+        wallpaperBytes = nil
+    }
 
     private func prepareWallpaper() {
-        guard wallpaperTask == nil, !stopped, !connectedPeers.isEmpty, screenRecordingAllowed(),
-              let url = WallpaperPreview.desktopURL() else { return }
-        wallpaperTask = Task.detached(priority: .utility) { WallpaperPreview.load(url) }
+        guard !stopped, !connectedPeers.isEmpty, screenRecordingAllowed(),
+              let desktop = WallpaperPreview.desktop(excluding: virtualDisplay.bounds) else {
+            clearWallpaper()
+            return
+        }
+        if wallpaperDesktop != desktop { clearWallpaper() }
+        guard wallpaperTask == nil, wallpaperBytes == nil else { return }
+        wallpaperDesktop = desktop
+        wallpaperTask = Task(priority: .utility) { [weak self] in
+            let bytes = await WallpaperPreview.current(desktop)
+            guard !Task.isCancelled, let self, self.wallpaperDesktop == desktop else { return }
+            self.wallpaperTask = nil
+            guard !self.stopped, !self.connectedPeers.isEmpty, self.screenRecordingAllowed() else { return }
+            self.wallpaperBytes = bytes
+            StageDiagnostics.record(.host, .wallpaperPreview, bytes == nil ? .unavailable : .ok)
+        }
     }
 
     private var windowGrace = WindowGrace<Surface>()
@@ -358,9 +380,8 @@ final class MacHostBackend {
             return try? JSONEncoder().encode(MacDeviceModel.local)
         case "wallpaper_preview":
             prepareWallpaper()
-            guard let preview = await wallpaperTask?.value, !stopped, !connectedPeers.isEmpty,
-                  screenRecordingAllowed() else { return Data() }
-            return preview
+            // A slow wallpaper provider must not block the session control loop.
+            return wallpaperBytes ?? Data()
         case "read_clipboard": return readClipboard()
         case "write_clipboard":
             writeClipboard(body)
@@ -448,7 +469,7 @@ final class MacHostBackend {
         virtualDisplay.stop()
         windows.removeAll()
         windowGrace = .init()
-        wallpaperTask = nil
+        clearWallpaper()
         preexistingWindowIDs.removeAll()
         placements.removeAll()
         launchedWindows.removeAll()
@@ -474,7 +495,7 @@ final class MacHostBackend {
             displayFilters.removeAll()
             clearMenuSnapshot()
             windowGrace = .init()
-            wallpaperTask = nil
+            clearWallpaper()
             releaseInput()
             stopAudio()
             windowCaptures.retain(windows: [])

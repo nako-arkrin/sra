@@ -377,6 +377,37 @@ final class LaunchStageWatchTests: XCTestCase {
         XCTAssertEqual(points.last?.x, 0.22)
     }
 
+    @MainActor
+    func testLateWallpaperUpdatesAnOpenWindowAndReconnection() throws {
+        _ = NSApplication.shared
+        let surface = RemoteSurface(window: .init(value: 12), app: nil, title: "Maps",
+                                    bounds: .init(width: 480, height: 360))
+        let window = RemoteWindow(surface: surface, deliver: { _ in })
+        defer { window.close() }
+        let canvas = try XCTUnwrap(window.window?.contentView as? RemoteCanvas)
+        let background = try XCTUnwrap(canvas.indicator.layer?.sublayers?.first)
+        let wallpaper = try XCTUnwrap(background.sublayers?.first)
+        XCTAssertNil(wallpaper.contents)
+        window.updateWallpaper(Data(repeating: 100, count: WallpaperPreview.byteCount))
+        XCTAssertNotNil(wallpaper.contents)
+        window.updateWallpaper(Data())
+        XCTAssertNotNil(wallpaper.contents)
+        window.setReconnecting(true)
+        XCTAssertFalse(background.isHidden)
+        window.showInterruption {}
+        XCTAssertTrue(background.isHidden)
+    }
+
+    func testWallpaperFallbackRejectsUnrelatedWindowsAndOtherScreens() {
+        let frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let level = Int(CGWindowLevelForKey(.desktopWindow)) - 2
+        let agent = "com.apple.wallpaper.agent"
+        XCTAssertTrue(WallpaperPreview.isWallpaper(bundle: agent, layer: level, frame: frame, display: frame))
+        XCTAssertFalse(WallpaperPreview.isWallpaper(bundle: "com.apple.finder", layer: level, frame: frame, display: frame))
+        XCTAssertFalse(WallpaperPreview.isWallpaper(bundle: agent, layer: 0, frame: frame, display: frame))
+        XCTAssertFalse(WallpaperPreview.isWallpaper(bundle: agent, layer: level, frame: frame.offsetBy(dx: 1920, dy: 0), display: frame))
+    }
+
     func testWallpaperPreviewIsBoundedAndBlursBeforeTransmission() throws {
         let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 20, bitsPerComponent: 8,
                                                bytesPerRow: 128, space: CGColorSpaceCreateDeviceRGB(),
