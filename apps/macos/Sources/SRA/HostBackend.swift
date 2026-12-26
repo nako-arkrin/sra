@@ -166,7 +166,8 @@ private final class HostDesktopBackdrop {
 final class MacHostBackend {
     typealias FileOpener = (URL, URL, Bool) async -> NSRunningApplication?
 
-    private unowned let model: AppModel
+    private weak var model: AppModel?
+    private var currentPolicy: HostPolicy { model?.policy ?? HostPolicy() }
     private let scan: () -> [InstalledApp]
     private let localTailscaleIPv4: () -> String?
     private let screenRecordingAllowed: () -> Bool
@@ -337,6 +338,25 @@ final class MacHostBackend {
         let placementEpoch: UUID?
     }
 
+    enum DesktopDisplayTarget: Equatable {
+        case virtual
+        case physical(CGDirectDisplayID)
+    }
+
+    private struct DesktopSession {
+        static let syntheticNativeWindowID: CGWindowID = 0x7FFF_FFFE
+        let instance: UInt64
+        let windowID: UInt64
+        let peer: String
+        var target: DesktopDisplayTarget
+        var dynamicResolution: Bool = true
+    }
+
+    private let desktopVirtualDisplay: HostVirtualDisplay
+    private var desktopSession: DesktopSession?
+    private var clientDisplayMetrics: (width: UInt32, height: UInt32, scale: UInt32)?
+    private var desktopInputActive = false
+
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
          screenRecordingAllowed: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
          localTailscaleIPv4: @escaping () -> String? = Tailscale.localIPv4,
@@ -353,6 +373,7 @@ final class MacHostBackend {
         self.peerIsTrusted = peerIsTrusted
         self.audioEnabled = audioEnabled
         self.virtualDisplay = HostVirtualDisplay(enabled: virtualDisplayEnabled, makeScreen: makeVirtualScreen)
+        self.desktopVirtualDisplay = HostVirtualDisplay(enabled: false, makeScreen: makeVirtualScreen)
         self.accessibilityAllowed = accessibilityAllowed
         self.fileOpener = fileOpener
     }
@@ -430,27 +451,35 @@ final class MacHostBackend {
         case "client_display":
             struct Metrics: Decodable { let width: UInt32; let height: UInt32; let scale: UInt32 }
             if let metrics = try? JSONDecoder().decode(Metrics.self, from: body) {
+                clientDisplayMetrics = (metrics.width, metrics.height, metrics.scale)
                 virtualDisplay.setPreferredMode(width: metrics.width, height: metrics.height, scale: metrics.scale)
+                desktopVirtualDisplay.setPreferredMode(width: metrics.width, height: metrics.height, scale: metrics.scale)
             }
             return Data()
         case "is_running":
             guard let id = try? JSONDecoder().decode(UInt64.self, from: body) else { return nil }
-            let running = processes.contains { pid, instance in
-                instance.id == id && NSRunningApplication(processIdentifier: pid)?.launchDate == instance.launchDate
-            }
-            return Data((running ? "true" : "false").utf8)
+            return Data((isInstanceRunning(id) ? "true" : "false").utf8)
         case "activate": return activateInstance(body)
         case "terminate": return nil
         case "apps":
+            guard !stopped, let currentModel = model else { return nil }
             let scan = self.scan
             let existingIcons = cachedIcons
+            let includeDesktop = !currentModel.remoteDesktopPeers.isEmpty
             let (snapshot, catalog, icons) = await Task.detached {
                 let snapshot = scan()
-                let (catalog, icons) = Self.catalog(from: snapshot, existingIcons: existingIcons)
+                let (catalog, icons) = Self.catalog(from: snapshot, existingIcons: existingIcons,
+                                                    includeRemoteDesktop: includeDesktop)
                 return (snapshot, catalog, icons)
             }.value
+            guard !stopped else { return catalog }
             catalogApps = snapshot
             cachedIcons = icons
+            if !includeDesktop {
+                // Only sync when remoteDesktopPeers is active so unnecessary policy updates aren't triggered during teardown
+            } else {
+                self.model?.syncInstalledFromCatalogIfNeeded(snapshot)
+            }
             return catalog
         default: return nil
         }
@@ -465,6 +494,8 @@ final class MacHostBackend {
         windowCaptures.retain(windows: [])
         videoCodec.resetAll()
         releaseInput()
+        desktopSession = nil
+        desktopVirtualDisplay.stop()
         desktopBackdrop.hideAll()
         virtualDisplay.stop()
         windows.removeAll()
@@ -502,6 +533,8 @@ final class MacHostBackend {
             preexistingWindowIDs.removeAll()
             placements.removeAll()
             adoptedWindows.removeAll()
+            desktopSession = nil
+            desktopVirtualDisplay.setEnabled(false)
             desktopBackdrop.hideAll()
             virtualDisplay.stop()
         } else {
@@ -530,10 +563,108 @@ final class MacHostBackend {
                 targetDisplays.insert(display.displayID)
             }
         }
-        if targetDisplays.isEmpty && !virtualDisplay.enabled {
+        if targetDisplays.isEmpty && !virtualDisplay.enabled && desktopSession == nil {
             targetDisplays.insert(CGMainDisplayID())
         }
+        // Never cover a physical display currently being viewed in full Screen Sharing mode.
+        if let ds = desktopSession, case .physical(let viewedID) = ds.target {
+            targetDisplays.remove(viewedID)
+        }
         desktopBackdrop.sync(displayIDs: targetDisplays)
+    }
+
+    private var activeDesktopVirtualDisplay: HostVirtualDisplay {
+        virtualDisplay.enabled ? virtualDisplay : desktopVirtualDisplay
+    }
+
+    private var activeDesktopVirtualBounds: CGRect? {
+        virtualDisplay.bounds ?? desktopVirtualDisplay.bounds
+    }
+
+    private func canLaunchDesktop(for peer: String) -> Bool {
+        !stopped && peerIsTrusted(peer) && currentPolicy.allowsRemoteDesktop(for: peer)
+    }
+
+    private func ensureDesktopVirtualDisplay() async -> CGRect? {
+        if let metrics = clientDisplayMetrics {
+            virtualDisplay.setPreferredMode(width: metrics.width, height: metrics.height, scale: metrics.scale)
+            desktopVirtualDisplay.setPreferredMode(width: metrics.width, height: metrics.height, scale: metrics.scale)
+        }
+        if virtualDisplay.enabled {
+            _ = await prepareVirtualDisplayScreen()
+            return virtualDisplay.bounds
+        }
+        desktopVirtualDisplay.setEnabled(true)
+        guard await desktopVirtualDisplay.prepareAsync(timeout: .seconds(2)) else {
+            desktopVirtualDisplay.setEnabled(false)
+            return nil
+        }
+        return desktopVirtualDisplay.bounds
+    }
+
+    private func stopDesktopSession() {
+        if let ds = desktopSession {
+            windowCaptures.stop(window: ds.windowID)
+            captureDisplayIDs.removeValue(forKey: ds.windowID)
+            captureExcludedIDs.removeValue(forKey: ds.windowID)
+            displayFilters.removeValue(forKey: ds.windowID)
+            audioStreams.removeValue(forKey: ds.instance)?.stop()
+            audioTargetPIDs.removeValue(forKey: ds.instance)
+        }
+        desktopSession = nil
+        desktopVirtualDisplay.setEnabled(false)
+        if desktopInputActive { releaseInput() }
+        syncDesktopBackdrop()
+    }
+
+    private func physicalDisplays(in displays: [SCDisplay]) -> [SCDisplay] {
+        let vBounds = activeDesktopVirtualBounds
+        let mainID = CGMainDisplayID()
+        return displays
+            .filter { d in vBounds.map { !d.frame.equalTo($0) } ?? true }
+            .sorted { a, b in
+                if (a.displayID == mainID) != (b.displayID == mainID) { return a.displayID == mainID }
+                return a.frame.minX < b.frame.minX
+            }
+    }
+
+    private func resolveDesktopDisplay(
+        for session: DesktopSession,
+        in displays: [SCDisplay]
+    ) -> (display: SCDisplay, isVirtual: Bool, title: String)? {
+        guard !displays.isEmpty else { return nil }
+        let vBounds = activeDesktopVirtualBounds
+        switch session.target {
+        case .virtual:
+            if let vBounds, let vDisplay = displays.first(where: { $0.frame.equalTo(vBounds) }) {
+                return (vDisplay, true, String(localized: "Screen Sharing Virtual Display"))
+            }
+        case .physical(let targetID):
+            let physical = physicalDisplays(in: displays)
+            if let match = physical.first(where: { $0.displayID == targetID }),
+               let index = physical.firstIndex(where: { $0.displayID == targetID }) {
+                let label = Self.physicalDisplayTitle(index: index + 1, isMain: match.displayID == CGMainDisplayID(),
+                                                      total: physical.count)
+                return (match, false, label)
+            }
+        }
+        let physical = physicalDisplays(in: displays)
+        if let fallback = physical.first ?? displays.first {
+            let isVirtual = vBounds.map { fallback.frame.equalTo($0) } ?? false
+            let title = isVirtual
+                ? String(localized: "Screen Sharing Virtual Display")
+                : Self.physicalDisplayTitle(index: 1, isMain: fallback.displayID == CGMainDisplayID(),
+                                            total: max(1, physical.count))
+            return (fallback, isVirtual, title)
+        }
+        return nil
+    }
+
+    private static func physicalDisplayTitle(index: Int, isMain: Bool, total: Int) -> String {
+        if total <= 1 || (index == 1 && isMain) {
+            return String(localized: "Display 1 (Main)")
+        }
+        return String(localized: "Display \(index)")
     }
 
     private func bestDisplay(for frame: CGRect) -> SCDisplay? {
@@ -628,9 +759,16 @@ final class MacHostBackend {
             stopAudio()
             return Data()
         }
-        var targets: [UInt64: (pids: Set<pid_t>, display: SCDisplay)] = [:]
+        var targets: [UInt64: (pids: Set<pid_t>, display: SCDisplay, systemWide: Bool)] = [:]
         for id in request.windows {
-            guard let surface = windows[id], model.policy.shares(surface.app.id),
+            if let ds = desktopSession, id == ds.windowID, ds.peer == request.peer,
+               canLaunchDesktop(for: request.peer),
+               let resolved = resolveDesktopDisplay(for: ds, in: audioDisplays) {
+                let ownPID = ProcessInfo.processInfo.processIdentifier
+                targets[ds.instance] = (pids: [ownPID], display: resolved.display, systemWide: true)
+                continue
+            }
+            guard let surface = windows[id], currentPolicy.shares(surface.app.id),
                   let owner = surface.window.owningApplication, owner.processID == surface.pid,
                   let recorded = processes[surface.pid],
                   (recorded.id == surface.instance || adoptedWindows[surface.window.windowID] != nil),
@@ -638,7 +776,7 @@ final class MacHostBackend {
                   process.launchDate == recorded.launchDate,
                   let display = audioDisplays.first(where: { $0.frame.intersects(surface.window.frame) })
             else { continue }
-            var entry = targets[surface.instance] ?? (pids: [], display: display)
+            var entry = targets[surface.instance] ?? (pids: [], display: display, systemWide: false)
             entry.pids.insert(owner.processID)
             targets[surface.instance] = entry
         }
@@ -653,7 +791,10 @@ final class MacHostBackend {
         var bytes = Data()
         for (id, target) in targets {
             guard let capture = audioStreams[id] else {
-                let excludedApps = shareableApplications.filter { !target.pids.contains($0.processID) }
+                let ownPID = ProcessInfo.processInfo.processIdentifier
+                let excludedApps = target.systemWide
+                    ? shareableApplications.filter { $0.processID == ownPID }
+                    : shareableApplications.filter { !target.pids.contains($0.processID) }
                 let capture = AppAudioCapture(display: target.display, excludingApplications: excludedApps, ready: audioReady)
                 audioStreams[id] = capture
                 audioTargetPIDs[id] = target.pids
@@ -671,10 +812,37 @@ final class MacHostBackend {
         return bytes
     }
 
-    private nonisolated static func catalog(from snapshot: [InstalledApp], existingIcons: [String: Data]) -> (Data?, [String: Data]) {
+    private nonisolated static func screenSharingAppIcon() -> NSImage {
+        for path in [
+            "/System/Applications/Utilities/Screen Sharing.app",
+            "/System/Library/CoreServices/Applications/Screen Sharing.app",
+        ] where FileManager.default.fileExists(atPath: path) {
+            return NSWorkspace.shared.icon(forFile: path)
+        }
+        return NSImage(systemSymbolName: "display", accessibilityDescription: "Screen Sharing") ?? NSImage()
+    }
+
+    private nonisolated static func catalog(from snapshot: [InstalledApp], existingIcons: [String: Data],
+                                            includeRemoteDesktop: Bool = false) -> (Data?, [String: Data]) {
         var icons: [String: Data] = [:]
         var iconBudget = 1024 * 1024
-        let catalog: [[String: Any]] = snapshot.compactMap { app in
+        var prefixEntries: [[String: Any]] = []
+        if includeRemoteDesktop {
+            var builtInEntry: [String: Any] = [
+                "app": ["value": RemoteApp.remoteDesktopID],
+                "name": String(localized: "Screen Sharing"),
+            ]
+            if let desktopIcon = existingIcons[RemoteApp.remoteDesktopID] ?? iconData(screenSharingAppIcon()),
+               desktopIcon.count <= 16384 {
+                icons[RemoteApp.remoteDesktopID] = desktopIcon
+                if desktopIcon.count <= iconBudget {
+                    builtInEntry["icon_png"] = [UInt8](desktopIcon)
+                    iconBudget -= desktopIcon.count
+                }
+            }
+            prefixEntries.append(builtInEntry)
+        }
+        let installedEntries: [[String: Any]] = snapshot.compactMap { app in
             guard app.launchURL != nil else { return nil }
             var value: [String: Any] = ["app": ["value": app.id], "name": app.name]
             if !app.fileExtensions.isEmpty {
@@ -692,6 +860,7 @@ final class MacHostBackend {
             }
             return value
         }
+        let catalog = prefixEntries + installedEntries
         return (try? JSONSerialization.data(withJSONObject: catalog), icons)
     }
 
@@ -703,6 +872,40 @@ final class MacHostBackend {
         var result: StageDiagnostics.Detail = .malformed
         defer { StageDiagnostics.record(.host, .launchResult, result) }
         guard let payload = try? JSONDecoder().decode(Launch.self, from: body) else { return nil }
+        if payload.value == RemoteApp.remoteDesktopID {
+            result = .policy
+            guard canLaunchDesktop(for: payload.peer) else { return nil }
+            result = .permission
+            guard screenRecordingAllowed() else { return Data(#""screen_recording_denied""#.utf8) }
+            let vBounds = await ensureDesktopVirtualDisplay()
+            guard canLaunchDesktop(for: payload.peer), connectedPeers.contains(payload.peer) else {
+                desktopVirtualDisplay.setEnabled(false)
+                return nil
+            }
+            if let previous = desktopSession {
+                windowCaptures.stop(window: previous.windowID)
+                captureDisplayIDs.removeValue(forKey: previous.windowID)
+                captureExcludedIDs.removeValue(forKey: previous.windowID)
+                displayFilters.removeValue(forKey: previous.windowID)
+                audioStreams.removeValue(forKey: previous.instance)?.stop()
+                audioTargetPIDs.removeValue(forKey: previous.instance)
+            }
+            nextID += 1
+            let instance = nextID
+            guard let wid = Self.windowID(DesktopSession.syntheticNativeWindowID, instance: instance) else {
+                return nil
+            }
+            let initialTarget: DesktopDisplayTarget = vBounds != nil ? .virtual : .physical(CGMainDisplayID())
+            desktopSession = DesktopSession(instance: instance, windowID: wid, peer: payload.peer,
+                                            target: initialTarget, dynamicResolution: true)
+            syncDesktopBackdrop()
+            result = .ok
+            return try? JSONSerialization.data(withJSONObject: [
+                "instance": instance,
+                "new_instance": true,
+                "created_windows": [wid],
+            ])
+        }
         result = .policy
         guard canLaunch(payload.value, for: payload.peer) else { return nil }
         result = .permission
@@ -768,7 +971,7 @@ final class MacHostBackend {
                 // A single-instance app may merely reveal an old window.
                 let owners = Set(current.visible.values)
                 guard !owners.isEmpty else { return nil }
-                guard model.policy.allowsOpenWindow(appID: app.id, authenticatedPeerID: payload.peer) else {
+                guard currentPolicy.allowsOpenWindow(appID: app.id, authenticatedPeerID: payload.peer) else {
                     result = .existing_window_access_required
                     return Data(#""existing_window_access_required""#.utf8)
                 }
@@ -798,10 +1001,27 @@ final class MacHostBackend {
         return try? JSONSerialization.data(withJSONObject: ["instance": instance, "new_instance": true, "created_windows": []])
     }
 
-    private func quitOwned(_ body: Data) -> Bool {
+    func isInstanceRunning(_ id: UInt64) -> Bool {
+        if let ds = desktopSession, ds.instance == id,
+           connectedPeers.contains(ds.peer), canLaunchDesktop(for: ds.peer) {
+            return true
+        }
+        return processes.contains { pid, instance in
+            instance.id == id && NSRunningApplication(processIdentifier: pid)?.launchDate == instance.launchDate
+        }
+    }
+
+    func quitOwned(_ body: Data) -> Bool {
         struct Request: Decodable { let instance: UInt64; let app: String; let peer: String }
         guard let request = try? JSONDecoder().decode(Request.self, from: body) else { return false }
         StageDiagnostics.record(.host, .quitRequest)
+        if request.app == RemoteApp.remoteDesktopID {
+            guard let ds = desktopSession, ds.instance == request.instance, ds.peer == request.peer else {
+                return false
+            }
+            stopDesktopSession()
+            return true
+        }
         guard canLaunch(request.app, for: request.peer) else { return false }
         if let owned = ownedLaunches[request.instance],
            owned.peer == request.peer, owned.app == request.app,
@@ -952,11 +1172,11 @@ final class MacHostBackend {
     }
 
     private func canLaunch(_ app: String, for peer: String) -> Bool {
-        !stopped && peerIsTrusted(peer) && model.policy.shares(app)
+        !stopped && peerIsTrusted(peer) && currentPolicy.shares(app)
     }
 
     private func canOpenFile(_ app: String, for peer: String) -> Bool {
-        canLaunch(app, for: peer) && model.policy.allowsFiles(for: peer)
+        canLaunch(app, for: peer) && currentPolicy.allowsFiles(for: peer)
     }
 
     func catalogApp(id: String) -> InstalledApp? {
@@ -1032,7 +1252,7 @@ final class MacHostBackend {
                 startVirtualDisplayCreation()
             }
         }
-        let catalog = Dictionary(grouping: catalogApps ?? model.installed, by: \.bundleID)
+        let catalog = Dictionary(grouping: catalogApps ?? model?.installed ?? [], by: \.bundleID)
         var next: [UInt64: Surface] = [:]
         var nextComposited: [UInt64: Set<CGWindowID>] = [:]
         var catalogEntries: [[String: Any]] = []
@@ -1064,7 +1284,7 @@ final class MacHostBackend {
                   let process = NSRunningApplication(processIdentifier: owner.processID),
                   let url = process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL,
                   candidates.contains(where: { $0.url == url }) else { reportCandidate("other_app"); continue }
-            guard let app = candidates.first(where: { $0.url == url && model.policy.shares($0.id) }),
+            guard let app = candidates.first(where: { $0.url == url && currentPolicy.shares($0.id) }),
                   app.launchURL != nil else { reportCandidate("sharing_policy"); continue }
             guard let instance = instanceID(for: process),
                   let id = Self.windowID(window.windowID, instance: instance) else { reportCandidate("process_identity"); continue }
@@ -1113,7 +1333,7 @@ final class MacHostBackend {
                       let url = process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL else { continue }
                 let isDefaultBrowser = defaultBrowserURL != nil && url == defaultBrowserURL
                 let onVirtual = virtualDisplay.bounds?.intersects(window.frame) == true
-                let isSharedApp = (catalog[owner.bundleIdentifier] ?? []).contains { $0.url == url && model.policy.shares($0.id) }
+                let isSharedApp = (catalog[owner.bundleIdentifier] ?? []).contains { $0.url == url && currentPolicy.shares($0.id) }
                 guard isDefaultBrowser || (onVirtual && isSharedApp) else { continue }
                 let adopted = adoptedWindows[window.windowID] ?? (ownerParent.app, ownerParent.instance)
                 guard (ownedLaunches[adopted.instance] != nil || next.values.contains(where: { $0.instance == adopted.instance })),
@@ -1194,7 +1414,7 @@ final class MacHostBackend {
         }
         let held = windowGrace.reconcile(previous: windows, current: Set(next.keys), now: .now) { surface in
             guard surface.parentID == nil, surface.window.windowLayer == 0,
-                  !connectedPeers.isEmpty, model.policy.shares(surface.app.id),
+                  !connectedPeers.isEmpty, currentPolicy.shares(surface.app.id),
                   let process = NSRunningApplication(processIdentifier: surface.pid),
                   let recorded = processes[surface.pid], process.launchDate == recorded.launchDate,
                   let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, surface.window.windowID)
@@ -1222,14 +1442,38 @@ final class MacHostBackend {
             processes[launch.identity.pid]?.launchDate == launch.identity.launchedAt &&
                 (next[id] != nil || (windows[id] == nil && Self.liveWindowBounds(windowID: CGWindowID(truncatingIfNeeded: id)) != nil))
         }
+        if let ds = desktopSession {
+            if !connectedPeers.contains(ds.peer) || !canLaunchDesktop(for: ds.peer) {
+                stopDesktopSession()
+            } else if let resolved = resolveDesktopDisplay(for: ds, in: content.displays) {
+                let rect = resolved.display.frame
+                catalogEntries.insert([
+                    "app": ["value": RemoteApp.remoteDesktopID],
+                    "window": [
+                        "window": ["value": ds.windowID],
+                        "instance": ["value": ds.instance],
+                        "parent": NSNull(),
+                        "can_quit": true,
+                        "title": resolved.title,
+                        "bounds": [
+                            "x": Int(rect.minX),
+                            "y": Int(rect.minY),
+                            "width": Int(rect.width),
+                            "height": Int(rect.height),
+                        ],
+                    ],
+                ], at: 0)
+            }
+        }
+        let retainedCaptureIDs = Set(next.keys).union(desktopSession.map { [$0.windowID] } ?? [])
         windows = next
         placements = placements.filter { next[$0.key] != nil }
         compositedChildIDs = nextComposited
         sessionPolicyLogged.formIntersection(next.keys)
-        screenshotFailureAt = screenshotFailureAt.filter { next[$0.key] != nil }
-        windowCaptures.retain(windows: Set(next.keys))
-        captureDisplayIDs = captureDisplayIDs.filter { next[$0.key] != nil }
-        captureExcludedIDs = captureExcludedIDs.filter { next[$0.key] != nil }
+        screenshotFailureAt = screenshotFailureAt.filter { retainedCaptureIDs.contains($0.key) }
+        windowCaptures.retain(windows: retainedCaptureIDs)
+        captureDisplayIDs = captureDisplayIDs.filter { retainedCaptureIDs.contains($0.key) }
+        captureExcludedIDs = captureExcludedIDs.filter { retainedCaptureIDs.contains($0.key) }
         syncDesktopBackdrop()
         processes = processes.filter { pid, value in
             NSRunningApplication(processIdentifier: pid)?.launchDate == value.launchDate
@@ -1261,7 +1505,7 @@ final class MacHostBackend {
                  adoptedWindows[surface.window.windowID]?.instance == surface.instance)
         } ?? false
         let existing = recorded.id == surface.instance && connectedPeers.contains { peer in
-            model.policy.allowsOpenWindow(appID: surface.app.id, authenticatedPeerID: peer) && peerIsTrusted(peer)
+            currentPolicy.allowsOpenWindow(appID: surface.app.id, authenticatedPeerID: peer) && peerIsTrusted(peer)
         }
         guard existing || isOwner, virtualDisplay.bounds != nil else { return false }
         let id = surface.id
@@ -1318,8 +1562,11 @@ final class MacHostBackend {
     private func capture(_ body: Data) async -> Data? {
         guard let request = try? JSONDecoder().decode(WindowCaptureRequest.self, from: body) else { return Data() }
         let id = request.window
+        if let ds = desktopSession, id == ds.windowID {
+            return await captureDesktop(ds, request: request)
+        }
         guard !stopped, screenRecordingAllowed(), let surface = windows[id],
-              model.policy.shares(surface.app.id) else {
+              currentPolicy.shares(surface.app.id) else {
             windowCaptures.stop(window: id)
             captureDisplayIDs.removeValue(forKey: id)
             captureExcludedIDs.removeValue(forKey: id)
@@ -1407,8 +1654,69 @@ final class MacHostBackend {
                 return nil
             }
         })
-        guard !stopped, screenRecordingAllowed(), model.policy.shares(surface.app.id),
+        guard !stopped, screenRecordingAllowed(), currentPolicy.shares(surface.app.id),
               windows[id]?.instance == surface.instance else { return Data() }
+        switch frame {
+        case .frame(let data): return data
+        case .unchanged: return request.legacy ? Data() : Data([0])
+        case .unavailable, .failed: return Data()
+        }
+    }
+
+    private func captureDesktop(_ ds: DesktopSession, request: WindowCaptureRequest) async -> Data? {
+        let id = ds.windowID
+        guard !stopped, screenRecordingAllowed(),
+              connectedPeers.contains(ds.peer), canLaunchDesktop(for: ds.peer),
+              let resolved = resolveDesktopDisplay(for: ds, in: audioDisplays) else {
+            windowCaptures.stop(window: id)
+            captureDisplayIDs.removeValue(forKey: id)
+            captureExcludedIDs.removeValue(forKey: id)
+            return Data()
+        }
+        let display = resolved.display
+        let backdropIDs = resolved.isVirtual ? Set<CGWindowID>() : desktopBackdrop.windowIDs
+        let excludedWindows = shareableWindows.filter { backdropIDs.contains($0.windowID) }
+        let excludedIDs = Set(excludedWindows.map(\.windowID))
+        let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+        if #available(macOS 14.2, *) { filter.includeMenuBar = true }
+
+        if let previous = captureDisplayIDs[id], previous != display.displayID {
+            windowCaptures.stop(window: id)
+            captureExcludedIDs.removeValue(forKey: id)
+        } else if let previousExcluded = captureExcludedIDs[id], previousExcluded != excludedIDs {
+            windowCaptures.updateFilter(window: id, filter: filter)
+        }
+        captureDisplayIDs[id] = display.displayID
+        captureExcludedIDs[id] = excludedIDs
+
+        let useVideo = request.allowVideo && VideoToolboxCodec.isAvailable
+        let size = WindowCaptureSize(filter: filter, fallbackFrame: display.frame, sourceRect: nil,
+                                     opaque: true, useVideo: useVideo, stripOpaqueCorners: false,
+                                     includeChildWindows: true)
+        let codec = self.videoCodec
+        let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh,
+                                               bitratePercent: request.bitratePercent, makeSource: {
+            ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useVideo ? codec : nil,
+                                     frameReady: self.frameReady)
+        }, screenshot: {
+            do {
+                let screenshotSize = WindowCaptureSize(width: size.width, height: size.height,
+                                                       sourceRect: nil, opaque: true, useVideo: false,
+                                                       stripOpaqueCorners: false, includeChildWindows: true)
+                let image = try await SCScreenshotManager.captureImage(
+                    contentFilter: filter,
+                    configuration: screenshotSize.configuration()
+                )
+                let data = await Task.detached { Self.encode(image, stripOpaqueCorners: false) }.value
+                if data == nil { self.reportScreenshotFailure(window: id, reason: .rgba_conversion) }
+                return data
+            } catch {
+                self.reportScreenshotFailure(window: id, reason: .failed, code: (error as NSError).code)
+                return nil
+            }
+        })
+        guard !stopped, screenRecordingAllowed(),
+              desktopSession?.windowID == id, canLaunchDesktop(for: ds.peer) else { return Data() }
         switch frame {
         case .frame(let data): return data
         case .unchanged: return request.legacy ? Data() : Data([0])
@@ -1454,6 +1762,28 @@ final class MacHostBackend {
             let height: Int
         }
         let unavailable = Data("null".utf8)
+        if let rawRequest = try? JSONDecoder().decode(Request.self, from: body),
+           let ds = desktopSession, rawRequest.window == ds.windowID {
+            guard !HostLocalInput.isActive(), screenRecordingAllowed(),
+                  ds.peer == rawRequest.peer, canLaunchDesktop(for: rawRequest.peer) else {
+                return unavailable
+            }
+            if ds.target == .virtual && ds.dynamicResolution {
+                let scale = clientDisplayMetrics?.scale ?? 2
+                activeDesktopVirtualDisplay.setPreferredMode(width: rawRequest.width, height: rawRequest.height,
+                                                             scale: scale)
+                if let bounds = activeDesktopVirtualBounds {
+                    return (try? JSONEncoder().encode(Bounds(x: Int(bounds.minX), y: Int(bounds.minY),
+                                                             width: Int(bounds.width), height: Int(bounds.height)))) ?? unavailable
+                }
+            }
+            if let resolved = resolveDesktopDisplay(for: ds, in: audioDisplays) {
+                let rect = resolved.display.frame
+                return (try? JSONEncoder().encode(Bounds(x: Int(rect.minX), y: Int(rect.minY),
+                                                         width: Int(rect.width), height: Int(rect.height)))) ?? unavailable
+            }
+            return unavailable
+        }
         guard let request = try? JSONDecoder().decode(Request.self, from: body),
               !HostLocalInput.isActive(), AXIsProcessTrusted(), screenRecordingAllowed(),
               let surface = windows[request.window], canLaunch(surface.app.id, for: request.peer),
@@ -1496,7 +1826,7 @@ final class MacHostBackend {
     private func focusWindow(_ body: Data) -> Data? {
         guard !stopped, buttons == 0, keys.isEmpty, AXIsProcessTrusted(), screenRecordingAllowed(), !HostLocalInput.isActive(),
               let id = try? JSONDecoder().decode(UInt64.self, from: body),
-              let surface = windows[id], model.policy.shares(surface.app.id),
+              let surface = windows[id], currentPolicy.shares(surface.app.id),
               surface.app.launchURL != nil,
               let process = NSRunningApplication(processIdentifier: surface.pid),
               let launchDate = process.launchDate,
@@ -1583,7 +1913,7 @@ final class MacHostBackend {
         return await Self.raiseAndConfirmFocusAsync(shouldAbort: {
             self.stopped || HostLocalInput.isActive() || process.isTerminated ||
                 self.windows[surface.id]?.pid != surface.pid ||
-                !self.model.policy.shares(surface.app.id)
+                !self.currentPolicy.shares(surface.app.id)
         }, raise: {
             if retry, let fresh = self.accessibilityWindow(surface, in: app, exactIDOnly: true) {
                 current = fresh
@@ -1626,8 +1956,11 @@ final class MacHostBackend {
     }
 
     private func inject(_ input: RemoteInput, peer: String?) async -> Data {
+        if let ds = desktopSession, input.window.value == ds.windowID {
+            return await injectDesktop(input, session: ds, peer: peer)
+        }
         guard !stopped, let remoteEventSource, AXIsProcessTrusted(), screenRecordingAllowed(),
-              let surface = windows[input.window.value], model.policy.shares(surface.app.id),
+              let surface = windows[input.window.value], currentPolicy.shares(surface.app.id),
               surface.app.launchURL != nil,
               let process = NSRunningApplication(processIdentifier: surface.pid),
               let launchDate = process.launchDate,
@@ -1686,7 +2019,7 @@ final class MacHostBackend {
                     try? await Task.sleep(for: .milliseconds(15))
                     guard !HostLocalInput.isActive(), !Task.isCancelled else { return localActivity }
                     guard !stopped, !process.isTerminated, windows[surface.id]?.pid == pid, screenRecordingAllowed(),
-                          model.policy.shares(surface.app.id) else { return unresolved("no_ax_window") }
+                          currentPolicy.shares(surface.app.id) else { return unresolved("no_ax_window") }
                     target = accessibilityWindow(surface, in: app)
                     if target != nil { break }
                 }
@@ -1719,7 +2052,7 @@ final class MacHostBackend {
                         return HostLocalInput.isActive() ? localActivity : unresolved("focus_not_confirmed")
                     }
                     guard !stopped, !process.isTerminated, windows[surface.id]?.pid == pid,
-                          model.policy.shares(surface.app.id), screenRecordingAllowed() else {
+                          currentPolicy.shares(surface.app.id), screenRecordingAllowed() else {
                         return unresolved("focus_not_confirmed")
                     }
                     if verifiedBounds == nil, let fresh = accessibilityWindow(surface, in: app, exactIDOnly: true) {
@@ -1885,8 +2218,257 @@ final class MacHostBackend {
         return false
     }
 
+    private typealias CoreDockSendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> OSStatus
+    private static let coreDockNotify: CoreDockSendNotificationFn? = {
+        guard let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+              let sym = dlsym(handle, "CoreDockSendNotification") else { return nil }
+        return unsafeBitCast(sym, to: CoreDockSendNotificationFn.self)
+    }()
+
+    private func triggerHostSystemAction(_ action: String) {
+        switch action {
+        case "mission_control":
+            if let notify = Self.coreDockNotify {
+                _ = notify("com.apple.expose.awake" as CFString, nil)
+            } else {
+                let url = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
+                Task { _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
+            }
+        case "app_windows":
+            if let notify = Self.coreDockNotify {
+                _ = notify("com.apple.expose.front.awake" as CFString, nil)
+            }
+        case "show_desktop":
+            if let notify = Self.coreDockNotify {
+                _ = notify("com.apple.showdesktop.awake" as CFString, nil)
+            }
+        case "launchpad":
+            for path in ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app"]
+            where FileManager.default.fileExists(atPath: path) {
+                let url = URL(fileURLWithPath: path)
+                Task { _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
+                return
+            }
+            if let notify = Self.coreDockNotify {
+                _ = notify("com.apple.launchpad.toggle" as CFString, nil)
+            }
+        default:
+            break
+        }
+    }
+
+    private func injectDesktop(_ input: RemoteInput, session ds: DesktopSession, peer: String?) async -> Data {
+        guard !stopped, let remoteEventSource, AXIsProcessTrusted(), screenRecordingAllowed(),
+              connectedPeers.contains(ds.peer), canLaunchDesktop(for: ds.peer) else {
+            return Data(#""input_target_unavailable""#.utf8)
+        }
+        if let peer, (peer != ds.peer || !canLaunchDesktop(for: peer)) {
+            return Data(#""input_target_unavailable""#.utf8)
+        }
+        HostLocalInput.startMonitoring()
+        guard !HostLocalInput.isActive() else {
+            return Data(#""local_input_active""#.utf8)
+        }
+
+        if let action = input.event.menuAction {
+            if action == "sra.desktop.display:virtual" {
+                let vBounds = await ensureDesktopVirtualDisplay()
+                if vBounds != nil, desktopSession?.windowID == ds.windowID {
+                    desktopSession?.target = .virtual
+                    windowCaptures.stop(window: ds.windowID)
+                    captureDisplayIDs.removeValue(forKey: ds.windowID)
+                    syncDesktopBackdrop()
+                    frameReady()
+                }
+                return Data()
+            } else if action.hasPrefix("sra.desktop.display:"),
+                      let rawID = UInt32(action.dropFirst("sra.desktop.display:".count)) {
+                if desktopSession?.windowID == ds.windowID {
+                    desktopSession?.target = .physical(rawID)
+                    windowCaptures.stop(window: ds.windowID)
+                    captureDisplayIDs.removeValue(forKey: ds.windowID)
+                    syncDesktopBackdrop()
+                    frameReady()
+                }
+                return Data()
+            } else if action == "sra.desktop.dynamic_resolution" {
+                if desktopSession?.windowID == ds.windowID {
+                    desktopSession?.dynamicResolution.toggle()
+                }
+                return Data()
+            } else if action.hasPrefix("sra.desktop.action:") {
+                let name = String(action.dropFirst("sra.desktop.action:".count))
+                triggerHostSystemAction(name)
+                return Data()
+            }
+            return Data()
+        }
+
+        guard let resolved = resolveDesktopDisplay(for: ds, in: audioDisplays) else {
+            return Data(#""input_target_unavailable""#.utf8)
+        }
+        let frame = resolved.display.frame
+        let flags = RemoteInput.flags(input.modifiers)
+
+        if let text = input.event.textInsert?.text ?? input.event.text {
+            Self.postText(text, keyCode: input.event.textInsert?.macKeyCode, source: remoteEventSource,
+                          pid: 0, useHID: true)
+        } else if let key = input.event.key, let code = RemoteInput.keyCode(for: key.usage) {
+            desktopInputActive = true
+            let event = CGEvent(keyboardEventSource: remoteEventSource, virtualKey: code, keyDown: key.pressed)
+            event?.flags = flags
+            event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+            HostLocalInput.recordSynthetic(key.pressed ? .keyDown : .keyUp)
+            if !flags.isEmpty { HostLocalInput.recordSynthetic(.flagsChanged) }
+            event?.post(tap: .cghidEventTap)
+            if key.pressed { keys.insert(code) } else { keys.remove(code) }
+        } else if let point = input.event.pointer {
+            desktopInputActive = true
+            let buttonChanged = point.buttons != buttons
+            pointer = Self.pointerLocation(point, in: frame)
+            if buttonChanged {
+                HostLocalInput.recordSynthetic(.mouseMoved)
+                CGWarpMouseCursorPosition(pointer)
+                CGAssociateMouseAndMouseCursorPosition(1)
+                lastScrollWarp = pointer
+            }
+            for (bit, button, down, up) in [
+                (UInt32(1), CGMouseButton.left, CGEventType.leftMouseDown, CGEventType.leftMouseUp),
+                (UInt32(2), .right, .rightMouseDown, .rightMouseUp),
+            ] where (buttons ^ point.buttons) & bit != 0 {
+                let mouseType = (point.buttons & bit != 0) ? down : up
+                let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: mouseType,
+                                    mouseCursorPosition: pointer, mouseButton: button)
+                event?.flags = flags
+                event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+                event?.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, point.clickCount ?? 1)))
+                HostLocalInput.recordSynthetic(mouseType)
+                if !flags.isEmpty { HostLocalInput.recordSynthetic(.flagsChanged) }
+                event?.post(tap: .cghidEventTap)
+            }
+            if buttons == point.buttons {
+                let type: CGEventType = buttons & 1 != 0 ? .leftMouseDragged : buttons & 2 != 0 ? .rightMouseDragged : .mouseMoved
+                let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: type, mouseCursorPosition: pointer,
+                                    mouseButton: buttons & 2 != 0 ? .right : .left)
+                event?.flags = flags
+                event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+                HostLocalInput.recordSynthetic(type)
+                event?.post(tap: .cghidEventTap)
+                lastScrollWarp = pointer
+            }
+            buttons = point.buttons
+        } else if let scroll = input.event.scroll {
+            let needsWarp = lastScrollWarp.map({ abs($0.x - pointer.x) > 2 || abs($0.y - pointer.y) > 2 }) ?? true
+            if needsWarp {
+                HostLocalInput.recordSynthetic(.mouseMoved)
+                CGWarpMouseCursorPosition(pointer)
+                CGAssociateMouseAndMouseCursorPosition(1)
+                lastScrollWarp = pointer
+            }
+            let event = CGEvent(scrollWheelEvent2Source: remoteEventSource, units: .pixel, wheelCount: 2,
+                                wheel1: Int32(max(-120, min(120, scroll.dy))),
+                                wheel2: Int32(max(-120, min(120, scroll.dx))), wheel3: 0)
+            event?.location = pointer
+            event?.flags = flags
+            event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+            HostLocalInput.recordSynthetic(.scrollWheel)
+            if !flags.isEmpty { HostLocalInput.recordSynthetic(.flagsChanged) }
+            event?.post(tap: .cghidEventTap)
+        }
+        return Data()
+    }
+
+    private func desktopWindowContext(_ ds: DesktopSession, peer: String) -> Data? {
+        guard AXIsProcessTrusted(), screenRecordingAllowed(),
+              ds.peer == peer, canLaunchDesktop(for: peer) else {
+            return Data("null".utf8)
+        }
+        let resolved = resolveDesktopDisplay(for: ds, in: audioDisplays)
+        let isVirtual = resolved?.isVirtual == true
+        let physical = physicalDisplays(in: audioDisplays)
+
+        var displayChildren: [RemoteWindowContext.Item] = [
+            .init(id: "sra.desktop.display:virtual",
+                  title: String(localized: "Screen Sharing Virtual Display"),
+                  enabled: true,
+                  checked: isVirtual,
+                  shortcut: "",
+                  modifiers: 0,
+                  children: []),
+        ]
+        for (idx, disp) in physical.enumerated() {
+            let checked = !isVirtual && resolved?.display.displayID == disp.displayID
+            let label = Self.physicalDisplayTitle(index: idx + 1, isMain: disp.displayID == CGMainDisplayID(),
+                                                  total: physical.count)
+            displayChildren.append(.init(id: "sra.desktop.display:\(disp.displayID)",
+                                         title: label,
+                                         enabled: true,
+                                         checked: checked,
+                                         shortcut: "",
+                                         modifiers: 0,
+                                         children: []))
+        }
+
+        let viewChildren: [RemoteWindowContext.Item] = [
+            .init(id: "sra.desktop.dynamic_resolution",
+                  title: String(localized: "Dynamic Resolution"),
+                  enabled: isVirtual,
+                  checked: isVirtual && ds.dynamicResolution,
+                  shortcut: "",
+                  modifiers: 0,
+                  children: []),
+        ]
+
+        let actionChildren: [RemoteWindowContext.Item] = [
+            .init(id: "sra.desktop.action:launchpad",
+                  title: String(localized: "Apps"),
+                  enabled: true,
+                  checked: false,
+                  shortcut: "",
+                  modifiers: 0,
+                  children: []),
+            .init(id: "sra.desktop.action:mission_control",
+                  title: String(localized: "Mission Control"),
+                  enabled: true,
+                  checked: false,
+                  shortcut: "",
+                  modifiers: 0,
+                  children: []),
+            .init(id: "sra.desktop.action:app_windows",
+                  title: String(localized: "App Windows"),
+                  enabled: true,
+                  checked: false,
+                  shortcut: "",
+                  modifiers: 0,
+                  children: []),
+            .init(id: "sra.desktop.action:show_desktop",
+                  title: String(localized: "Desktop"),
+                  enabled: true,
+                  checked: false,
+                  shortcut: "",
+                  modifiers: 0,
+                  children: []),
+        ]
+
+        let menus: [RemoteWindowContext.Item] = [
+            .init(id: "sra.desktop.menu.displays", title: String(localized: "Displays"), enabled: true,
+                  checked: false, shortcut: "", modifiers: 0, children: displayChildren),
+            .init(id: "sra.desktop.menu.view", title: String(localized: "View"), enabled: true,
+                  checked: false, shortcut: "", modifiers: 0, children: viewChildren),
+            .init(id: "sra.desktop.menu.actions", title: String(localized: "Actions"), enabled: true,
+                  checked: false, shortcut: "", modifiers: 0, children: actionChildren),
+        ]
+        return try? JSONEncoder().encode(
+            RemoteWindowContext(window: WireID(value: ds.windowID), menus: menus, caret: nil, editableText: true)
+        )
+    }
+
     private func windowContext(_ body: Data) -> Data? {
         struct Request: Decodable { let window: UInt64; let peer: String }
+        if let rawReq = try? JSONDecoder().decode(Request.self, from: body),
+           let ds = desktopSession, rawReq.window == ds.windowID {
+            return desktopWindowContext(ds, peer: rawReq.peer)
+        }
         guard let request = try? JSONDecoder().decode(Request.self, from: body),
               AXIsProcessTrusted(), screenRecordingAllowed(),
               let surface = windows[request.window], canLaunch(surface.app.id, for: request.peer),
@@ -2097,14 +2679,35 @@ final class MacHostBackend {
     }
 
     private func releaseInput() {
+        let wasDesktopInput = desktopInputActive
         defer {
             keys.removeAll()
             buttons = 0
+            desktopInputActive = false
             inputTarget = nil
             inputWindow = nil
             inputFocusConfirmedAt = 0
             inputBoundsCachedAt = 0
             lastScrollWarp = nil
+        }
+        if wasDesktopInput && inputTarget == nil, let remoteEventSource, AXIsProcessTrusted() {
+            for key in keys {
+                let event = CGEvent(keyboardEventSource: remoteEventSource, virtualKey: key, keyDown: false)
+                event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+                HostLocalInput.recordSynthetic(.keyUp)
+                event?.post(tap: .cghidEventTap)
+            }
+            for (bit, button, up) in [
+                (UInt32(1), CGMouseButton.left, CGEventType.leftMouseUp),
+                (UInt32(2), .right, .rightMouseUp),
+            ] where buttons & bit != 0 {
+                let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: up,
+                                    mouseCursorPosition: pointer, mouseButton: button)
+                event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+                HostLocalInput.recordSynthetic(up)
+                event?.post(tap: .cghidEventTap)
+            }
+            return
         }
         guard let target = inputTarget, let remoteEventSource, AXIsProcessTrusted(),
               NSRunningApplication(processIdentifier: target.pid)?.launchDate == target.launchDate else { return }

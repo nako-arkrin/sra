@@ -418,6 +418,7 @@ final class CoreSession: ObservableObject {
                 defaults.removeObject(forKey: "crossNetworkDirectAddresses")
                 model?.openWindowPeers = []
                 model?.fileSharingPeers = []
+                model?.remoteDesktopPeers = []
             }
             let context = Unmanaged.passRetained(EventContext(self, generation: generation, trust: trust)).toOpaque()
             let handle = trust.seed.withUnsafeBytes { bytes in
@@ -1171,6 +1172,11 @@ final class CoreSession: ObservableObject {
                                library: library)
     }
 
+    var activeRemoteDesktopApp: RemoteApp? {
+        guard Self.experimentalRemoteWindows, connected != nil, !disconnecting, !reconnecting else { return nil }
+        return activeApplications.first(where: \.isRemoteDesktop)
+    }
+
     func canUseRemoteApp(_ app: RemoteApp) -> Bool {
         Self.experimentalRemoteWindows && connected == app.device.id && !disconnecting && !reconnecting &&
             activeApplications.contains(app)
@@ -1186,7 +1192,7 @@ final class CoreSession: ObservableObject {
 
     func canKeepDockAppInBackground(_ app: RemoteApp) -> Bool {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
-        return canUseRemoteApp(app) && !dockBackgroundApps.contains(app.id) &&
+        return !app.isRemoteDesktop && canUseRemoteApp(app) && !dockBackgroundApps.contains(app.id) &&
             (dockInstances.quitTarget(for: app.id) != nil || windowSurfaces.values.contains { $0.app?.value == app.id })
         #else
         return false
@@ -1789,9 +1795,17 @@ final class CoreSession: ObservableObject {
                 self.remoteWindows.removeValue(forKey: id)
                 self.windowLatencyThrottles.removeValue(forKey: id)
                 self.deactivateProxy(id)
-                if let surface = self.windowSurfaces[id] { self.detachedWindows.insert(surface) }
-                if self.reconnecting { self.reconnectMinimized.insert(id) }
-                self.sendRemoteCommand(["command": "minimize", "window": id])
+                if app.isRemoteDesktop {
+                    let instance = self.windowSurfaces.removeValue(forKey: id)?.instance?.value
+                    self.detachedWindows.remove(id)
+                    if !self.reconnecting, let instance {
+                        self.sendRemoteCommand(["command": "quit", "instance": instance])
+                    }
+                } else {
+                    if let surface = self.windowSurfaces[id] { self.detachedWindows.insert(surface) }
+                    if self.reconnecting { self.reconnectMinimized.insert(id) }
+                    self.sendRemoteCommand(["command": "minimize", "window": id])
+                }
             }
         }
         proxies[app.id] = (token, proxy)
@@ -2009,6 +2023,15 @@ final class CoreSession: ObservableObject {
             if let request = message.requestID { command["request_id"] = request }
             sendRemoteCommand(command)
         case .close:
+            if appID == RemoteApp.remoteDesktopID {
+                let instance = windowSurfaces[message.id]?.instance?.value
+                    ?? dockInstances.quitTarget(for: appID)
+                forgetRemoteWindow(message.id)
+                if !reconnecting, let instance {
+                    sendRemoteCommand(["command": "quit", "instance": instance])
+                }
+                return
+            }
             if reconnecting || windowSurfaces[message.id]?.parent != nil {
                 detachProxy(message.id)
                 return

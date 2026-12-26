@@ -265,3 +265,37 @@
 "Mount Shared Folders" = "挂载共享文件夹";
 
 "Incompatible versions. Update SRA on both Macs." = "版本不兼容，请更新两台 Mac 上的 SRA。";
+
+"Screen Sharing" = "屏幕共享";
+"Open Screen Sharing" = "打开屏幕共享";
+"Allow full Screen Sharing" = "允许整屏屏幕共享（远程桌面）";
+"Off by default. Lets this device open a full Screen Sharing desktop window (independent virtual display or physical screen) alongside individual apps." = "默认关闭。开启后，此设备可在单应用窗口之外打开整屏“屏幕共享”桌面窗口（默认投射独立虚拟显示器，也可随时切回物理屏幕）。";
+"Screen Sharing Virtual Display" = "屏幕共享虚拟显示器";
+"Display 1 (Main)" = "显示器 1（主显示器）";
+"Display %lld" = "显示器 %lld";
+"Control Screen" = "控制屏幕";
+"Switch to Observe Mode" = "切换到观察模式";
+"Dynamic Resolution" = "动态分辨率";
+"Dynamic resolution is not available in observe mode" = "动态分辨率在观察模式下不可用";
+"Dynamic resolution is available only while viewing the virtual display" = "动态分辨率仅在查看虚拟显示器时可用";
+"Select Display" = "选择显示器";
+"Displays" = "显示器";
+"Apps" = "App";
+"Mission Control" = "调度中心";
+"App Windows" = "App窗口";
+"Desktop" = "桌面";
+"Actions" = "操作";
+"View" = "显示";
+"Control" = "控制";
+"Control & Display" = "控制与显示器";
+"System Actions" = "系统操作";
+"Zoom" = "缩放";
+"Zoom Out" = "缩小";
+"Actual Size" = "实际大小";
+"Zoom In" = "放大";
+"Zoom to Fit" = "缩放至窗口大小";
+"Scale to fit window" = "缩放以适合窗口";
+"Remote Keyboard" = "远程键盘";
+"Keyboard Controls Remote Device" = "键盘控制远程设备";
+"Clipboard" = "剪贴板";
+"Sync Clipboard" = "同步剪贴板";

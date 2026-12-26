@@ -170,11 +170,20 @@ struct InstalledApp: Identifiable {
 struct HostPolicy {
     var mode: SharingMode = .selected
     var selected: Set<String> = []
+    var allInstalledAppIDs: Set<String> = []
     var openWindowPeers: Set<String> = []
     var fileSharingPeers: Set<String> = []
+    var remoteDesktopPeers: Set<String> = []
 
     func shares(_ appID: String) -> Bool {
-        mode == .all || selected.contains(appID)
+        if appID == RemoteApp.remoteDesktopID {
+            return !remoteDesktopPeers.isEmpty
+        }
+        return mode == .all || selected.contains(appID)
+    }
+
+    func allowsRemoteDesktop(for authenticatedPeerID: String) -> Bool {
+        remoteDesktopPeers.contains(authenticatedPeerID)
     }
 
     func allowsOpenWindow(appID: String, authenticatedPeerID: String) -> Bool {
@@ -186,10 +195,27 @@ struct HostPolicy {
     }
 
     func wireValue(for peer: String) -> [String: Any] {
-        ["apps": mode == .all ? "open" as Any : ["selected": selected.sorted()],
-         "allow_existing_windows": openWindowPeers.contains(peer),
-         "clipboard": true,
-         "files": fileSharingPeers.contains(peer)]
+        let appsValue: Any
+        if mode == .all {
+            if remoteDesktopPeers.isEmpty || remoteDesktopPeers.contains(peer) {
+                appsValue = "open"
+            } else {
+                let withoutDesktop = allInstalledAppIDs.union(selected).subtracting([RemoteApp.remoteDesktopID])
+                appsValue = ["selected": withoutDesktop.sorted()]
+            }
+        } else {
+            var allowed = selected
+            if remoteDesktopPeers.contains(peer) {
+                allowed.insert(RemoteApp.remoteDesktopID)
+            } else {
+                allowed.remove(RemoteApp.remoteDesktopID)
+            }
+            appsValue = ["selected": allowed.sorted()]
+        }
+        return ["apps": appsValue,
+                "allow_existing_windows": openWindowPeers.contains(peer),
+                "clipboard": true,
+                "files": fileSharingPeers.contains(peer)]
     }
 }
 
@@ -199,6 +225,8 @@ struct RemoteDevice: Identifiable, Equatable {
 }
 
 struct RemoteApp: Identifiable, Equatable {
+    static let remoteDesktopID = "io.github.nako-arkrin.sra.remote-desktop"
+
     struct LibraryID: Hashable {
         let device: String
         let app: String
@@ -210,6 +238,8 @@ struct RemoteApp: Identifiable, Equatable {
     let device: RemoteDevice
     let fileExtensions: [String]
     let contentTypes: [String]
+
+    var isRemoteDesktop: Bool { id == Self.remoteDesktopID }
 
     init(
         id: String,
@@ -252,7 +282,7 @@ struct RemoteApp: Identifiable, Equatable {
     static func partitionApps(for url: URL, from apps: [Self]) -> (recommended: [Self], other: [Self]) {
         var recommended: [Self] = []
         var other: [Self] = []
-        for app in apps {
+        for app in apps where !app.isRemoteDesktop {
             if app.supportsFile(at: url) {
                 recommended.append(app)
             } else {
@@ -320,6 +350,7 @@ struct RemoteAppLibrary: Equatable {
         let apps = peer.map { catalogs[$0] ?? [] } ?? catalogs.values.flatMap { $0 }
         return apps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
             .sorted { lhs, rhs in
+                if lhs.isRemoteDesktop != rhs.isRemoteDesktop { return lhs.isRemoteDesktop }
                 let name = lhs.name.localizedStandardCompare(rhs.name)
                 if name != .orderedSame { return name == .orderedAscending }
                 let device = lhs.device.name.localizedStandardCompare(rhs.device.name)
@@ -333,7 +364,10 @@ struct RemoteAppLibrary: Equatable {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var installed: [InstalledApp] = [] {
-        didSet { rememberSelectedApps() }
+        didSet {
+            rememberSelectedApps()
+            core.updateHostPolicies()
+        }
     }
     @Published var sharing: SharingMode {
         didSet {
@@ -360,6 +394,12 @@ final class AppModel: ObservableObject {
             core.updateHostPolicies()
         }
     }
+    @Published var remoteDesktopPeers: Set<String> {
+        didSet {
+            defaults.set(remoteDesktopPeers.sorted(), forKey: "remoteDesktopPeers")
+            core.updateHostPolicies()
+        }
+    }
 
     private let defaults: UserDefaults
     private var selectedAppNames: [String: String]
@@ -370,8 +410,10 @@ final class AppModel: ObservableObject {
         HostPolicy(
             mode: sharing,
             selected: selected,
+            allInstalledAppIDs: Set(installed.map(\.id)),
             openWindowPeers: openWindowPeers,
-            fileSharingPeers: fileSharingPeers
+            fileSharingPeers: fileSharingPeers,
+            remoteDesktopPeers: remoteDesktopPeers
         )
     }
 
@@ -403,7 +445,14 @@ final class AppModel: ObservableObject {
         selectedAppNames = defaults.dictionary(forKey: "selectedAppNames") as? [String: String] ?? [:]
         openWindowPeers = Set(defaults.stringArray(forKey: "openWindowPeers") ?? [])
         fileSharingPeers = Set(defaults.stringArray(forKey: "fileSharingPeers") ?? [])
+        remoteDesktopPeers = Set(defaults.stringArray(forKey: "remoteDesktopPeers") ?? [])
         core.model = self
+    }
+
+    func syncInstalledFromCatalogIfNeeded(_ snapshot: [InstalledApp]) {
+        if Set(installed.map(\.id)) != Set(snapshot.map(\.id)) {
+            installed = snapshot
+        }
     }
 
     func reloadApps() {

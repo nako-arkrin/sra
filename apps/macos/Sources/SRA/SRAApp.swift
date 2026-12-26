@@ -811,6 +811,20 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Label(device.name, systemImage: "desktopcomputer")
                             if role.hosts && core.pairedClients.contains(where: { $0.id == device.id }) {
+                                if CoreSession.experimentalRemoteWindows {
+                                    Toggle("Allow full Screen Sharing", isOn: Binding(get: {
+                                        model.remoteDesktopPeers.contains(device.id)
+                                    }, set: { enabled in
+                                        if enabled {
+                                            model.remoteDesktopPeers.insert(device.id)
+                                        } else {
+                                            model.remoteDesktopPeers.remove(device.id)
+                                        }
+                                    }))
+                                    Text("Off by default. Lets this device open a full Screen Sharing desktop window (independent virtual display or physical screen) alongside individual apps.")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                }
                                 Toggle("Allow access to open windows", isOn: Binding(get: {
                                     model.openWindowPeers.contains(device.id)
                                 }, set: { enabled in
@@ -846,6 +860,7 @@ struct SettingsView: View {
                                 if !core.pairedDevices.contains(where: { $0.id == device.id }) {
                                     model.openWindowPeers.remove(device.id)
                                     model.fileSharingPeers.remove(device.id)
+                                    model.remoteDesktopPeers.remove(device.id)
                                 }
                             }
                         }

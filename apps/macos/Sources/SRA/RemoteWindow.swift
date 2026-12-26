@@ -148,6 +148,7 @@ struct RemoteSurface: Codable, Identifiable {
     var parent: WireID<UInt64>? = nil
     var canQuit: Bool? = nil
     var id: UInt64 { window.value }
+    var isRemoteDesktop: Bool { app?.value == RemoteApp.remoteDesktopID }
 
     enum CodingKeys: String, CodingKey {
         case window, app, title, bounds, instance, parent
@@ -196,6 +197,14 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     private let canvas: RemoteCanvas
+    private let hostDisplayName: String
+    private let isRemoteDesktop: Bool
+    private var desktopScrollView: NSScrollView?
+    #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+    private var screenSharingToolbar: ScreenSharingToolbarController?
+    #endif
+    private var desktopZoomToFit = true
+    private var desktopZoomScale: CGFloat = 1.0
     private var entryFrame: NSRect?
     private var entryGravity: CALayerContentsGravity?
     private(set) var surface: RemoteSurface
@@ -242,25 +251,38 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         requestResize: ((RemoteSurface.Bounds, UInt64) -> Void)? = nil
     ) {
         self.surface = surface
+        self.hostDisplayName = hostName
         let isChild = surface.parent != nil
         self.isFloatingChild = isChild
+        let isDesktop = !isChild && surface.isRemoteDesktop
+        self.isRemoteDesktop = isDesktop
         let size = isChild
             ? NSSize(width: CGFloat(max(42, surface.bounds?.width ?? 240)),
                      height: CGFloat(max(22, surface.bounds?.height ?? 160)))
-            : Self.contentSize(surface.bounds, synchronized: requestResize != nil)
+            : Self.contentSize(surface.bounds, synchronized: isDesktop || requestResize != nil)
         self.requestResize = isChild ? nil : requestResize
         hostContentSize = size
         canvas = RemoteCanvas(id: surface.id, localIME: localIME, waitingForFrame: true,
                               showsConnectionUI: !isChild, wallpaper: wallpaper,
                               hostName: hostName, hostModel: hostModel, appName: appName, animateEntry: animateEntry,
                               onDropFiles: onDropFiles, deliver: deliver)
-        let style: NSWindow.StyleMask = isChild
-            ? [.borderless]
-            : [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
-        let screen = (isChild || requestResize == nil) ? nil : NSScreen.main ?? NSScreen.screens.first
+        let style: NSWindow.StyleMask
+        if isChild {
+            style = [.borderless]
+        } else if isDesktop {
+            style = [.titled, .closable, .resizable, .miniaturizable]
+        } else {
+            style = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
+        }
+        let screen = (isChild || (!isDesktop && requestResize == nil)) ? nil : NSScreen.main ?? NSScreen.screens.first
         let initialSize: NSSize
         if let screen {
-            let available = NSWindow.contentRect(forFrameRect: screen.visibleFrame, styleMask: style).size
+            let maxBounds = isDesktop
+                ? NSRect(x: screen.visibleFrame.minX, y: screen.visibleFrame.minY,
+                         width: floor(screen.visibleFrame.width * 0.88),
+                         height: floor(screen.visibleFrame.height * 0.88))
+                : screen.visibleFrame
+            let available = NSWindow.contentRect(forFrameRect: maxBounds, styleMask: style).size
             initialSize = Self.fit(size, within: available).size
         } else {
             initialSize = size
@@ -272,8 +294,37 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
                        styleMask: style, backing: .buffered, defer: false, screen: screen)
         super.init(window: window)
         window.delegate = self
-        window.title = surface.title
-        window.contentView = canvas
+        window.title = isDesktop && !hostName.isEmpty ? hostName : surface.title
+        if isDesktop {
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.backgroundColor = NSColor(white: 0.08, alpha: 1)
+            window.collectionBehavior.insert(.fullScreenPrimary)
+            window.minSize = NSSize(width: 640, height: 420)
+            canvas.layer?.backgroundColor = NSColor(white: 0.08, alpha: 1).cgColor
+            canvas.capturesSystemShortcuts = true
+
+            let scroll = NSScrollView(frame: NSRect(origin: .zero, size: initialSize))
+            scroll.drawsBackground = true
+            scroll.backgroundColor = NSColor(white: 0.08, alpha: 1)
+            scroll.borderType = .noBorder
+            scroll.autohidesScrollers = true
+            canvas.frame = NSRect(origin: .zero, size: initialSize)
+            canvas.autoresizingMask = [.width, .height]
+            scroll.documentView = canvas
+            desktopScrollView = scroll
+            window.contentView = scroll
+
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            let toolbarController = ScreenSharingToolbarController { [weak self] action in
+                self?.handleScreenSharingToolbarAction(action)
+            }
+            screenSharingToolbar = toolbarController
+            window.toolbarStyle = .unified
+            window.toolbar = toolbarController.toolbar
+            #endif
+        } else {
+            window.contentView = canvas
+        }
         if isChild {
             // Keep child popovers at normal level; `addChildWindow(..., ordered: .above)` keeps them above the parent
             // without elevating them above the macOS IME candidate window or other applications.
@@ -286,7 +337,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             // The captured alpha already describes the actual shape, including
             // unequal corner radii, square edges and popover arrows.
             window.animationBehavior = .none
-        } else {
+        } else if !isDesktop {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
@@ -304,15 +355,17 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
                 controls.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
                 controls.heightAnchor.constraint(equalToConstant: 46)
             ])
-
         }
         window.acceptsMouseMovedEvents = true
         if !isChild {
             window.center()
         }
-        if self.requestResize != nil {
+        if self.requestResize != nil && !isDesktop {
             canvas.layer?.masksToBounds = true
             applyHostSize()
+        } else if isDesktop {
+            canvas.layer?.masksToBounds = true
+            updateDesktopViewportLayout()
         }
         window.makeFirstResponder(canvas)
         if animateEntry, !isChild, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
@@ -378,7 +431,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         }
         if let updatedSurface {
             surface = updatedSurface
-            window?.title = updatedSurface.title
+            if !isRemoteDesktop { window?.title = updatedSurface.title }
         }
         if let localIME { canvas.localIME = localIME }
         correctedContentSize = nil
@@ -389,14 +442,22 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             width: bounds.width,
             height: bounds.height
         )
-        hostContentSize = Self.contentSize(surface.bounds, synchronized: isFloatingChild || requestResize != nil)
-        applyHostSize()
-        checkFrameAspect()
+        hostContentSize = Self.contentSize(surface.bounds, synchronized: isRemoteDesktop || isFloatingChild || requestResize != nil)
+        if isRemoteDesktop {
+            updateDesktopViewportLayout()
+        } else {
+            applyHostSize()
+            checkFrameAspect()
+        }
         if let pendingImage { display(pendingImage) }
     }
 
     func updateSurface(_ surface: RemoteSurface, localIME: Bool) {
-        window?.title = surface.title
+        if !isRemoteDesktop {
+            window?.title = surface.title
+        } else if !hostDisplayName.isEmpty {
+            window?.title = hostDisplayName
+        }
         if let bounds = surface.bounds,
            bounds.width != self.surface.bounds?.width || bounds.height != self.surface.bounds?.height {
             resize(bounds)
@@ -434,6 +495,10 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     private func applyHostSize() {
+        if isRemoteDesktop {
+            updateDesktopViewportLayout()
+            return
+        }
         guard liveResizeStart == nil, let window, !window.styleMask.contains(.fullScreen) else { return }
         externalResize?.cancel()
         entryFrame = nil
@@ -518,6 +583,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     func windowDidResize(_ notification: Notification) {
         canvas.updateCaretAnchor()
+        if isRemoteDesktop {
+            updateDesktopViewportLayout()
+            scheduleDesktopDynamicResize()
+            return
+        }
         if liveResizeStart == nil {
             // Native zoom and tiling may not send live-resize notifications.
             // Never echo an acknowledged or animated programmatic resize.
@@ -542,6 +612,13 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
+        if isRemoteDesktop {
+            liveResizeStart = nil
+            lastResizeRequest = nil
+            updateDesktopViewportLayout()
+            sendDesktopDynamicResizeNow()
+            return
+        }
         guard let start = liveResizeStart else { return }
         liveResizeStart = nil
         if canvas.bounds.size != start.clientSize || lastResizeRequest != nil {
@@ -552,6 +629,153 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         }
         lastResizeRequest = nil
     }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        guard isRemoteDesktop else { return }
+        updateDesktopViewportLayout()
+        sendDesktopDynamicResizeNow()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        guard isRemoteDesktop else { return }
+        updateDesktopViewportLayout()
+        sendDesktopDynamicResizeNow()
+    }
+
+    private var isDesktopDynamicResolutionActive: Bool {
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        guard isRemoteDesktop, requestResize != nil, desktopZoomToFit,
+              !canvas.observeOnly, canvas.acceptsRemoteInteraction,
+              let toolbar = screenSharingToolbar else { return false }
+        return toolbar.isVirtualDisplay && toolbar.isDynamicResolution
+        #else
+        return false
+        #endif
+    }
+
+    private func updateDesktopViewportLayout() {
+        guard isRemoteDesktop, let scroll = desktopScrollView else { return }
+        let viewport = scroll.contentView.bounds.size
+        appliedSize = viewport
+        if desktopZoomToFit {
+            scroll.hasHorizontalScroller = false
+            scroll.hasVerticalScroller = false
+            canvas.autoresizingMask = [.width, .height]
+            if canvas.frame.size != viewport || canvas.frame.origin != .zero {
+                canvas.frame = NSRect(origin: .zero, size: viewport)
+            }
+            canvas.layer?.contentsGravity = .resizeAspect
+        } else {
+            let scaledW = max(320, (hostContentSize.width * desktopZoomScale).rounded())
+            let scaledH = max(240, (hostContentSize.height * desktopZoomScale).rounded())
+            scroll.hasHorizontalScroller = scaledW > viewport.width + 1
+            scroll.hasVerticalScroller = scaledH > viewport.height + 1
+            canvas.autoresizingMask = []
+            let docW = max(viewport.width, scaledW)
+            let docH = max(viewport.height, scaledH)
+            canvas.frame = NSRect(x: 0, y: 0, width: docW, height: docH)
+            canvas.layer?.contentsGravity = .resizeAspect
+        }
+        canvas.updateVideoLayerFrame()
+        canvas.updateCaretAnchor()
+    }
+
+    private func scheduleDesktopDynamicResize() {
+        externalResize?.cancel()
+        guard isDesktopDynamicResolutionActive else { return }
+        if liveResizeStart != nil {
+            if lastResizeRequest.map({ $0.duration(to: .now) >= .milliseconds(160) }) ?? true {
+                sendDesktopDynamicResizeNow()
+            }
+            return
+        }
+        let targetSize = desktopScrollView?.contentView.bounds.size ?? canvas.bounds.size
+        externalResize = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+            guard let self, self.isDesktopDynamicResolutionActive else { return }
+            let current = self.desktopScrollView?.contentView.bounds.size ?? self.canvas.bounds.size
+            guard current == targetSize else { return }
+            self.sendDesktopDynamicResizeNow()
+        }
+    }
+
+    private func sendDesktopDynamicResizeNow() {
+        guard isDesktopDynamicResolutionActive, let requestResize else { return }
+        let viewport = desktopScrollView?.contentView.bounds.size ?? canvas.bounds.size
+        guard viewport.width >= 320, viewport.height >= 240 else { return }
+        let reqW = max(640, Int(viewport.width.rounded()))
+        let reqH = max(480, Int(viewport.height.rounded()))
+        guard abs(reqW - Int(hostContentSize.width)) > 2 || abs(reqH - Int(hostContentSize.height)) > 2 else { return }
+        lastResizeRequest = .now
+        resizeRequestID += 1
+        pendingResize = (resizeRequestID, viewport)
+        resizeTimeout?.cancel()
+        resizeTimeout = Task { @MainActor [weak self, id = resizeRequestID] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, self.pendingResize?.id == id else { return }
+            self.pendingResize = nil
+        }
+        requestResize(.init(width: reqW, height: reqH), resizeRequestID)
+    }
+
+    #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+    private func handleScreenSharingToolbarAction(_ action: ScreenSharingToolbarController.Action) {
+        switch action {
+        case .setControlling(let controlling):
+            canvas.observeOnly = !controlling
+            if controlling {
+                sendDesktopDynamicResizeNow()
+            }
+        case .toggleDynamicResolution:
+            canvas.deliver(RemoteInput(window: WireID(value: surface.id), modifiers: 0,
+                                       event: .init(menuAction: "sra.desktop.dynamic_resolution")))
+            requestTextContext?("desktop-toolbar")
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(80))
+                self?.sendDesktopDynamicResizeNow()
+            }
+        case .selectDisplay(let actionID):
+            canvas.deliver(RemoteInput(window: WireID(value: surface.id), modifiers: 0,
+                                       event: .init(menuAction: actionID)))
+            requestTextContext?("desktop-display")
+            if actionID == "sra.desktop.display:virtual" {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    self?.sendDesktopDynamicResizeNow()
+                }
+            }
+        case .systemAction(let actionID):
+            guard !canvas.observeOnly else { return }
+            canvas.deliver(RemoteInput(window: WireID(value: surface.id), modifiers: 0,
+                                       event: .init(menuAction: actionID)))
+        case .zoomOut:
+            desktopZoomToFit = false
+            desktopZoomScale = max(0.5, (desktopZoomScale / 1.25 * 100).rounded() / 100)
+            screenSharingToolbar?.setZoomToFitState(false)
+            updateDesktopViewportLayout()
+        case .actualSize:
+            desktopZoomToFit = false
+            desktopZoomScale = 1.0
+            screenSharingToolbar?.setZoomToFitState(false)
+            updateDesktopViewportLayout()
+        case .zoomIn:
+            desktopZoomToFit = false
+            desktopZoomScale = min(3.0, (desktopZoomScale * 1.25 * 100).rounded() / 100)
+            screenSharingToolbar?.setZoomToFitState(false)
+            updateDesktopViewportLayout()
+        case .zoomToFit:
+            desktopZoomToFit = true
+            desktopZoomScale = 1.0
+            screenSharingToolbar?.setZoomToFitState(true)
+            updateDesktopViewportLayout()
+            sendDesktopDynamicResizeNow()
+        case .toggleRemoteKeyboard(let enabled):
+            canvas.capturesSystemShortcuts = enabled
+        case .syncClipboard:
+            onBeforePaste?()
+        }
+    }
+    #endif
 
     private func sendResize(from start: LiveResize) {
         guard let requestResize else { return }
@@ -630,6 +854,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     func updateContext(_ context: RemoteWindowContext) {
+        #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+        if isRemoteDesktop {
+            screenSharingToolbar?.applyContextMenus(context.menus)
+        }
+        #endif
         canvas.caret = context.caret
         canvas.applyTextContext(editable: context.editableText == true, requestID: context.requestID)
     }
@@ -722,12 +951,16 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         cancelBlankFrame()
         finishEntry()
         firstFrameReady?()
+        if isRemoteDesktop {
+            requestTextContext?("desktop-first-frame")
+            sendDesktopDynamicResizeNow()
+        }
         if window?.isKeyWindow == true { canvas.refreshTextContext() }
     }
 
     private func display(_ image: CGImage) {
         let previous = canvas.imageRect
-        if requestResize != nil {
+        if requestResize != nil && !isRemoteDesktop {
             let pixels = CGSize(width: image.width, height: image.height)
             if lastFrameSize != pixels {
                 lastFrameSize = pixels
@@ -842,7 +1075,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     // chance to arrive before correcting a persistent mismatch locally.
     private func checkFrameAspect() {
         aspectCheck?.cancel()
-        guard requestResize != nil, let pixels = lastFrameSize,
+        guard !isRemoteDesktop, requestResize != nil, let pixels = lastFrameSize,
               liveResizeStart == nil, pendingResize == nil else { return }
         let correction = correction(for: pixels)
         guard correctedContentSize != correction else { return }
@@ -1075,6 +1308,19 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
             }
         }
     }
+    var observeOnly = false {
+        didSet {
+            if observeOnly {
+                flushDrag(discard: true)
+                discardHeldKeys()
+                cancelComposition()
+                forwardedKeys.removeAll()
+                buttons = 0
+                setDropHighlight(false)
+            }
+        }
+    }
+    var capturesSystemShortcuts = false
     var editableText = false {
         didSet { if !editableText { cancelComposition() } }
     }
@@ -1084,7 +1330,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     let onDropFiles: ((RemoteFileDrop) -> Void)?
     var requestResync: (() -> Void)?
     var onBeforePaste: (() -> Void)?
-    var acceptsFileDrops: Bool { acceptsRemoteInteraction && onDropFiles != nil }
+    var acceptsFileDrops: Bool { acceptsRemoteInteraction && !observeOnly && onDropFiles != nil }
     var compositionView: NSView { composition }
 
     private let videoLayer = AVSampleBufferDisplayLayer()
@@ -1300,7 +1546,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func send(_ event: RemoteInput.Event, source: NSEvent) {
-        guard acceptsRemoteInteraction else { return }
+        guard acceptsRemoteInteraction, !observeOnly else { return }
         let input = RemoteInput(window: WireID(value: id), modifiers: RemoteInput.modifiers(source.modifierFlags), event: event)
         if let point = event.pointer, point.buttons != 0, point.clickCount == nil {
             if dragStart == 0 {
@@ -1335,9 +1581,16 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.modifierFlags.contains(.command),
-              let usage = RemoteInput.usage(for: event.keyCode),
-              ![UInt32(0x2b), 0x14, 0x0b].contains(usage) else { return false }
+        guard !observeOnly, event.modifierFlags.contains(.command),
+              let usage = RemoteInput.usage(for: event.keyCode) else { return false }
+        if capturesSystemShortcuts {
+            // Keep Cmd+Q and Ctrl+Cmd+F local so the user can always exit fullscreen or quit the viewer.
+            if usage == 0x14 || (usage == 0x09 && event.modifierFlags.contains(.control)) {
+                return false
+            }
+        } else if [UInt32(0x2b), 0x14, 0x0b].contains(usage) {
+            return false
+        }
         if usage == 0x19 { onBeforePaste?() }
         route(event, as: .equivalent)
         return true
@@ -1347,7 +1600,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func keyUp(with event: NSEvent) { route(event, as: .up) }
 
     private func route(_ event: NSEvent, as route: KeyRoute) {
-        guard acceptsRemoteInteraction else { return }
+        guard acceptsRemoteInteraction, !observeOnly else { return }
         if let request = pendingTextContext {
             if heldKeys.count < 64 {
                 heldKeys.append((event, route))
@@ -1423,14 +1676,14 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     func insertText(_ string: Any, replacementRange: NSRange) {
         let text = (string as? NSAttributedString)?.string ?? string as? String ?? ""
         unmarkText()
-        guard localIME, editableText, !inputPaused, acceptsRemoteInteraction, !discardingComposition, !text.isEmpty,
+        guard localIME, editableText, !inputPaused, !observeOnly, acceptsRemoteInteraction, !discardingComposition, !text.isEmpty,
               text.utf8.count <= 4096 else { return }
         let code = (interpretedEvent?.keyCode).flatMap { $0 <= 0x7f ? $0 : nil }
         deliver(RemoteInput(window: WireID(value: id), modifiers: 0, event: .init(textInsert: .init(text: text, macKeyCode: code))))
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        guard localIME, editableText, !inputPaused, acceptsRemoteInteraction else { return }
+        guard localIME, editableText, !inputPaused, !observeOnly, acceptsRemoteInteraction else { return }
         marked = (string as? NSAttributedString) ?? NSAttributedString(string: string as? String ?? "")
         selection = selectedRange
         composition.attributedStringValue = marked
@@ -1512,7 +1765,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func press(_ event: NSEvent, button: UInt32) {
-        guard acceptsRemoteInteraction, pointerIsInImage(event) else { return }
+        guard acceptsRemoteInteraction, !observeOnly, pointerIsInImage(event) else { return }
         prepareMouseDown()
         buttons |= button
         move(event, clickCount: UInt32(clamping: event.clickCount))
@@ -1533,6 +1786,10 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func rightMouseDragged(with event: NSEvent) { if buttons & 2 != 0 { move(event) } }
     override func mouseMoved(with event: NSEvent) { if event.timestamp - lastClick > 0.016 { lastClick = event.timestamp; move(event) } }
     override func scrollWheel(with event: NSEvent) {
+        if observeOnly {
+            super.scrollWheel(with: event)
+            return
+        }
         guard pointerIsInImage(event) else { return }
         move(event)
         // Standard external mouse wheels report line-based deltas (~1-3 per detent), while Host injects `.pixel`.

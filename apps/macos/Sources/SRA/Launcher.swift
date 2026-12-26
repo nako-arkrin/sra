@@ -226,7 +226,15 @@ struct Launcher: View {
                 }
                 .padding(24)
                 .toolbar {
-                    if CoreSession.experimentalRemoteWindows && core.connected != nil && !core.activeApplications.isEmpty {
+                    if let desktopApp = core.activeRemoteDesktopApp, allowsAppCards(for: desktopApp.device.id) {
+                        ToolbarItem {
+                            Button { core.launch(desktopApp) } label: {
+                                Label("Screen Sharing", systemImage: "display")
+                            }
+                        }
+                    }
+                    if CoreSession.experimentalRemoteWindows && core.connected != nil &&
+                       !core.activeApplications.filter({ !$0.isRemoteDesktop }).isEmpty {
                         ToolbarItem {
                             Button { pickFileForRemoteApp() } label: {
                                 Label("Open File…", systemImage: "doc.badge.arrow.up")
@@ -402,13 +410,20 @@ struct Launcher: View {
                                             else if hoveredApp == app.libraryID { hoveredApp = nil }
                                         }
                                         .contextMenu {
-                                            Button("Open File with \(app.name)…") {
-                                                pickFile(for: app)
+                                            if app.isRemoteDesktop {
+                                                Button("Open Screen Sharing") {
+                                                    core.launch(app)
+                                                }
+                                            } else {
+                                                Button("Open File with \(app.name)…") {
+                                                    pickFile(for: app)
+                                                }
+                                                .disabled(!core.filesAllowed)
                                             }
-                                            .disabled(!core.filesAllowed)
                                         }
                                         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                                            handleDrop(providers: providers, onto: app)
+                                            guard !app.isRemoteDesktop else { return false }
+                                            return handleDrop(providers: providers, onto: app)
                                         }
                                 } else {
                                     applicationIcon(app, enabled: false)

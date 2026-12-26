@@ -41,9 +41,11 @@ struct WindowCaptureSize: Equatable {
     let opaque: Bool
     let useVideo: Bool
     let stripOpaqueCorners: Bool
+    let includeChildWindows: Bool
 
     init(width: Int, height: Int, sourceRect: CGRect? = nil, opaque: Bool = true,
-         useVideo: Bool = false, stripOpaqueCorners: Bool = false) {
+         useVideo: Bool = false, stripOpaqueCorners: Bool = false,
+         includeChildWindows: Bool = false) {
         if useVideo {
             self.width = max(2, width & ~1)
             self.height = max(2, height & ~1)
@@ -55,6 +57,7 @@ struct WindowCaptureSize: Equatable {
         self.opaque = opaque
         self.useVideo = useVideo
         self.stripOpaqueCorners = stripOpaqueCorners
+        self.includeChildWindows = includeChildWindows
     }
 
     static let maxWidth = 4096
@@ -62,18 +65,18 @@ struct WindowCaptureSize: Equatable {
 
     init(contentSize: CGSize, fallbackFrame: CGRect = .zero, pointPixelScale: CGFloat,
          sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false,
-         stripOpaqueCorners: Bool = false) {
+         stripOpaqueCorners: Bool = false, includeChildWindows: Bool = false) {
         let size = (contentSize.width >= 1 && contentSize.height >= 1) ? contentSize : fallbackFrame.size
         let pixelScale = pointPixelScale > 0 ? pointPixelScale : 1
         let scale = min(pixelScale, CGFloat(Self.maxWidth) / max(1, size.width), CGFloat(Self.maxHeight) / max(1, size.height))
         self.init(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)),
                   sourceRect: sourceRect, opaque: opaque, useVideo: useVideo,
-                  stripOpaqueCorners: stripOpaqueCorners)
+                  stripOpaqueCorners: stripOpaqueCorners, includeChildWindows: includeChildWindows)
     }
 
     init(filter: SCContentFilter, fallbackFrame: CGRect = .zero,
          sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false,
-         stripOpaqueCorners: Bool = false) {
+         stripOpaqueCorners: Bool = false, includeChildWindows: Bool = false) {
         let contentSize = sourceRect?.size ?? filter.contentRect.size
         self.init(
             contentSize: contentSize,
@@ -82,7 +85,8 @@ struct WindowCaptureSize: Equatable {
             sourceRect: sourceRect,
             opaque: opaque,
             useVideo: useVideo,
-            stripOpaqueCorners: stripOpaqueCorners
+            stripOpaqueCorners: stripOpaqueCorners,
+            includeChildWindows: includeChildWindows
         )
     }
 
@@ -92,12 +96,12 @@ struct WindowCaptureSize: Equatable {
         config.height = height
         if let sourceRect { config.sourceRect = sourceRect }
         config.showsCursor = false
-        config.ignoreShadowsSingleWindow = true
-        config.ignoreGlobalClipSingleWindow = true
+        config.ignoreShadowsSingleWindow = !includeChildWindows
+        config.ignoreGlobalClipSingleWindow = !includeChildWindows
         config.shouldBeOpaque = opaque
         config.backgroundColor = CGColor.clear
         config.captureResolution = .best
-        if #available(macOS 14.2, *) { config.includeChildWindows = false }
+        if #available(macOS 14.2, *) { config.includeChildWindows = includeChildWindows }
         if #available(macOS 15.0, *) { config.presenterOverlayPrivacyAlertSetting = .never }
         config.colorSpaceName = CGColorSpace.sRGB
         config.pixelFormat = useVideo
