@@ -87,7 +87,12 @@ struct SRAApp: App {
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("About \(Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "SRA")") {
-                    NSApp.orderFrontStandardAboutPanel(options: [.credits: Self.aboutCredits()])
+                    var options: [NSApplication.AboutPanelOptionKey: Any] = [.credits: Self.aboutCredits()]
+                    if let version = SRAVersion.displayVersion() {
+                        options[.applicationVersion] = version
+                        options[.version] = ""
+                    }
+                    NSApp.orderFrontStandardAboutPanel(options: options)
                 }
             }
             CommandGroup(after: .textEditing) {
@@ -785,6 +790,14 @@ struct SettingsView: View {
                 }
                 if CoreSession.experimentalRemoteWindows, role.connects {
                     Toggle("Play remote app audio", isOn: $core.playAppAudio)
+                }
+                if let version = SRAVersion.displayVersion() {
+                    LabeledContent("Version") {
+                        Text(verbatim: version)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
                 }
                 CopyDiagnosticsButton(role: role)
             }

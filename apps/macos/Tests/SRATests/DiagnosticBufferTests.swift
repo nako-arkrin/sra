@@ -96,4 +96,34 @@ final class DiagnosticBufferTests: XCTestCase {
             XCTAssertNotNil(report.range(of: #"\n\+[0-9]+ms host host_started$"#, options: .regularExpression))
         }
     }
+
+    func testCalVerParsingAndDiagnosticsFormatting() throws {
+        XCTAssertEqual(SRAVersion.parse("v26.1225.1"), SRAVersion(yy: 26, month: 12, day: 25, release: 1))
+        XCTAssertEqual(SRAVersion.parse("26.1225.2")?.tagVersion, "v26.1225.2")
+        XCTAssertEqual(SRAVersion.parse("v27.0105.1")?.plistVersion, "27.0105.1")
+        XCTAssertEqual(SRAVersion.parse("28.0229.3")?.tagVersion, "v28.0229.3")
+
+        for invalid in ["0.4.8", "v26.125.1", "26.1301.1", "26.0229.1", "26.1225.0", "26.1225.01", "2026.1225.1"] {
+            XCTAssertNil(SRAVersion.parse(invalid), "Expected invalid CalVer: \(invalid)")
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("SRAVersionTest-\(UUID().uuidString).bundle")
+        let contents = dir.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "io.github.nako-arkrin.sra.version-test",
+            "CFBundleShortVersionString": "26.1227.1",
+            "CFBundleVersion": "26.1227.1",
+            "SRASourceCommit": String(repeating: "a", count: 40),
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: contents.appendingPathComponent("Info.plist"))
+        let bundle = try XCTUnwrap(Bundle(url: dir))
+
+        XCTAssertEqual(SRAVersion.displayVersion(bundle: bundle), "v26.1227.1")
+        let report = DiagnosticBuffer().report(role: .client, bundle: bundle)
+        XCTAssertTrue(report.contains("Version: v26.1227.1\nCommit: \(String(repeating: "a", count: 40))"))
+        XCTAssertFalse(report.contains("(build "))
+    }
 }

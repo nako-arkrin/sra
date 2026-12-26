@@ -77,6 +77,14 @@ if "$integrated"; then
 fi
 mkdir -p "$bundle/Contents/MacOS"
 cp Info.plist "$bundle/Contents/Info.plist"
+raw_version="${SRA_VERSION:-$(plutil -extract CFBundleShortVersionString raw -o - Info.plist)}"
+release_version="${raw_version#v}"
+if [[ ! "$release_version" =~ ^[0-9]{2}\.(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])\.[1-9][0-9]*$ ]]; then
+    echo "Expected CalVer version [v]YY.MMDD.R (for example v26.1225.1), got: $raw_version" >&2
+    exit 1
+fi
+plutil -replace CFBundleShortVersionString -string "$release_version" "$bundle/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$release_version" "$bundle/Contents/Info.plist"
 cp "$binary_dir/SRA" "$bundle/Contents/MacOS/"
 ditto Resources "$bundle/Contents/Resources"
 if "$trial"; then
@@ -95,4 +103,4 @@ if "$trial"; then
 else
     ditto -c -k --keepParent "$bundle" "$zip"
 fi
-printf 'App: %s\nZip: %s\n' "$(realpath "$bundle")" "$(realpath "$zip")"
+printf 'Version: v%s\nApp: %s\nZip: %s\n' "$release_version" "$(realpath "$bundle")" "$(realpath "$zip")"

@@ -1,8 +1,8 @@
 # sra
 
-**License: TBD** · [共享核心 / Shared core](docs/README.md)
+**License: TBD** · [共享核心 / Shared core](docs/README.md) · [更新日志 / Changelog](CHANGELOG.md)
 
-Seamless Remote Applications. Run authorized apps on a remote device in native local windows, starting with macOS.
+Seamless Remote Applications. Run authorized apps on a remote device in native local windows — or open an on-demand macOS Screen Sharing desktop window — starting with macOS.
 
 ## macOS developer preview
 
@@ -48,11 +48,24 @@ open -n "$app" --args --sra-profile Demo-Client
 ```
 
 Paired Clients receive the Host's policy-filtered application catalog over the
-local network. **All Applications** combines catalogs from nearby paired Macs
+local network, Tailscale, or direct hole-punched QUIC connections. **All Applications** combines catalogs from paired Macs
 and labels each app with its source. Select a Mac in the sidebar to filter the
 library. Apps from an offline Mac remain visible until the Client restarts,
-but cannot be opened while it is offline. Interactive remote windows are not
-available in this build.
+but cannot be opened while it is offline. Authorized peers can open shared apps in seamless local windows and, when explicitly enabled per device on the Host, open a full **Screen Sharing** desktop window.
+
+## Versioning & Releases / 版本号规范
+
+SRA uses **`vYY.MMDD.R`** date-based release versions (CalVer), for example `v26.1225.1` or `v26.1227.1`:
+
+- **`YY`**: 2-digit release year (`26` for 2026).
+- **`MMDD`**: 4-digit zero-padded release month and day (`0101`–`1231`).
+- **`R`**: Release ordinal of that day starting at `1`. Even if 100 internal builds happen during development on the same day, the first official release of the day is `vYY.MMDD.1`; if a same-day follow-up release ships, it increments to `vYY.MMDD.2`.
+
+**Version numbers record *when* a release shipped; [CHANGELOG.md](CHANGELOG.md) records *what* changed.** To stamp a specific release version when packaging:
+
+```sh
+SRA_VERSION=v26.1227.1 bash apps/macos/build-app.sh
+```
 
 ## Acknowledgements / 致谢
 

@@ -205,10 +205,27 @@ final class DiagnosticBuffer: @unchecked Sendable {
     }
 
     func report(role: DeviceRole, bundle: Bundle = .main, os: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
-        func numericVersion(_ key: String) -> String {
-            guard let value = bundle.object(forInfoDictionaryKey: key) as? String,
-                  value.range(of: #"^[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil else { return "unknown" }
-            return value
+        func numericVersion(_ key: String) -> String? {
+            guard let raw = bundle.object(forInfoDictionaryKey: key) as? String else { return nil }
+            let stripped = raw.hasPrefix("v") ? String(raw.dropFirst()) : raw
+            guard stripped.range(of: #"^[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil else { return nil }
+            return stripped
+        }
+        let rawShort = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let versionLine: String
+        if let rawShort, let calver = SRAVersion.parse(rawShort) {
+            if let build = numericVersion("CFBundleVersion"), build != calver.plistVersion {
+                versionLine = "Version: \(calver.tagVersion) (build \(build))"
+            } else {
+                versionLine = "Version: \(calver.tagVersion)"
+            }
+        } else {
+            let short = numericVersion("CFBundleShortVersionString") ?? "unknown"
+            if let build = numericVersion("CFBundleVersion"), build != short {
+                versionLine = "Version: \(short) (build \(build))"
+            } else {
+                versionLine = "Version: \(short)"
+            }
         }
         let commit = bundle.object(forInfoDictionaryKey: "SRASourceCommit") as? String
         let revision = commit.flatMap { $0.range(of: #"^[a-f0-9]{40}$"#, options: .regularExpression) == nil ? nil : $0 }
@@ -218,12 +235,76 @@ final class DiagnosticBuffer: @unchecked Sendable {
         lock.unlock()
         return [
             "SRA Diagnostics",
-            "Version: \(numericVersion("CFBundleShortVersionString")) (build \(numericVersion("CFBundleVersion")))",
+            versionLine,
             "Commit: \(revision ?? "unknown")",
             "macOS: \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
             "Role: \(mode)",
             "Events (relative to app start):",
         ].joined(separator: "\n") + "\n" + (events.isEmpty ? "(no events yet)" : events.joined(separator: "\n"))
+    }
+}
+
+struct SRAVersion: Equatable, Sendable {
+    let yy: Int
+    let month: Int
+    let day: Int
+    let release: Int
+
+    var plistVersion: String {
+        String(format: "%02d.%02d%02d.%d", yy, month, day, release)
+    }
+
+    var tagVersion: String {
+        "v\(plistVersion)"
+    }
+
+    static func parse(_ raw: String) -> SRAVersion? {
+        let trimmed = raw.hasPrefix("v") ? String(raw.dropFirst()) : raw
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        let yyPart = parts[0]
+        let mmddPart = parts[1]
+        let releasePart = parts[2]
+        guard yyPart.count == 2, yyPart.allSatisfy(\.isASCIIWholeNumber),
+              mmddPart.count == 4, mmddPart.allSatisfy(\.isASCIIWholeNumber),
+              !releasePart.isEmpty, releasePart.first != "0", releasePart.allSatisfy(\.isASCIIWholeNumber),
+              let yy = Int(yyPart),
+              let month = Int(mmddPart.prefix(2)),
+              let day = Int(mmddPart.suffix(2)),
+              let release = Int(releasePart), release >= 1,
+              (1...12).contains(month),
+              (1...daysInMonth(month: month, year: 2000 + yy)).contains(day) else {
+            return nil
+        }
+        return SRAVersion(yy: yy, month: month, day: day, release: release)
+    }
+
+    static func displayVersion(bundle: Bundle = .main) -> String? {
+        guard let raw = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+            return nil
+        }
+        return parse(raw)?.tagVersion
+    }
+
+    private static func daysInMonth(month: Int, year: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12:
+            return 31
+        case 4, 6, 9, 11:
+            return 30
+        case 2:
+            let isLeap = (year.isMultiple(of: 4) && !year.isMultiple(of: 100)) || year.isMultiple(of: 400)
+            return isLeap ? 29 : 28
+        default:
+            return 0
+        }
+    }
+}
+
+private extension Character {
+    var isASCIIWholeNumber: Bool {
+        guard let ascii = asciiValue else { return false }
+        return ascii >= 48 && ascii <= 57
     }
 }
 
