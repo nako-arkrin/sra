@@ -368,6 +368,7 @@ final class ScreenCaptureFrameSource: WindowFrameSource {
 }
 
 final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private static let encodeQueue = DispatchQueue(label: "SRA.VideoEncode", qos: .userInteractive)
     private let window: UInt64?
     private let videoCodec: VideoToolboxCodec?
     private let lock = NSLock()
@@ -415,10 +416,14 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         if let win { videoCodec?.resetEncoder(window: win) }
     }
 
-    // Run synchronous VideoToolbox work away from the main actor. The session
-    // has a single pull in flight and reserves graphics capacity before pulling.
+    // Run synchronous VideoToolbox work on a dedicated userInteractive queue away from MainActor
+    // and the Swift cooperative pool so 60 FPS full-screen encoding never stalls UI or window scans.
     func readFrame(refresh: Bool, bitratePercent: Int) async -> WindowCaptureFrame {
-        frame(refresh: refresh, bitratePercent: bitratePercent)
+        await withCheckedContinuation { continuation in
+            Self.encodeQueue.async { [self] in
+                continuation.resume(returning: self.frame(refresh: refresh, bitratePercent: bitratePercent))
+            }
+        }
     }
 
     func frame(refresh: Bool, bitratePercent: Int = 100) -> WindowCaptureFrame {

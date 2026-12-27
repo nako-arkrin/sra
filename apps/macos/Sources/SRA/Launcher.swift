@@ -229,7 +229,7 @@ struct Launcher: View {
                     if let desktopApp = core.activeRemoteDesktopApp, allowsAppCards(for: desktopApp.device.id) {
                         ToolbarItem {
                             Button { core.launch(desktopApp) } label: {
-                                Label("Screen Sharing", systemImage: "display")
+                                Label("Remote Desktop", systemImage: "display")
                             }
                         }
                     }
@@ -411,7 +411,7 @@ struct Launcher: View {
                                         }
                                         .contextMenu {
                                             if app.isRemoteDesktop {
-                                                Button("Open Screen Sharing") {
+                                                Button("Open Remote Desktop") {
                                                     core.launch(app)
                                                 }
                                             } else {

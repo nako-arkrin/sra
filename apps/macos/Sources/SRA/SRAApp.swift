@@ -825,7 +825,7 @@ struct SettingsView: View {
                             Label(device.name, systemImage: "desktopcomputer")
                             if role.hosts && core.pairedClients.contains(where: { $0.id == device.id }) {
                                 if CoreSession.experimentalRemoteWindows {
-                                    Toggle("Allow full Screen Sharing", isOn: Binding(get: {
+                                    Toggle("Allow full Remote Desktop", isOn: Binding(get: {
                                         model.remoteDesktopPeers.contains(device.id)
                                     }, set: { enabled in
                                         if enabled {
@@ -834,7 +834,7 @@ struct SettingsView: View {
                                             model.remoteDesktopPeers.remove(device.id)
                                         }
                                     }))
-                                    Text("Off by default. Lets this device open a full Screen Sharing desktop window (independent virtual display or physical screen) alongside individual apps.")
+                                    Text("Off by default. Lets this device open a full Remote Desktop window (independent virtual display or physical screen) alongside individual apps.")
                                         .font(.callout)
                                         .foregroundStyle(.secondary)
                                 }

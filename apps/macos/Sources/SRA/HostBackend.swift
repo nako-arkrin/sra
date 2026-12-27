@@ -352,10 +352,27 @@ final class MacHostBackend {
         var dynamicResolution: Bool = true
     }
 
+    private struct MigratedDesktopWindow {
+        let pid: pid_t
+        let element: AXUIElement
+        let originalOrigin: CGPoint
+        let originalSize: CGSize
+    }
+
+    private struct DesktopFilterCache {
+        let displayID: CGDirectDisplayID
+        let excluded: Set<CGWindowID>
+        let filter: SCContentFilter
+    }
+
     private let desktopVirtualDisplay: HostVirtualDisplay
     private var desktopSession: DesktopSession?
+    private var desktopDisplayFilter: DesktopFilterCache?
+    private var lastDesktopDisplayScan: ContinuousClock.Instant?
+    private var migratedDesktopWindows: [MigratedDesktopWindow] = []
     private var clientDisplayMetrics: (width: UInt32, height: UInt32, scale: UInt32)?
     private var desktopInputActive = false
+    private var lastDesktopPointer: CGPoint?
 
     init(model: AppModel, scan: @escaping () -> [InstalledApp] = { InstalledApp.scan() },
          screenRecordingAllowed: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
@@ -494,7 +511,11 @@ final class MacHostBackend {
         windowCaptures.retain(windows: [])
         videoCodec.resetAll()
         releaseInput()
+        restoreMigratedDesktopWindows()
         desktopSession = nil
+        desktopDisplayFilter = nil
+        lastDesktopDisplayScan = nil
+        lastDesktopPointer = nil
         desktopVirtualDisplay.stop()
         desktopBackdrop.hideAll()
         virtualDisplay.stop()
@@ -533,7 +554,11 @@ final class MacHostBackend {
             preexistingWindowIDs.removeAll()
             placements.removeAll()
             adoptedWindows.removeAll()
+            restoreMigratedDesktopWindows()
             desktopSession = nil
+            desktopDisplayFilter = nil
+            lastDesktopDisplayScan = nil
+            lastDesktopPointer = nil
             desktopVirtualDisplay.setEnabled(false)
             desktopBackdrop.hideAll()
             virtualDisplay.stop()
@@ -603,6 +628,7 @@ final class MacHostBackend {
     }
 
     private func stopDesktopSession() {
+        restoreMigratedDesktopWindows()
         if let ds = desktopSession {
             windowCaptures.stop(window: ds.windowID)
             captureDisplayIDs.removeValue(forKey: ds.windowID)
@@ -612,9 +638,117 @@ final class MacHostBackend {
             audioTargetPIDs.removeValue(forKey: ds.instance)
         }
         desktopSession = nil
+        desktopDisplayFilter = nil
+        lastDesktopDisplayScan = nil
+        lastDesktopPointer = nil
         desktopVirtualDisplay.setEnabled(false)
         if desktopInputActive { releaseInput() }
         syncDesktopBackdrop()
+    }
+
+    /// Proportionally maps standard application windows currently on physical displays into the active
+    /// Screen Sharing virtual display, recording original bounds so they can be restored cleanly on exit.
+    @discardableResult
+    func gatherPhysicalWindowsToVirtualDisplay(exitFullScreen: Bool = false) -> Int {
+        guard !stopped, accessibilityAllowed(),
+              let virtualBounds = activeDesktopVirtualBounds,
+              virtualBounds.width >= 320, virtualBounds.height >= 240 else { return 0 }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let physicalBoundsList: [CGRect] = NSScreen.screens.compactMap { screen in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+                return nil
+            }
+            let bounds = CGDisplayBounds(id)
+            return bounds.equalTo(virtualBounds) ? nil : bounds
+        }
+        guard !physicalBoundsList.isEmpty else { return 0 }
+
+        var movedCount = 0
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  app.processIdentifier != ownPID,
+                  !app.isTerminated, !app.isHidden else { continue }
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            guard let axWindows = axAttribute(axApp, kAXWindowsAttribute) as? [AXUIElement], !axWindows.isEmpty else {
+                continue
+            }
+            for axWindow in axWindows {
+                if (axAttribute(axWindow, kAXMinimizedAttribute) as? Bool) == true { continue }
+                let subrole = axAttribute(axWindow, kAXSubroleAttribute) as? String ?? ""
+                if !subrole.isEmpty && subrole != (kAXStandardWindowSubrole as String) && subrole != (kAXDialogSubrole as String) {
+                    continue
+                }
+                if (axAttribute(axWindow, "AXFullScreen") as? Bool) == true {
+                    if exitFullScreen {
+                        AXUIElementSetAttributeValue(axWindow, "AXFullScreen" as CFString, kCFBooleanFalse)
+                    }
+                    continue
+                }
+                guard let currentBounds = accessibilityBounds(axWindow),
+                      currentBounds.width >= 100, currentBounds.height >= 60 else { continue }
+                let center = CGPoint(x: currentBounds.midX, y: currentBounds.midY)
+                guard !virtualBounds.contains(center) else { continue }
+                let sourceDisplay = physicalBoundsList.first(where: { $0.contains(center) })
+                    ?? physicalBoundsList.first(where: { $0.intersects(currentBounds) })
+                    ?? physicalBoundsList[0]
+
+                let alreadySaved = migratedDesktopWindows.contains {
+                    $0.pid == app.processIdentifier && CFEqual($0.element, axWindow)
+                }
+                if !alreadySaved {
+                    migratedDesktopWindows.append(MigratedDesktopWindow(
+                        pid: app.processIdentifier,
+                        element: axWindow,
+                        originalOrigin: currentBounds.origin,
+                        originalSize: currentBounds.size
+                    ))
+                }
+
+                let topInset: CGFloat = 38
+                let usableW = max(320, virtualBounds.width - 16)
+                let usableH = max(200, virtualBounds.height - topInset - 16)
+                let newW = min(currentBounds.width, usableW)
+                let newH = min(currentBounds.height, usableH)
+                let relX = sourceDisplay.width > 0 ? (currentBounds.minX - sourceDisplay.minX) / sourceDisplay.width : 0.05
+                let relY = sourceDisplay.height > 0 ? (currentBounds.minY - sourceDisplay.minY) / sourceDisplay.height : 0.08
+                var targetX = virtualBounds.minX + max(8, min(virtualBounds.width - newW - 8, relX * virtualBounds.width))
+                var targetY = virtualBounds.minY + max(topInset, min(virtualBounds.height - newH - 8, relY * virtualBounds.height))
+                if targetX.isNaN || targetY.isNaN {
+                    targetX = virtualBounds.minX + 24
+                    targetY = virtualBounds.minY + topInset
+                }
+
+                if abs(newW - currentBounds.width) > 2 || abs(newH - currentBounds.height) > 2 {
+                    var size = CGSize(width: newW, height: newH)
+                    if let sizeVal = AXValueCreate(.cgSize, &size) {
+                        _ = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
+                    }
+                }
+                var origin = CGPoint(x: targetX, y: targetY)
+                if let posVal = AXValueCreate(.cgPoint, &origin),
+                   AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal) == .success {
+                    movedCount += 1
+                }
+            }
+        }
+        return movedCount
+    }
+
+    func restoreMigratedDesktopWindows() {
+        let saved = migratedDesktopWindows
+        migratedDesktopWindows.removeAll()
+        guard !saved.isEmpty, accessibilityAllowed() else { return }
+        for entry in saved {
+            guard let app = NSRunningApplication(processIdentifier: entry.pid), !app.isTerminated else { continue }
+            var size = entry.originalSize
+            if let sizeVal = AXValueCreate(.cgSize, &size) {
+                _ = AXUIElementSetAttributeValue(entry.element, kAXSizeAttribute as CFString, sizeVal)
+            }
+            var origin = entry.originalOrigin
+            if let posVal = AXValueCreate(.cgPoint, &origin) {
+                _ = AXUIElementSetAttributeValue(entry.element, kAXPositionAttribute as CFString, posVal)
+            }
+        }
     }
 
     private func physicalDisplays(in displays: [SCDisplay]) -> [SCDisplay] {
@@ -637,7 +771,7 @@ final class MacHostBackend {
         switch session.target {
         case .virtual:
             if let vBounds, let vDisplay = displays.first(where: { $0.frame.equalTo(vBounds) }) {
-                return (vDisplay, true, String(localized: "Screen Sharing Virtual Display"))
+                return (vDisplay, true, String(localized: "Remote Desktop Virtual Display"))
             }
         case .physical(let targetID):
             let physical = physicalDisplays(in: displays)
@@ -652,7 +786,7 @@ final class MacHostBackend {
         if let fallback = physical.first ?? displays.first {
             let isVirtual = vBounds.map { fallback.frame.equalTo($0) } ?? false
             let title = isVirtual
-                ? String(localized: "Screen Sharing Virtual Display")
+                ? String(localized: "Remote Desktop Virtual Display")
                 : Self.physicalDisplayTitle(index: 1, isMain: fallback.displayID == CGMainDisplayID(),
                                             total: max(1, physical.count))
             return (fallback, isVirtual, title)
@@ -812,14 +946,85 @@ final class MacHostBackend {
         return bytes
     }
 
-    private nonisolated static func screenSharingAppIcon() -> NSImage {
-        for path in [
-            "/System/Applications/Utilities/Screen Sharing.app",
-            "/System/Library/CoreServices/Applications/Screen Sharing.app",
-        ] where FileManager.default.fileExists(atPath: path) {
-            return NSWorkspace.shared.icon(forFile: path)
+    /// Renders a distinct SRA-branded Remote Desktop icon (deep indigo-blue squircle with desktop frame,
+    /// menu bar, and miniature Dock) so it never collides visually with macOS's built-in Screen Sharing.app.
+    private nonisolated static func remoteDesktopIcon() -> NSImage {
+        let size = NSSize(width: 128, height: 128)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        defer { image.unlockFocus() }
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return image }
+
+        let bounds = CGRect(origin: .zero, size: size)
+        let outer = bounds.insetBy(dx: 8, dy: 8)
+        let squircle = CGPath(roundedRect: outer, cornerWidth: 26, cornerHeight: 26, transform: nil)
+
+        ctx.saveGState()
+        ctx.addPath(squircle)
+        ctx.clip()
+        let space = CGColorSpaceCreateDeviceRGB()
+        if let bgGradient = CGGradient(
+            colorsSpace: space,
+            colors: [
+                NSColor(calibratedRed: 0.14, green: 0.24, blue: 0.68, alpha: 1).cgColor,
+                NSColor(calibratedRed: 0.25, green: 0.45, blue: 0.96, alpha: 1).cgColor,
+                NSColor(calibratedRed: 0.09, green: 0.14, blue: 0.36, alpha: 1).cgColor,
+            ] as CFArray,
+            locations: [0.0, 0.45, 1.0]
+        ) {
+            ctx.drawLinearGradient(bgGradient, start: CGPoint(x: 16, y: 120), end: CGPoint(x: 112, y: 8), options: [])
         }
-        return NSImage(systemSymbolName: "display", accessibilityDescription: "Screen Sharing") ?? NSImage()
+        // Subtle inner highlight border
+        ctx.setStrokeColor(NSColor(white: 1, alpha: 0.22).cgColor)
+        ctx.setLineWidth(2)
+        ctx.addPath(squircle)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Desktop display bezel
+        let screenRect = CGRect(x: 24, y: 42, width: 80, height: 54)
+        let screenPath = CGPath(roundedRect: screenRect, cornerWidth: 9, cornerHeight: 9, transform: nil)
+        ctx.saveGState()
+        ctx.addPath(screenPath)
+        ctx.clip()
+        if let wallpaper = CGGradient(
+            colorsSpace: space,
+            colors: [
+                NSColor(calibratedRed: 0.42, green: 0.78, blue: 1.0, alpha: 1).cgColor,
+                NSColor(calibratedRed: 0.23, green: 0.49, blue: 0.94, alpha: 1).cgColor,
+            ] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            ctx.drawLinearGradient(wallpaper, start: CGPoint(x: 24, y: 96), end: CGPoint(x: 104, y: 42), options: [])
+        }
+        // Top menu bar strip
+        ctx.setFillColor(NSColor(white: 1, alpha: 0.85).cgColor)
+        ctx.fill(CGRect(x: screenRect.minX, y: screenRect.maxY - 7, width: screenRect.width, height: 7))
+        // Miniature floating window inside desktop
+        let miniWin = CGRect(x: 36, y: 56, width: 42, height: 26)
+        ctx.setFillColor(NSColor(white: 1, alpha: 0.94).cgColor)
+        ctx.addPath(CGPath(roundedRect: miniWin, cornerWidth: 4, cornerHeight: 4, transform: nil))
+        ctx.fillPath()
+        // Miniature Dock bar at bottom of desktop
+        let dockRect = CGRect(x: 40, y: 45, width: 48, height: 6)
+        ctx.setFillColor(NSColor(white: 1, alpha: 0.72).cgColor)
+        ctx.addPath(CGPath(roundedRect: dockRect, cornerWidth: 3, cornerHeight: 3, transform: nil))
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Crisp white bezel outline
+        ctx.setStrokeColor(NSColor(white: 1, alpha: 0.92).cgColor)
+        ctx.setLineWidth(3)
+        ctx.addPath(screenPath)
+        ctx.strokePath()
+
+        // Monitor stand neck & base
+        ctx.setFillColor(NSColor(white: 1, alpha: 0.9).cgColor)
+        ctx.fill(CGRect(x: 57, y: 31, width: 14, height: 10))
+        ctx.addPath(CGPath(roundedRect: CGRect(x: 44, y: 27, width: 40, height: 5), cornerWidth: 2.5, cornerHeight: 2.5, transform: nil))
+        ctx.fillPath()
+
+        return image
     }
 
     private nonisolated static func catalog(from snapshot: [InstalledApp], existingIcons: [String: Data],
@@ -830,9 +1035,9 @@ final class MacHostBackend {
         if includeRemoteDesktop {
             var builtInEntry: [String: Any] = [
                 "app": ["value": RemoteApp.remoteDesktopID],
-                "name": String(localized: "Screen Sharing"),
+                "name": String(localized: "Remote Desktop"),
             ]
-            if let desktopIcon = existingIcons[RemoteApp.remoteDesktopID] ?? iconData(screenSharingAppIcon()),
+            if let desktopIcon = existingIcons[RemoteApp.remoteDesktopID] ?? iconData(remoteDesktopIcon()),
                desktopIcon.count <= 16384 {
                 icons[RemoteApp.remoteDesktopID] = desktopIcon
                 if desktopIcon.count <= iconBudget {
@@ -898,7 +1103,17 @@ final class MacHostBackend {
             let initialTarget: DesktopDisplayTarget = vBounds != nil ? .virtual : .physical(CGMainDisplayID())
             desktopSession = DesktopSession(instance: instance, windowID: wid, peer: payload.peer,
                                             target: initialTarget, dynamicResolution: true)
+            desktopDisplayFilter = nil
+            lastDesktopDisplayScan = nil
             syncDesktopBackdrop()
+            if initialTarget == .virtual {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard let self, self.desktopSession?.windowID == wid,
+                          self.desktopSession?.target == .virtual else { return }
+                    _ = self.gatherPhysicalWindowsToVirtualDisplay(exitFullScreen: false)
+                }
+            }
             result = .ok
             return try? JSONSerialization.data(withJSONObject: [
                 "instance": instance,
@@ -1206,6 +1421,32 @@ final class MacHostBackend {
 
     private func listWindows() async -> Data? {
         let now = ContinuousClock.now
+        // Fast path: when only a full Remote Desktop session is active (no seamless single-app windows),
+        // avoid hammering SCShareableContent every 100ms on MainActor so 60 FPS desktop capture stays silky-smooth.
+        if let ds = desktopSession, windows.isEmpty, ownedLaunches.isEmpty, launchDiagnostics.isEmpty,
+           !audioDisplays.isEmpty,
+           lastDesktopDisplayScan.map({ $0.duration(to: now) < .seconds(1) }) == true,
+           connectedPeers.contains(ds.peer), canLaunchDesktop(for: ds.peer),
+           let resolved = resolveDesktopDisplay(for: ds, in: audioDisplays) {
+            let rect = resolved.display.frame
+            let entry: [[String: Any]] = [[
+                "app": ["value": RemoteApp.remoteDesktopID],
+                "window": [
+                    "window": ["value": ds.windowID],
+                    "instance": ["value": ds.instance],
+                    "parent": NSNull(),
+                    "can_quit": true,
+                    "title": resolved.title,
+                    "bounds": [
+                        "x": Int(rect.minX),
+                        "y": Int(rect.minY),
+                        "width": Int(rect.width),
+                        "height": Int(rect.height),
+                    ],
+                ],
+            ]]
+            return try? JSONSerialization.data(withJSONObject: entry)
+        }
         launchDiagnostics = launchDiagnostics.filter { $0.value.until > now }
         let report = Set(launchDiagnostics.compactMap { $0.value.next <= now ? $0.key : nil })
         for pid in report { launchDiagnostics[pid]?.next = now.advanced(by: .seconds(1)) }
@@ -1241,6 +1482,7 @@ final class MacHostBackend {
         audioDisplays = content.displays
         shareableWindows = content.windows
         shareableApplications = content.applications
+        lastDesktopDisplayScan = now
         if !connectedPeers.isEmpty {
             let onScreenIDs = Set(content.windows.filter(\.isOnScreen).map(\.windowID))
             // Drop windows that were closed/hidden after the peer connected so reopening them moves them
@@ -1675,10 +1917,23 @@ final class MacHostBackend {
         }
         let display = resolved.display
         let backdropIDs = resolved.isVirtual ? Set<CGWindowID>() : desktopBackdrop.windowIDs
-        let excludedWindows = shareableWindows.filter { backdropIDs.contains($0.windowID) }
-        let excludedIDs = Set(excludedWindows.map(\.windowID))
-        let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
-        if #available(macOS 14.2, *) { filter.includeMenuBar = true }
+        let filter: SCContentFilter
+        let excludedIDs: Set<CGWindowID>
+        if let cached = desktopDisplayFilter,
+           cached.displayID == display.displayID,
+           cached.excluded == backdropIDs {
+            filter = cached.filter
+            excludedIDs = cached.excluded
+        } else {
+            let excludedWindows = backdropIDs.isEmpty
+                ? []
+                : shareableWindows.filter { backdropIDs.contains($0.windowID) }
+            excludedIDs = Set(excludedWindows.map(\.windowID))
+            let created = SCContentFilter(display: display, excludingWindows: excludedWindows)
+            if #available(macOS 14.2, *) { created.includeMenuBar = true }
+            filter = created
+            desktopDisplayFilter = DesktopFilterCache(displayID: display.displayID, excluded: excludedIDs, filter: created)
+        }
 
         if let previous = captureDisplayIDs[id], previous != display.displayID {
             windowCaptures.stop(window: id)
@@ -2275,9 +2530,12 @@ final class MacHostBackend {
                 let vBounds = await ensureDesktopVirtualDisplay()
                 if vBounds != nil, desktopSession?.windowID == ds.windowID {
                     desktopSession?.target = .virtual
+                    desktopDisplayFilter = nil
+                    lastDesktopDisplayScan = nil
                     windowCaptures.stop(window: ds.windowID)
                     captureDisplayIDs.removeValue(forKey: ds.windowID)
                     syncDesktopBackdrop()
+                    _ = gatherPhysicalWindowsToVirtualDisplay(exitFullScreen: false)
                     frameReady()
                 }
                 return Data()
@@ -2285,6 +2543,8 @@ final class MacHostBackend {
                       let rawID = UInt32(action.dropFirst("sra.desktop.display:".count)) {
                 if desktopSession?.windowID == ds.windowID {
                     desktopSession?.target = .physical(rawID)
+                    desktopDisplayFilter = nil
+                    lastDesktopDisplayScan = nil
                     windowCaptures.stop(window: ds.windowID)
                     captureDisplayIDs.removeValue(forKey: ds.windowID)
                     syncDesktopBackdrop()
@@ -2294,6 +2554,39 @@ final class MacHostBackend {
             } else if action == "sra.desktop.dynamic_resolution" {
                 if desktopSession?.windowID == ds.windowID {
                     desktopSession?.dynamicResolution.toggle()
+                }
+                return Data()
+            } else if action == "sra.desktop.action:gather_windows" {
+                if desktopSession?.target == .virtual {
+                    _ = gatherPhysicalWindowsToVirtualDisplay(exitFullScreen: true)
+                }
+                return Data()
+            } else if action.hasPrefix("sra.desktop.rel:") {
+                let parts = action.dropFirst("sra.desktop.rel:".count).split(separator: ",")
+                if parts.count == 2, let dx = Int64(parts[0]), let dy = Int64(parts[1]),
+                   let resolved = resolveDesktopDisplay(for: ds, in: audioDisplays) {
+                    let frame = resolved.display.frame
+                    desktopInputActive = true
+                    let base = lastDesktopPointer ?? CGPoint(x: frame.midX, y: frame.midY)
+                    let next = CGPoint(
+                        x: max(frame.minX, min(frame.maxX - 1, base.x + CGFloat(dx))),
+                        y: max(frame.minY, min(frame.maxY - 1, base.y + CGFloat(dy)))
+                    )
+                    pointer = next
+                    lastDesktopPointer = next
+                    HostLocalInput.recordSynthetic(.mouseMoved)
+                    CGWarpMouseCursorPosition(pointer)
+                    CGAssociateMouseAndMouseCursorPosition(1)
+                    let type: CGEventType = buttons & 1 != 0 ? .leftMouseDragged : buttons & 2 != 0 ? .rightMouseDragged : .mouseMoved
+                    let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: type, mouseCursorPosition: pointer,
+                                        mouseButton: buttons & 2 != 0 ? .right : .left)
+                    event?.flags = RemoteInput.flags(input.modifiers)
+                    event?.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                    event?.setIntegerValueField(.mouseEventDeltaY, value: dy)
+                    event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
+                    HostLocalInput.recordSynthetic(type)
+                    event?.post(tap: .cghidEventTap)
+                    lastScrollWarp = pointer
                 }
                 return Data()
             } else if action.hasPrefix("sra.desktop.action:") {
@@ -2324,14 +2617,17 @@ final class MacHostBackend {
             if key.pressed { keys.insert(code) } else { keys.remove(code) }
         } else if let point = input.event.pointer {
             desktopInputActive = true
-            let buttonChanged = point.buttons != buttons
+            let previousPointer = lastDesktopPointer ?? pointer
             pointer = Self.pointerLocation(point, in: frame)
-            if buttonChanged {
-                HostLocalInput.recordSynthetic(.mouseMoved)
-                CGWarpMouseCursorPosition(pointer)
-                CGAssociateMouseAndMouseCursorPosition(1)
-                lastScrollWarp = pointer
-            }
+            let dx = Int64((pointer.x - previousPointer.x).rounded())
+            let dy = Int64((pointer.y - previousPointer.y).rounded())
+            lastDesktopPointer = pointer
+            // Always update the real WindowServer cursor position on Remote Desktop so Dock magnification,
+            // browser/Electron hover states, menus, and system cursor shapes track smoothly at 60-120 Hz.
+            HostLocalInput.recordSynthetic(.mouseMoved)
+            CGWarpMouseCursorPosition(pointer)
+            CGAssociateMouseAndMouseCursorPosition(1)
+            lastScrollWarp = pointer
             for (bit, button, down, up) in [
                 (UInt32(1), CGMouseButton.left, CGEventType.leftMouseDown, CGEventType.leftMouseUp),
                 (UInt32(2), .right, .rightMouseDown, .rightMouseUp),
@@ -2351,10 +2647,11 @@ final class MacHostBackend {
                 let event = CGEvent(mouseEventSource: remoteEventSource, mouseType: type, mouseCursorPosition: pointer,
                                     mouseButton: buttons & 2 != 0 ? .right : .left)
                 event?.flags = flags
+                event?.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                event?.setIntegerValueField(.mouseEventDeltaY, value: dy)
                 event?.setIntegerValueField(.eventSourceUserData, value: HostLocalInput.syntheticTag)
                 HostLocalInput.recordSynthetic(type)
                 event?.post(tap: .cghidEventTap)
-                lastScrollWarp = pointer
             }
             buttons = point.buttons
         } else if let scroll = input.event.scroll {
@@ -2378,6 +2675,34 @@ final class MacHostBackend {
         return Data()
     }
 
+    private static let standardCursorHashes: [(String, Data)] = {
+        let pairs: [(String, NSCursor)] = [
+            ("iBeam", .iBeam),
+            ("pointingHand", .pointingHand),
+            ("openHand", .openHand),
+            ("closedHand", .closedHand),
+            ("crosshair", .crosshair),
+            ("resizeLeftRight", .resizeLeftRight),
+            ("resizeUpDown", .resizeUpDown),
+            ("arrow", .arrow),
+        ]
+        return pairs.compactMap { name, cursor in
+            guard let tiff = cursor.image.tiffRepresentation else { return nil }
+            return (name, tiff)
+        }
+    }()
+
+    private func currentSystemCursorKind() -> String {
+        guard let current = NSCursor.currentSystem,
+              let tiff = current.image.tiffRepresentation else {
+            return "arrow"
+        }
+        for (name, ref) in Self.standardCursorHashes where ref == tiff {
+            return name
+        }
+        return "arrow"
+    }
+
     private func desktopWindowContext(_ ds: DesktopSession, peer: String) -> Data? {
         guard AXIsProcessTrusted(), screenRecordingAllowed(),
               ds.peer == peer, canLaunchDesktop(for: peer) else {
@@ -2389,7 +2714,7 @@ final class MacHostBackend {
 
         var displayChildren: [RemoteWindowContext.Item] = [
             .init(id: "sra.desktop.display:virtual",
-                  title: String(localized: "Screen Sharing Virtual Display"),
+                  title: String(localized: "Remote Desktop Virtual Display"),
                   enabled: true,
                   checked: isVirtual,
                   shortcut: "",
@@ -2417,9 +2742,23 @@ final class MacHostBackend {
                   shortcut: "",
                   modifiers: 0,
                   children: []),
+            .init(id: "sra.desktop.cursor:\(currentSystemCursorKind())",
+                  title: "cursor",
+                  enabled: false,
+                  checked: false,
+                  shortcut: "",
+                  modifiers: 0,
+                  children: []),
         ]
 
         let actionChildren: [RemoteWindowContext.Item] = [
+            .init(id: "sra.desktop.action:gather_windows",
+                  title: String(localized: "Gather Main Display Windows"),
+                  enabled: isVirtual,
+                  checked: false,
+                  shortcut: "",
+                  modifiers: 0,
+                  children: []),
             .init(id: "sra.desktop.action:launchpad",
                   title: String(localized: "Apps"),
                   enabled: true,

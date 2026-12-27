@@ -222,11 +222,22 @@ final class HostVirtualDisplay {
         let origin = extendedOrigin(existing: existing.prefix(Int(count)).map { CGDisplayBounds($0) })
         var id: CGDirectDisplayID = 0
         guard let display = SRACreateVirtualDisplayWithSize(&id, mode.width, mode.height, mode.hiDPI ? 1 : 0) else { return nil }
-        final class ModeBox { var value: DisplayMode; init(_ value: DisplayMode) { self.value = value } }
+        final class ModeBox {
+            var value: DisplayMode
+            var cachedBounds: CGRect?
+            var cachedAt: ContinuousClock.Instant?
+            init(_ value: DisplayMode) { self.value = value }
+        }
         let activeMode = ModeBox(mode)
         unmirrorAndPosition(id: id, origin: origin, mode: activeMode.value)
         return Screen(bounds: { [display, id, origin, existing, main, activeMode] in
             withExtendedLifetime(display) {
+                let now = ContinuousClock.now
+                if let cached = activeMode.cachedBounds,
+                   let verifiedAt = activeMode.cachedAt,
+                   verifiedAt.duration(to: now) < .milliseconds(250) {
+                    return cached
+                }
                 let target = activeMode.value
                 if let current = CGDisplayCopyDisplayMode(id) {
                     let wantPW = target.hiDPI ? Int(target.width) * 2 : Int(target.width)
@@ -244,11 +255,19 @@ final class HostVirtualDisplay {
                       CGDisplayIsInMirrorSet(id) == 0,
                       !bounds.isEmpty,
                       CGDisplayCopyDisplayMode(id) != nil,
-                      !existing.contains(main) || CGMainDisplayID() == main else { return nil }
+                      !existing.contains(main) || CGMainDisplayID() == main else {
+                    activeMode.cachedBounds = nil
+                    activeMode.cachedAt = nil
+                    return nil
+                }
+                activeMode.cachedBounds = bounds
+                activeMode.cachedAt = now
                 return bounds
             }
         }, updateMode: { [display, id, origin, activeMode] next in
             activeMode.value = next
+            activeMode.cachedBounds = nil
+            activeMode.cachedAt = nil
             _ = SRAUpdateVirtualDisplaySize(display, next.width, next.height, next.hiDPI ? 1 : 0)
             unmirrorAndPosition(id: id, origin: origin, mode: next)
         })

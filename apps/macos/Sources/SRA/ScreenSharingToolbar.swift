@@ -15,6 +15,8 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
         case toggleDynamicResolution
         case selectDisplay(String)
         case systemAction(String)
+        case gatherWindows
+        case togglePointerLock(Bool)
         case zoomOut
         case actualSize
         case zoomIn
@@ -28,6 +30,8 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
         static let desktopGroup = NSToolbarItem.Identifier("sra.screensharing.desktopGroup")
         static let zoomGroup = NSToolbarItem.Identifier("sra.screensharing.zoomGroup")
         static let zoomToFit = NSToolbarItem.Identifier("sra.screensharing.zoomToFit")
+        static let pointerLock = NSToolbarItem.Identifier("sra.screensharing.pointerLock")
+        static let gatherWindows = NSToolbarItem.Identifier("sra.screensharing.gatherWindows")
         static let remoteKeyboard = NSToolbarItem.Identifier("sra.screensharing.remoteKeyboard")
         static let clipboard = NSToolbarItem.Identifier("sra.screensharing.clipboard")
     }
@@ -39,11 +43,12 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
     private(set) var isVirtualDisplay = true
     private(set) var isDynamicResolution = true
     private(set) var isZoomToFit = true
+    private(set) var isPointerLocked = false
     private(set) var remoteKeyboardEnabled = true
     private(set) var displays: [DisplayOption] = [
         DisplayOption(
             actionID: "sra.desktop.display:virtual",
-            title: String(localized: "Screen Sharing Virtual Display"),
+            title: String(localized: "Remote Desktop Virtual Display"),
             checked: true
         ),
     ]
@@ -52,6 +57,7 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
     private let desktopControl = NSSegmentedControl()
     private let zoomControl = NSSegmentedControl()
     private let zoomToFitButton = NSButton()
+    private let pointerLockButton = NSButton()
     private let remoteKeyboardButton = NSButton()
 
     init(onAction: @escaping (Action) -> Void) {
@@ -101,6 +107,12 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
     func setRemoteKeyboardState(_ enabled: Bool) {
         guard remoteKeyboardEnabled != enabled else { return }
         remoteKeyboardEnabled = enabled
+        refreshControls()
+    }
+
+    func setPointerLockedState(_ locked: Bool) {
+        guard isPointerLocked != locked else { return }
+        isPointerLocked = locked
         refreshControls()
     }
 
@@ -178,6 +190,15 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
         zoomToFitButton.target = self
         zoomToFitButton.action = #selector(zoomToFitClicked)
 
+        pointerLockButton.bezelStyle = .toolbar
+        pointerLockButton.setButtonType(.toggle)
+        pointerLockButton.image = symbol("cursorarrow.motionlines", fallback: "scope",
+                                         description: String(localized: "Lock Pointer (Relative Mouse)"))
+        pointerLockButton.imagePosition = .imageOnly
+        pointerLockButton.toolTip = String(localized: "Lock Pointer (Relative Mouse · Ctrl+Option+Esc to unlock)")
+        pointerLockButton.target = self
+        pointerLockButton.action = #selector(pointerLockClicked)
+
         remoteKeyboardButton.bezelStyle = .toolbar
         remoteKeyboardButton.setButtonType(.toggle)
         remoteKeyboardButton.image = symbol("keyboard", description: String(localized: "Remote Keyboard"))
@@ -209,6 +230,8 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
         desktopControl.isEnabled = isControlling
 
         zoomToFitButton.state = isZoomToFit ? .on : .off
+        pointerLockButton.isEnabled = isControlling
+        pointerLockButton.state = (isControlling && isPointerLocked) ? .on : .off
         remoteKeyboardButton.state = remoteKeyboardEnabled ? .on : .off
     }
 
@@ -254,6 +277,13 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
             item.state = opt.checked ? .on : .off
             menu.addItem(item)
         }
+        if isVirtualDisplay && isControlling {
+            menu.addItem(.separator())
+            let gather = NSMenuItem(title: String(localized: "Gather Main Display Windows"),
+                                    action: #selector(gatherWindowsClicked), keyEquivalent: "")
+            gather.target = self
+            menu.addItem(gather)
+        }
         let anchorX = max(0, control.bounds.width * 2.0 / 3.0)
         menu.popUp(positioning: nil, at: NSPoint(x: anchorX, y: control.bounds.minY - 4), in: control)
     }
@@ -286,6 +316,21 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
         onAction(.zoomToFit)
     }
 
+    @objc private func pointerLockClicked() {
+        guard isControlling else {
+            refreshControls()
+            return
+        }
+        isPointerLocked.toggle()
+        refreshControls()
+        onAction(.togglePointerLock(isPointerLocked))
+    }
+
+    @objc private func gatherWindowsClicked() {
+        guard isVirtualDisplay && isControlling else { return }
+        onAction(.gatherWindows)
+    }
+
     @objc private func remoteKeyboardClicked() {
         remoteKeyboardEnabled.toggle()
         refreshControls()
@@ -304,6 +349,7 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
             ItemID.modeGroup,
             ItemID.desktopGroup,
             .flexibleSpace,
+            ItemID.pointerLock,
             ItemID.zoomGroup,
             ItemID.zoomToFit,
         ]
@@ -313,6 +359,8 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
         [
             ItemID.modeGroup,
             ItemID.desktopGroup,
+            ItemID.pointerLock,
+            ItemID.gatherWindows,
             ItemID.zoomGroup,
             ItemID.zoomToFit,
             ItemID.remoteKeyboard,
@@ -343,6 +391,19 @@ final class ScreenSharingToolbarController: NSObject, NSToolbarDelegate {
             item.paletteLabel = String(localized: "Zoom to Fit")
             item.toolTip = String(localized: "Scale to fit window")
             item.view = zoomToFitButton
+        case ItemID.pointerLock:
+            item.label = String(localized: "Lock Pointer")
+            item.paletteLabel = String(localized: "Lock Pointer (Relative Mouse)")
+            item.toolTip = String(localized: "Lock Pointer (Relative Mouse · Ctrl+Option+Esc to unlock)")
+            item.view = pointerLockButton
+        case ItemID.gatherWindows:
+            item.label = String(localized: "Gather Windows")
+            item.paletteLabel = String(localized: "Gather Main Display Windows")
+            item.toolTip = String(localized: "Move open windows from the physical screen onto the virtual display")
+            item.image = symbol("macwindow.on.rectangle", fallback: "rectangle.stack",
+                                description: String(localized: "Gather Windows"))
+            item.target = self
+            item.action = #selector(gatherWindowsClicked)
         case ItemID.remoteKeyboard:
             item.label = String(localized: "Remote Keyboard")
             item.paletteLabel = String(localized: "Remote Keyboard")

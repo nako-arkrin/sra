@@ -446,7 +446,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
     }
 
     static func targetBitrate(width: Int, height: Int, hevc: Bool, percent: Int) -> Int {
-        let normal = max(4_000_000, min(25_000_000, width * height * (hevc ? 6 : 8)))
+        let normal = max(4_000_000, min(40_000_000, width * height * (hevc ? 8 : 10)))
         return max(1_000_000, normal * min(100, max(10, percent)) / 100)
     }
 
@@ -817,7 +817,8 @@ final class VideoToolboxCodec: @unchecked Sendable {
     }
 
     static func makeDisplaySampleBuffer(
-        from packet: DisplayPacket, format: CMVideoFormatDescription, decodeOnly: Bool, deadlineNs: UInt64
+        from packet: DisplayPacket, format: CMVideoFormatDescription, decodeOnly: Bool,
+        deadlineNs: UInt64, displayImmediately: Bool = false
     ) -> CMSampleBuffer? {
         // AVSampleBufferDisplayLayer uses host time when no timebase is set.
         var timing = CMSampleTimingInfo(duration: .invalid,
@@ -836,7 +837,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
             CFDictionarySetValue(
                 dict,
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanFalse).toOpaque()
+                Unmanaged.passUnretained(displayImmediately ? kCFBooleanTrue : kCFBooleanFalse).toOpaque()
             )
             CFDictionarySetValue(
                 dict,

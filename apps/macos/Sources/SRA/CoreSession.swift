@@ -185,8 +185,12 @@ final class CoreSession: ObservableObject {
             guard showLatencyOverlay != oldValue else { return }
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             for (id, app) in remoteWindows {
-                proxies[app]?.proxy.channel.send(.init(kind: .latencyVisibility, id: id,
-                                                       showLatencyOverlay: showLatencyOverlay))
+                if let desktop = desktopWindows[id] {
+                    desktop.setLatencyOverlayVisible(showLatencyOverlay)
+                } else {
+                    proxies[app]?.proxy.channel.send(.init(kind: .latencyVisibility, id: id,
+                                                           showLatencyOverlay: showLatencyOverlay))
+                }
             }
             #endif
         }
@@ -254,6 +258,26 @@ final class CoreSession: ObservableObject {
     private var remoteWindowResize = false
     private var resizeRequests: [UInt64: UInt64] = [:]
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
+    private var desktopWindows: [UInt64: RemoteWindow] = [:]
+    private let desktopVideoQueue = DispatchQueue(label: "SRA.DesktopVideoPrepare", qos: .userInteractive)
+    private var desktopCursorPollTask: Task<Void, Never>?
+    private var desktopPointerMoved = false
+    private final class HostHandleBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handle: OpaquePointer?
+        func set(_ handle: OpaquePointer?) { lock.withLock { self.handle = handle } }
+        func notifyFrameReady() {
+            lock.withLock {
+                if let handle { sra_notify_frame_ready(handle) }
+            }
+        }
+        func notifyAudioReady() {
+            lock.withLock {
+                if let handle { sra_notify_audio_ready(handle) }
+            }
+        }
+    }
+    private let hostHandleBox = HostHandleBox()
     private struct InterruptedApp {
         let peer: String
         let appID: String
@@ -569,18 +593,14 @@ final class CoreSession: ObservableObject {
             guard let self, self.generation == generation, let handle = self.handle else { return false }
             return sra_peer_is_trusted_for(handle, peer, true)
         })
-        hostBackend?.audioReady = { [weak self] in
-            DispatchQueue.main.async {
-                guard let self, self.generation == generation, let handle = self.handle else { return }
-                sra_notify_audio_ready(handle)
-            }
+        hostHandleBox.set(handle)
+        let box = hostHandleBox
+        hostBackend?.audioReady = {
+            box.notifyAudioReady()
         }
-        hostBackend?.frameReady = { [weak self] in
-            // Resolve the live handle on the main actor, never retain a raw pointer on the capture queue.
-            DispatchQueue.main.async {
-                guard let self, self.generation == generation, let handle = self.handle else { return }
-                sra_notify_frame_ready(handle)
-            }
+        hostBackend?.frameReady = {
+            // Notify Rust directly from the SCStream capture queue without hopping through MainActor.
+            box.notifyFrameReady()
         }
         let platform: SraPlatformCallback = { context, op, opSize, body, bodySize, reply, replyContext in
             guard let context, let op, let body, opSize <= 128,
@@ -679,6 +699,7 @@ final class CoreSession: ObservableObject {
     }
 
     private func stopHost(_ handle: OpaquePointer) {
+        hostHandleBox.set(nil)
         sharedFolders.removeAll()
         stopPresenceMonitor()
         stopRouterPortMapper()
@@ -1098,7 +1119,11 @@ final class CoreSession: ObservableObject {
         StageDiagnostics.record(.client, .wallpaperPreview, .ok)
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         for (id, app) in remoteWindows where windowSurfaces[id]?.parent == nil {
-            proxies[app]?.proxy.channel.send(.init(kind: .wallpaper, id: id, wallpaper: preview))
+            if let desktop = desktopWindows[id] {
+                desktop.updateWallpaper(preview)
+            } else {
+                proxies[app]?.proxy.channel.send(.init(kind: .wallpaper, id: id, wallpaper: preview))
+            }
         }
         #endif
     }
@@ -1140,6 +1165,20 @@ final class CoreSession: ObservableObject {
         dockBackgroundApps.remove(app.id)
         let restored = restoreDetachedWindows(for: app.id)
         if focusProxy(for: app.id) || restored { return }
+        if app.isRemoteDesktop {
+            if let existing = desktopWindows.values.first {
+                if existing.window?.isMiniaturized == true { existing.window?.deminiaturize(nil) }
+                existing.showWindow(nil)
+                existing.window?.makeKeyAndOrderFront(nil)
+                NSApp.activate()
+                return
+            }
+            StageDiagnostics.record(.client, .launchRequest)
+            if !sendRemoteCommand(["command": "launch", "app": app.id]) {
+                StageDiagnostics.record(.client, .launchResult, .failed)
+            }
+            return
+        }
         // Keep the menu bar for a running windowless instance. A stale
         // proxy without a launch or an instance must not swallow a retry.
         if let proxy = proxies[app.id]?.proxy,
@@ -1413,9 +1452,20 @@ final class CoreSession: ObservableObject {
               let data = try? JSONEncoder().encode(Command(event: input)) else { return }
         if sra_client_send(handle, String(decoding: data, as: UTF8.self)) != 0 {
             StageDiagnostics.record(.client, .inputRejected, .blocked)
-        } else if input.event.pointer.map({ $0.buttons != 0 }) ?? true {
-            // Ignore hover, but keep drags, scrolling and keyboard input responsive.
-            mediaContext?.mediaClock.interact(window: input.window.value)
+        } else {
+            let isDesktop: Bool
+            #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+            isDesktop = desktopWindows[input.window.value] != nil
+            if isDesktop, input.event.pointer != nil {
+                desktopPointerMoved = true
+            }
+            #else
+            isDesktop = false
+            #endif
+            if isDesktop || (input.event.pointer.map({ $0.buttons != 0 }) ?? true) {
+                // Keep Remote Desktop hover/moves and all drags, scrolling, and keyboard input responsive.
+                mediaContext?.mediaClock.interact(window: input.window.value)
+            }
         }
     }
 
@@ -1489,6 +1539,10 @@ final class CoreSession: ObservableObject {
             if reconnectSnapshot?.retain(surface, matching: previous) == true {
                 windowSurfaces[id] = surface
                 detachedWindows.update(surface)
+                if let desktop = desktopWindows[id] {
+                    desktop.updateSurface(surface, localIME: remoteWindowContext)
+                    return
+                }
                 if let app = remoteWindows[id] {
                     proxies[app]?.proxy.channel.send(.init(kind: .updateSurface, id: id, surface: surface,
                                                            localIME: remoteWindowContext))
@@ -1538,7 +1592,9 @@ final class CoreSession: ObservableObject {
             pendingWindows[id]?.surface.bounds = nextBounds
             windowSurfaces[id]?.bounds = nextBounds
             detachedWindows.resize(id, bounds: nextBounds)
-            if let app = remoteWindows[id], let updated = windowSurfaces[id] {
+            if let desktop = desktopWindows[id], let updated = windowSurfaces[id] {
+                desktop.updateSurface(updated, localIME: remoteWindowContext)
+            } else if let app = remoteWindows[id], let updated = windowSurfaces[id] {
                 proxies[app]?.proxy.channel.send(.init(kind: .updateSurface, id: id, surface: updated,
                                                        localIME: remoteWindowContext))
             }
@@ -1556,7 +1612,10 @@ final class CoreSession: ObservableObject {
             pendingWindows[id]?.surface.bounds = nextBounds
             windowSurfaces[id]?.bounds = nextBounds
             detachedWindows.resize(id, bounds: nextBounds)
-            if let app = remoteWindows[id] {
+            if let desktop = desktopWindows[id] {
+                desktop.resize(nextBounds, requestID: requestID, updatedSurface: windowSurfaces[id],
+                               localIME: remoteWindowContext)
+            } else if let app = remoteWindows[id] {
                 proxies[app]?.proxy.channel.send(.init(kind: .resize, id: id, surface: windowSurfaces[id],
                                                        width: w, height: h, localIME: remoteWindowContext,
                                                        resizeRequestID: requestID))
@@ -1564,7 +1623,11 @@ final class CoreSession: ObservableObject {
         } else if let raw = payload["WindowContext"], let data = try? JSONSerialization.data(withJSONObject: raw),
                   data.count < 60_000, let context = try? JSONDecoder().decode(RemoteWindowContext.self, from: data),
                   let app = remoteWindows[context.window.value], activeProxyWindows.contains(context.window.value) {
-            proxies[app]?.proxy.channel.send(.init(kind: .context, id: context.window.value, context: context))
+            if let desktop = desktopWindows[context.window.value] {
+                desktop.updateContext(context)
+            } else {
+                proxies[app]?.proxy.channel.send(.init(kind: .context, id: context.window.value, context: context))
+            }
         } else if payload["SessionReady"] != nil, reconnecting {
             finishWindowReconnect()
         } else if let rejection = payload["RequestRejected"] as? [String: Any],
@@ -1593,7 +1656,9 @@ final class CoreSession: ObservableObject {
             case "local_input_active", "local_input_resumed":
                 remoteInputPaused = reason == "local_input_active" && !activeProxyWindows.isEmpty
                 for id in activeProxyWindows {
-                    if let app = remoteWindows[id] {
+                    if let desktop = desktopWindows[id] {
+                        desktop.setInputPaused(remoteInputPaused)
+                    } else if let app = remoteWindows[id] {
                         proxies[app]?.proxy.channel.send(.init(kind: .inputPaused, id: id, paused: remoteInputPaused))
                     }
                 }
@@ -1635,17 +1700,46 @@ final class CoreSession: ObservableObject {
     private func displayRemoteVideo(_ data: Data, ticket: VideoBacklog.Ticket, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64, deadlineNs deadline: UInt64) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         guard connected != nil, !disconnecting, reconnectSnapshot?.missing.contains(window) != true else { return }
+        if remoteWindows[window] == nil, pendingWindows[window] != nil {
+            openPendingWindow(window)
+        }
+        if let desktop = desktopWindows[window] {
+            if launchWatch.end(window: window) { recordFirstFrame(window) }
+            desktopVideoQueue.async { [weak self, weak desktop] in
+                guard ticket.valid, let packet = VideoToolboxCodec.DisplayPacket(data, codec: codec) else {
+                    return
+                }
+                DispatchQueue.main.async {
+                    guard ticket.valid, let self, let desktop, self.desktopWindows[window] === desktop else { return }
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    let arrival = min(now, receivedNs)
+                    let lateUs = UInt32(clamping: (now - min(now, deadline)) / 1_000)
+                    let behind = ProxyChannel.shouldCatchUp(queuedUs: lateUs, hasNewer: ticket.hasNewer)
+                    let busy = desktop.videoRendererBusy
+                    desktop.displayVideo(packet, width: width, height: height, codec: codec, keyframe: keyframe,
+                                         decodeOnly: behind, deadlineNs: deadline) { [weak self, weak desktop] submitted in
+                        _ = ticket
+                        guard let self, let desktop, self.desktopWindows[window] === desktop else { return }
+                        let finished = DispatchTime.now().uptimeNanoseconds
+                        desktop.videoQueueUs = UInt32(clamping: (finished - arrival) / 1_000)
+                        if let quality = desktop.qualityMeter.sample(arrival: arrival, now: finished, deadline: deadline,
+                                                                     presented: submitted, rendererBusy: busy),
+                           !self.reconnecting, !self.disconnecting {
+                            self.sendRemoteCommand(quality.command(window: window))
+                        }
+                        if let report = desktop.videoMeter.sample(arrival: arrival, now: finished, submitted: submitted,
+                                                                  latency: desktop.stageLatency) {
+                            StageDiagnostics.buffer.append(.client, .videoFlow, window: window, flow: report)
+                        }
+                    }
+                }
+            }
+            return
+        }
         if let app = remoteWindows[window] {
             if launchWatch.end(window: window) { recordFirstFrame(window) }
             proxies[app]?.proxy.channel.displayVideo(data, ticket: ticket, id: window, width: width, height: height,
                                                      codec: codec, keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
-        } else if pendingWindows[window] != nil {
-            openPendingWindow(window)
-            if let app = remoteWindows[window] {
-                if launchWatch.end(window: window) { recordFirstFrame(window) }
-                proxies[app]?.proxy.channel.displayVideo(data, ticket: ticket, id: window, width: width, height: height,
-                                                         codec: codec, keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
-            }
         }
         #endif
     }
@@ -1653,7 +1747,10 @@ final class CoreSession: ObservableObject {
     private func displayRemoteFrame(_ frame: RemoteFrameInbox.Frame, window: UInt64) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         guard connected != nil, !disconnecting, reconnectSnapshot?.missing.contains(window) != true else { return }
-        if let app = remoteWindows[window] {
+        if let desktop = desktopWindows[window] {
+            if launchWatch.end(window: window) { recordFirstFrame(window) }
+            desktop.display(frame.bytes, width: frame.width, height: frame.height)
+        } else if let app = remoteWindows[window] {
             if launchWatch.end(window: window) { recordFirstFrame(window) }
             proxies[app]?.proxy.channel.display(frame, id: window)
         } else if pendingWindows[window] != nil {
@@ -1708,7 +1805,14 @@ final class CoreSession: ObservableObject {
                   self.activeProxyWindows.contains(id) else { return }
             self.launchWatch.reportFrameTimeout(window: id, token: token) {
                 StageDiagnostics.record(.client, .firstFrameTimeout, .timeout, window: id)
-                if let app = self.remoteWindows[id] {
+                if let desktop = self.desktopWindows[id] {
+                    desktop.showFrameFailure { [weak self] in
+                        guard let self, !self.reconnecting, self.launchWatch.isWaiting(for: id),
+                              self.activeProxyWindows.contains(id) else { return }
+                        self.watchFirstFrame(window: id, instance: self.windowSurfaces[id]?.instance?.value)
+                        self.sendRemoteCommand(["command": "resync", "window": id])
+                    }
+                } else if let app = self.remoteWindows[id] {
                     self.proxies[app]?.proxy.channel.send(.init(kind: .frameFailed, id: id))
                 }
             }
@@ -1816,6 +1920,10 @@ final class CoreSession: ObservableObject {
         guard !reconnecting, let (surface, pendingFrame, latency) = pendingWindows[id],
               let app = activeApplications.first(where: { $0.id == surface.app?.value }) else { return }
         pendingWindows.removeValue(forKey: id)
+        if surface.isRemoteDesktop && surface.parent == nil {
+            openInProcessDesktopWindow(id: id, surface: surface, app: app, pendingFrame: pendingFrame, latency: latency)
+            return
+        }
         do {
             let proxy = try ensureProxy(for: app)
             launchingProxyApps.remove(app.id)
@@ -1845,6 +1953,141 @@ final class CoreSession: ObservableObject {
         }
     }
 
+    /// Hosts the full Remote Desktop window directly in SRA's main process so it shares SRA's own app icon
+    /// (no duplicate "Screen Sharing.app" in Dock/Cmd+Tab) and renders 60 FPS hardware video with zero pipe copies.
+    private func openInProcessDesktopWindow(
+        id: UInt64,
+        surface: RemoteSurface,
+        app: RemoteApp,
+        pendingFrame: RemoteFrameInbox.Frame?,
+        latency: StageLatency?
+    ) {
+        let desktop = RemoteWindow(
+            surface: surface,
+            wallpaper: wallpapers[app.device.id],
+            hostName: app.device.name,
+            hostModel: hostModels[app.device.id],
+            appName: app.name,
+            animateEntry: firstWindowTransition.claim(isChild: false),
+            deliver: { [weak self] input in
+                guard let self, !self.reconnecting, !self.launchWatch.isWaiting(for: id),
+                      input.window.value == id,
+                      !input.event.requiresWindowContext || (self.remoteWindowContext && !self.remoteInputPaused) else { return }
+                self.sendInput(input)
+            },
+            onDropFiles: { [weak self] drop in
+                guard let self, !self.reconnecting, !self.launchWatch.isWaiting(for: id) else { return }
+                self.dropFiles(drop)
+            },
+            localIME: remoteWindowContext,
+            requestResize: remoteWindowResize ? { [weak self] bounds, requestID in
+                guard let self, !self.reconnecting, !self.launchWatch.isWaiting(for: id),
+                      self.remoteWindowResize, self.activeProxyWindows.contains(id) else { return }
+                let command: [String: Any] = [
+                    "command": "resize_window",
+                    "window": id,
+                    "width": bounds.width,
+                    "height": bounds.height,
+                    "request_id": requestID,
+                ]
+                if self.sendRemoteCommand(command) {
+                    self.resizeRequests[id] = requestID
+                }
+            } : nil
+        )
+        desktop.reportFlow = { flow in
+            StageDiagnostics.buffer.append(.client, flow.dragSent == nil ? .videoFlow : .dragFlow,
+                                           window: id, flow: flow)
+        }
+        desktop.setInputPaused(remoteInputPaused)
+        desktop.updateLatency(latency)
+        desktop.setLatencyOverlayVisible(showLatencyOverlay)
+        desktop.requestTextContext = { [weak self] request in
+            guard let self, !self.reconnecting, !self.launchWatch.isWaiting(for: id),
+                  self.remoteWindowContext, self.activeProxyWindows.contains(id) else { return }
+            self.sendRemoteCommand(["command": "window_context", "window": id, "request_id": request])
+        }
+        desktop.requestResync = { [weak self] in
+            guard let self, !self.reconnecting else { return }
+            _ = self.sendRemoteCommand(["command": "resync", "window": id])
+        }
+        desktop.onBeforePaste = { [weak self] in
+            guard let self else { return }
+            if self.syncLocalClipboardIfNeeded(forceInitial: true) {
+                self.clipboardSyncDelayUntil = ContinuousClock.now.advanced(by: .milliseconds(40))
+            }
+        }
+        desktop.didBecomeKey = { [weak self] in
+            guard let self, !self.reconnecting else { return }
+            self.activeProxyWindows.insert(id)
+            self.sendRemoteCommand(["command": "focus", "window": id])
+        }
+        desktop.didSetMinimized = { [weak self] minimized in
+            guard let self else { return }
+            if minimized {
+                self.deactivateProxy(id)
+                if self.reconnecting { self.reconnectMinimized.insert(id) }
+                self.sendRemoteCommand(["command": "minimize", "window": id])
+            } else {
+                self.activeProxyWindows.insert(id)
+                self.reconnectMinimized.remove(id)
+                self.desktopWindows[id]?.setInputPaused(self.remoteInputPaused)
+                self.sendRemoteCommand(["command": "restore", "window": id])
+            }
+        }
+        let closeDesktop: () -> Void = { [weak self] in
+            guard let self else { return }
+            let instance = self.windowSurfaces[id]?.instance?.value
+                ?? self.dockInstances.quitTarget(for: app.id)
+            self.forgetRemoteWindow(id)
+            if !self.reconnecting, let instance {
+                self.sendRemoteCommand(["command": "quit", "instance": instance])
+            }
+        }
+        desktop.requestClose = closeDesktop
+        desktop.didClose = closeDesktop
+
+        desktopWindows[id] = desktop
+        remoteWindows[id] = app.id
+        StageDiagnostics.record(.client, .proxyOpened, window: id)
+        if latency != nil {
+            _ = windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: .now)
+        }
+        desktop.showWindow(nil)
+        desktop.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        if let frame = pendingFrame {
+            recordFirstFrame(id)
+            desktop.display(frame.bytes, width: frame.width, height: frame.height)
+        } else {
+            watchFirstFrame(window: id, instance: surface.instance?.value)
+        }
+        activeProxyWindows.insert(id)
+        sendRemoteCommand(["command": "restore", "window": id])
+        startDesktopCursorPollIfNeeded()
+    }
+
+    private func startDesktopCursorPollIfNeeded() {
+        guard desktopCursorPollTask == nil, !desktopWindows.isEmpty else { return }
+        desktopCursorPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(220))
+                guard let self, !Task.isCancelled else { return }
+                guard !self.desktopWindows.isEmpty else {
+                    self.desktopCursorPollTask = nil
+                    return
+                }
+                guard self.desktopPointerMoved, !self.reconnecting, !self.disconnecting,
+                      self.remoteWindowContext else { continue }
+                self.desktopPointerMoved = false
+                for (id, win) in self.desktopWindows
+                where win.window?.isKeyWindow == true && win.acceptsRemoteInteraction && self.activeProxyWindows.contains(id) {
+                    self.sendRemoteCommand(["command": "window_context", "window": id])
+                }
+            }
+        }
+    }
+
     private func forgetRemoteWindow(_ id: UInt64) {
         _ = launchWatch.end(window: id)
         windowSurfaces.removeValue(forKey: id)
@@ -1864,8 +2107,13 @@ final class CoreSession: ObservableObject {
         reconnectMinimized.removeAll()
         for id in activeProxyWindows { sendRemoteCommand(["command": "restore", "window": id]) }
         for (id, app) in remoteWindows {
-            proxies[app]?.proxy.channel.send(.init(kind: .inputPaused, id: id, paused: remoteInputPaused))
-            proxies[app]?.proxy.channel.send(.init(kind: .reconnecting, id: id, paused: false))
+            if let desktop = desktopWindows[id] {
+                desktop.setInputPaused(remoteInputPaused)
+                desktop.setReconnecting(false)
+            } else {
+                proxies[app]?.proxy.channel.send(.init(kind: .inputPaused, id: id, paused: remoteInputPaused))
+                proxies[app]?.proxy.channel.send(.init(kind: .reconnecting, id: id, paused: false))
+            }
             if activeProxyWindows.contains(id), launchWatch.isWaiting(for: id) {
                 watchFirstFrame(window: id, instance: windowSurfaces[id]?.instance?.value)
             }
@@ -1880,7 +2128,17 @@ final class CoreSession: ObservableObject {
         pendingWindows.removeValue(forKey: id)
         windowLatencyThrottles.removeValue(forKey: id)
         deactivateProxy(id)
+        if let desktop = desktopWindows.removeValue(forKey: id) {
+            desktop.didClose = nil
+            desktop.requestClose = nil
+            desktop.close()
+            if desktopWindows.isEmpty {
+                desktopCursorPollTask?.cancel()
+                desktopCursorPollTask = nil
+            }
+        }
         guard let app = remoteWindows.removeValue(forKey: id) else { return }
+        if app == RemoteApp.remoteDesktopID { return }
         if remoteWindows.values.contains(app) {
             proxies[app]?.proxy.channel.send(.init(kind: .close, id: id))
         } else {
@@ -2095,6 +2353,16 @@ final class CoreSession: ObservableObject {
         windowLatencyThrottles.removeAll()
         resizeRequests.removeAll()
         activeProxyWindows.removeAll()
+        desktopCursorPollTask?.cancel()
+        desktopCursorPollTask = nil
+        desktopPointerMoved = false
+        let activeDesktops = desktopWindows
+        desktopWindows.removeAll()
+        for win in activeDesktops.values {
+            win.didClose = nil
+            win.requestClose = nil
+            win.close()
+        }
         let active = proxies
         proxies.removeAll()
         active.values.forEach { $0.proxy.stop() }
@@ -2788,7 +3056,13 @@ final class CoreSession: ObservableObject {
             #if DEBUG || SRA_EXPERIMENTAL_TRIAL
             if let app = remoteWindows[id] {
                 if windowLatencyThrottles[id, default: LatencyThrottle()].allowsUpdate(at: now) {
-                    proxies[app]?.proxy.channel.send(.init(kind: .latency, id: id, latency: latency))
+                    if let desktop = desktopWindows[id] {
+                        var sample = latency
+                        if sample.decodeUs == nil { sample.clientQueueUs = desktop.videoQueueUs }
+                        desktop.updateLatency(sample)
+                    } else {
+                        proxies[app]?.proxy.channel.send(.init(kind: .latency, id: id, latency: latency))
+                    }
                 }
             } else {
                 pendingWindows[id]?.latency = latency
@@ -2840,7 +3114,11 @@ final class CoreSession: ObservableObject {
             pendingWindows.removeAll()
             windowLatencyThrottles.removeAll()
             for (id, app) in remoteWindows {
-                proxies[app]?.proxy.channel.send(.init(kind: .reconnecting, id: id, paused: true))
+                if let desktop = desktopWindows[id] {
+                    desktop.setReconnecting(true)
+                } else {
+                    proxies[app]?.proxy.channel.send(.init(kind: .reconnecting, id: id, paused: true))
+                }
             }
             #endif
             if let connected { library.markUnavailable(connected) }

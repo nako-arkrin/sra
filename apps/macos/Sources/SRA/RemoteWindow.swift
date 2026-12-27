@@ -302,6 +302,12 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             window.minSize = NSSize(width: 640, height: 420)
             canvas.layer?.backgroundColor = NSColor(white: 0.08, alpha: 1).cgColor
             canvas.capturesSystemShortcuts = true
+            canvas.displayVideoImmediately = true
+            canvas.onPointerLockChanged = { [weak self] locked in
+                #if DEBUG || SRA_EXPERIMENTAL_TRIAL
+                self?.screenSharingToolbar?.setPointerLockedState(locked)
+                #endif
+            }
 
             let scroll = NSScrollView(frame: NSRect(origin: .zero, size: initialSize))
             scroll.drawsBackground = true
@@ -543,6 +549,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        canvas.setPointerLocked(false)
         cancelSizeChecks()
         cancelVideoRetry()
         cancelBlankFrame()
@@ -563,6 +570,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         canvas.refreshTextContext()
     }
     func windowDidResignKey(_ notification: Notification) {
+        canvas.setPointerLocked(false)
         canvas.discardHeldKeys()
         canvas.cancelComposition()
     }
@@ -723,7 +731,9 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         switch action {
         case .setControlling(let controlling):
             canvas.observeOnly = !controlling
-            if controlling {
+            if !controlling {
+                canvas.setPointerLocked(false)
+            } else {
                 sendDesktopDynamicResizeNow()
             }
         case .toggleDynamicResolution:
@@ -748,6 +758,16 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             guard !canvas.observeOnly else { return }
             canvas.deliver(RemoteInput(window: WireID(value: surface.id), modifiers: 0,
                                        event: .init(menuAction: actionID)))
+        case .gatherWindows:
+            guard !canvas.observeOnly else { return }
+            canvas.deliver(RemoteInput(window: WireID(value: surface.id), modifiers: 0,
+                                       event: .init(menuAction: "sra.desktop.action:gather_windows")))
+        case .togglePointerLock(let locked):
+            guard !canvas.observeOnly else {
+                canvas.setPointerLocked(false)
+                return
+            }
+            canvas.setPointerLocked(locked)
         case .zoomOut:
             desktopZoomToFit = false
             desktopZoomScale = max(0.5, (desktopZoomScale / 1.25 * 100).rounded() / 100)
@@ -857,6 +877,11 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         if isRemoteDesktop {
             screenSharingToolbar?.applyContextMenus(context.menus)
+            if let viewMenu = context.menus.first(where: { $0.id == "sra.desktop.menu.view" }),
+               let cursorItem = viewMenu.children.first(where: { $0.id.hasPrefix("sra.desktop.cursor:") }) {
+                let kind = String(cursorItem.id.dropFirst("sra.desktop.cursor:".count))
+                canvas.applyRemoteCursor(kind)
+            }
         }
         #endif
         canvas.caret = context.caret
@@ -1290,6 +1315,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
                 indicator.show(isWaitingForFrame)
             }
             if reconnecting {
+                setPointerLocked(false)
                 flushDrag(discard: true)
                 discardHeldKeys()
                 cancelComposition()
@@ -1311,6 +1337,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var observeOnly = false {
         didSet {
             if observeOnly {
+                setPointerLocked(false)
                 flushDrag(discard: true)
                 discardHeldKeys()
                 cancelComposition()
@@ -1321,6 +1348,42 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         }
     }
     var capturesSystemShortcuts = false
+    var displayVideoImmediately = false
+    private(set) var pointerLocked = false
+    var onPointerLockChanged: ((Bool) -> Void)?
+    private var remoteCursorKind = "arrow"
+
+    func setPointerLocked(_ locked: Bool) {
+        let next = locked && acceptsRemoteInteraction && !observeOnly && !reconnecting
+        guard pointerLocked != next else { return }
+        pointerLocked = next
+        if next {
+            CGAssociateMouseAndMouseCursorPosition(0)
+            NSCursor.hide()
+        } else {
+            CGAssociateMouseAndMouseCursorPosition(1)
+            NSCursor.unhide()
+            applyRemoteCursor(remoteCursorKind)
+        }
+        onPointerLockChanged?(next)
+    }
+
+    func applyRemoteCursor(_ kind: String) {
+        remoteCursorKind = kind
+        guard !pointerLocked, !observeOnly, window?.isKeyWindow == true else { return }
+        let cursor: NSCursor
+        switch kind {
+        case "iBeam": cursor = .iBeam
+        case "pointingHand": cursor = .pointingHand
+        case "openHand": cursor = .openHand
+        case "closedHand": cursor = .closedHand
+        case "crosshair": cursor = .crosshair
+        case "resizeLeftRight": cursor = .resizeLeftRight
+        case "resizeUpDown": cursor = .resizeUpDown
+        default: cursor = .arrow
+        }
+        cursor.set()
+    }
     var editableText = false {
         didSet { if !editableText { cancelComposition() } }
     }
@@ -1480,7 +1543,9 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         }
         let skip = decodeOnly && hasVideoFrame && !dimensionsChanged && !codecChanged && !keyframe
         guard let activeFormat = videoFormat,
-              let sampleBuffer = VideoToolboxCodec.makeDisplaySampleBuffer(from: packet, format: activeFormat, decodeOnly: skip, deadlineNs: deadlineNs),
+              let sampleBuffer = VideoToolboxCodec.makeDisplaySampleBuffer(
+                  from: packet, format: activeFormat, decodeOnly: skip,
+                  deadlineNs: deadlineNs, displayImmediately: displayVideoImmediately),
               videoLayer.sampleBufferRenderer.isReadyForMoreMediaData else {
             resetVideoChain()
             return false
@@ -1596,7 +1661,15 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         return true
     }
 
-    override func keyDown(with event: NSEvent) { route(event, as: .down) }
+    override func keyDown(with event: NSEvent) {
+        // Ctrl+Option+Esc unlocks relative pointer mode immediately.
+        if pointerLocked && event.keyCode == 53 &&
+           event.modifierFlags.contains(.control) && event.modifierFlags.contains(.option) {
+            setPointerLocked(false)
+            return
+        }
+        route(event, as: .down)
+    }
     override func keyUp(with event: NSEvent) { route(event, as: .up) }
 
     private func route(_ event: NSEvent, as route: KeyRoute) {
@@ -1782,9 +1855,36 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     override func mouseUp(with event: NSEvent) { release(event, button: 1) }
     override func rightMouseDown(with event: NSEvent) { press(event, button: 2) }
     override func rightMouseUp(with event: NSEvent) { release(event, button: 2) }
-    override func mouseDragged(with event: NSEvent) { if buttons & 1 != 0 { move(event) } }
-    override func rightMouseDragged(with event: NSEvent) { if buttons & 2 != 0 { move(event) } }
-    override func mouseMoved(with event: NSEvent) { if event.timestamp - lastClick > 0.016 { lastClick = event.timestamp; move(event) } }
+    override func mouseDragged(with event: NSEvent) {
+        if pointerLocked {
+            sendRelativeDelta(event)
+            return
+        }
+        if buttons & 1 != 0 { move(event) }
+    }
+    override func rightMouseDragged(with event: NSEvent) {
+        if pointerLocked {
+            sendRelativeDelta(event)
+            return
+        }
+        if buttons & 2 != 0 { move(event) }
+    }
+    override func mouseMoved(with event: NSEvent) {
+        if pointerLocked {
+            sendRelativeDelta(event)
+            return
+        }
+        if event.timestamp - lastClick > 0.008 { lastClick = event.timestamp; move(event) }
+    }
+
+    private func sendRelativeDelta(_ event: NSEvent) {
+        guard acceptsRemoteInteraction, !observeOnly else { return }
+        let dx = Int(event.deltaX.rounded())
+        let dy = Int(event.deltaY.rounded())
+        guard dx != 0 || dy != 0 else { return }
+        deliver(RemoteInput(window: WireID(value: id), modifiers: RemoteInput.modifiers(event.modifierFlags),
+                            event: .init(menuAction: "sra.desktop.rel:\(dx),\(dy)")))
+    }
     override func scrollWheel(with event: NSEvent) {
         if observeOnly {
             super.scrollWheel(with: event)

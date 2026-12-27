@@ -266,11 +266,17 @@
 
 "Incompatible versions. Update SRA on both Macs." = "版本不兼容，请更新两台 Mac 上的 SRA。";
 
-"Screen Sharing" = "屏幕共享";
-"Open Screen Sharing" = "打开屏幕共享";
-"Allow full Screen Sharing" = "允许整屏屏幕共享（远程桌面）";
-"Off by default. Lets this device open a full Screen Sharing desktop window (independent virtual display or physical screen) alongside individual apps." = "默认关闭。开启后，此设备可在单应用窗口之外打开整屏“屏幕共享”桌面窗口（默认投射独立虚拟显示器，也可随时切回物理屏幕）。";
-"Screen Sharing Virtual Display" = "屏幕共享虚拟显示器";
+"Remote Desktop" = "远程桌面";
+"Open Remote Desktop" = "打开远程桌面";
+"Allow full Remote Desktop" = "允许整屏远程桌面";
+"Off by default. Lets this device open a full Remote Desktop window (independent virtual display or physical screen) alongside individual apps." = "默认关闭。开启后，此设备可在单应用窗口之外打开整屏“远程桌面”窗口（默认投射独立虚拟显示器并自动收拢主屏应用，也可随时切回物理屏幕）。";
+"Remote Desktop Virtual Display" = "远程桌面虚拟显示器";
+"Gather Main Display Windows" = "聚拢主屏窗口到虚拟屏";
+"Gather Windows" = "聚拢窗口";
+"Move open windows from the physical screen onto the virtual display" = "将物理主屏上已打开的应用窗口一次性移入当前虚拟显示器";
+"Lock Pointer" = "锁定指针";
+"Lock Pointer (Relative Mouse)" = "锁定指针（相对鼠标模式）";
+"Lock Pointer (Relative Mouse · Ctrl+Option+Esc to unlock)" = "锁定指针（相对/游戏鼠标模式 · 按 Ctrl+Option+Esc 解锁）";
 "Display 1 (Main)" = "显示器 1（主显示器）";
 "Display %lld" = "显示器 %lld";
 "Control Screen" = "控制屏幕";
