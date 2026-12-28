@@ -117,6 +117,7 @@ private final class EventContext {
     private let frameLock = NSLock()
     private var frameInbox = RemoteFrameInbox()
     let audio = RemoteAudioPlayer()
+    let hostAudio = HostAudioReader()
     let mediaClock = MediaClock()
     let outgoingVideo = VideoBacklog()
     let desktopVideoQueue = DispatchQueue(label: "SRA.DesktopVideoPrepare", qos: .userInteractive)
@@ -614,6 +615,7 @@ final class CoreSession: ObservableObject {
         })
         hostHandleBox.set(handle)
         let box = hostHandleBox
+        if let mediaContext { hostBackend?.audioReader = mediaContext.hostAudio }
         hostBackend?.audioReady = {
             box.notifyAudioReady()
         }
@@ -648,7 +650,7 @@ final class CoreSession: ObservableObject {
                     reply(replyContext, $0.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count))
                 }
             }
-            guard bodySize <= 64 * 1024 else { return -1 }
+            guard bodySize <= ((operation == "write_clipboard_utf8" || operation == "async_write_clipboard_utf8") ? 1_048_576 : 64 * 1024) else { return -1 }
             let request = Data(bytes: body, count: Int(bodySize))
             // Diagnostic events have no response payload. Never block the QUIC loop on logging.
             if operation == "video_send_stats" {
@@ -666,6 +668,12 @@ final class CoreSession: ObservableObject {
             }
             if operation.hasPrefix("async_") {
                 guard let reply, let replyContext else { return -1 }
+                if operation == "async_audio", let data = eventContext.hostAudio.read(request) {
+                    data.withUnsafeBytes { bytes in
+                        _ = reply(replyContext, bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count))
+                    }
+                    return 1
+                }
                 let token = UInt(bitPattern: replyContext)
                 let name = String(operation.dropFirst(6))
                 Task { @MainActor in
@@ -1112,6 +1120,7 @@ final class CoreSession: ObservableObject {
     private func updateHostPolicy(for peer: String) {
         guard role?.hosts == true, let handle, let policy = model?.policy,
               let data = try? JSONSerialization.data(withJSONObject: policy.wireValue(for: peer)) else { return }
+        hostBackend?.audioReader.invalidate()
         _ = sra_set_peer_policy(handle, peer, String(decoding: data, as: UTF8.self))
     }
 
@@ -1407,7 +1416,14 @@ final class CoreSession: ObservableObject {
         guard let text = pasteboard.string(forType: .string), !text.isEmpty, text.utf8.count <= 1_048_576 else {
             return false
         }
-        return sendRemoteCommand(["command": "clipboard", "text": text])
+        guard let handle else { return false }
+        var payload = text
+        let submitted = payload.withUTF8 { sra_client_send_clipboard(handle, $0.baseAddress, UInt($0.count)) == 0 }
+        if !submitted {
+            lastClipboardChangeCount = -1
+            hasSyncedCurrentClipboard = false
+        }
+        return submitted
     }
 
     private func applyRemoteClipboard(_ text: String) {
@@ -2021,7 +2037,9 @@ final class CoreSession: ObservableObject {
         desktop.requestTextContext = { [weak self] request in
             guard let self, !self.reconnecting, !self.launchWatch.isWaiting(for: id),
                   self.remoteWindowContext, self.activeProxyWindows.contains(id) else { return }
-            self.sendRemoteCommand(["command": "window_context", "window": id, "request_id": request])
+            var command: [String: Any] = ["command": "window_context", "window": id]
+            if UUID(uuidString: request) != nil { command["request_id"] = request }
+            self.sendRemoteCommand(command)
         }
         desktop.requestResync = { [weak self] in
             guard let self, !self.reconnecting else { return }
@@ -2296,7 +2314,7 @@ final class CoreSession: ObservableObject {
             guard !reconnecting, !launchWatch.isWaiting(for: message.id),
                   remoteWindowContext, activeProxyWindows.contains(message.id) else { return }
             var command: [String: Any] = ["command": "window_context", "window": message.id]
-            if let request = message.requestID { command["request_id"] = request }
+            if let request = message.requestID, UUID(uuidString: request) != nil { command["request_id"] = request }
             sendRemoteCommand(command)
         case .close:
             if appID == RemoteApp.remoteDesktopID {

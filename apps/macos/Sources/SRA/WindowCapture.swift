@@ -255,14 +255,23 @@ extension WindowFrameSource {
 @MainActor
 final class WindowCapturePool {
     private var captures: [UInt64: WindowCapture] = [:]
+    private let now: () -> ContinuousClock.Instant
+
+    init(now: @escaping () -> ContinuousClock.Instant = { .now }) {
+        self.now = now
+    }
 
     func frame(window: UInt64, size: WindowCaptureSize, refresh: Bool, bitratePercent: Int = 100,
                makeSource: () -> any WindowFrameSource, screenshot: () async -> Data?) async -> WindowCaptureFrame {
         let capture: WindowCapture
-        if let existing = captures[window] {
+        if let existing = captures[window], !existing.retryDue {
             capture = existing
         } else {
-            capture = WindowCapture(source: makeSource(), size: size, window: window)
+            // A failed SCStream delegate can still receive callbacks. Isolate retries
+            // with a fresh source, filter, delegate and keyframe state.
+            let delay = captures[window]?.retryDelay ?? 1
+            captures[window]?.stop()
+            capture = WindowCapture(source: makeSource(), size: size, window: window, now: now, retryDelay: delay)
             captures[window] = capture
         }
         let frame = await capture.frame(size: size, refresh: refresh, bitratePercent: bitratePercent, screenshot: screenshot)
@@ -292,10 +301,22 @@ private final class WindowCapture {
     private var resolution = CaptureResolution()
     private var started = false
     private var stopped = false
-    private var fallback = false
+    private var retryAt: ContinuousClock.Instant?
+    private let now: () -> ContinuousClock.Instant
+    private(set) var retryDelay: Int
+    private var fallback: Bool { retryAt != nil }
+    var retryDue: Bool { transition == nil && retryAt.map { now() >= $0 } == true }
+
+    private func enterFallback() {
+        retryAt = now().advanced(by: .seconds(retryDelay))
+        retryDelay = min(8, retryDelay * 2)
+    }
     private var transition: Task<Void, Never>?
 
-    init(source: any WindowFrameSource, size: WindowCaptureSize, window: UInt64) {
+    init(source: any WindowFrameSource, size: WindowCaptureSize, window: UInt64,
+         now: @escaping () -> ContinuousClock.Instant, retryDelay: Int) {
+        self.now = now
+        self.retryDelay = retryDelay
         self.source = source
         self.size = size
         self.window = window
@@ -322,7 +343,7 @@ private final class WindowCapture {
                         StageDiagnostics.record(.host, .streamError, started ? .resize : .start,
                                                 window: self.window, code: (error as NSError).code)
                         StageDiagnostics.record(.host, .streamFallback, .failed, window: self.window)
-                        fallback = true
+                        enterFallback()
                         if started {
                             await source.stop()
                             started = false
@@ -333,9 +354,10 @@ private final class WindowCapture {
             }
             let frame = await source.frame(refresh: refresh, bitratePercent: bitratePercent)
             guard !stopped else { return .unavailable }
+            if case .frame = frame { retryDelay = 1 }
             if frame != .failed { return frame }
             StageDiagnostics.record(.host, .streamFallback, .unavailable, window: self.window)
-            fallback = true
+            enterFallback()
             started = false
             await source.stop()
         }
@@ -408,7 +430,7 @@ final class ScreenCaptureFrameSource: WindowFrameSource {
 }
 
 final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private static let encodeQueue = DispatchQueue(label: "SRA.VideoEncode", qos: .userInteractive)
+    private let encodeQueue = DispatchQueue(label: "SRA.VideoEncode", qos: .userInteractive)
     private let window: UInt64?
     private let videoCodec: VideoToolboxCodec?
     private let lock = NSLock()
@@ -460,7 +482,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     // and the Swift cooperative pool so 60 FPS full-screen encoding never stalls UI or window scans.
     func readFrame(refresh: Bool, bitratePercent: Int) async -> WindowCaptureFrame {
         await withCheckedContinuation { continuation in
-            Self.encodeQueue.async { [self] in
+            encodeQueue.async { [self] in
                 continuation.resume(returning: self.frame(refresh: refresh, bitratePercent: bitratePercent))
             }
         }
@@ -489,7 +511,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
         let encoded = videoCodec.encodePixelBuffer(window: window, pixelBuffer: pixel,
                                                   width: size.width, height: size.height,
-                                                  forceKeyframe: force, bitratePercent: bitratePercent, desktop: size.desktop)
+                                                  forceKeyframe: force, mediaUs: pts, bitratePercent: bitratePercent, desktop: size.desktop)
         return lock.withLock {
             guard generation == epoch, !failed else { return .unchanged }
             guard let encoded, !force || encoded.keyframe else { return .failed }

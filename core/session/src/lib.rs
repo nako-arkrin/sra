@@ -454,6 +454,31 @@ async fn exchange(channels: &mut Channels, support: &[Capability]) -> Result<Cap
     Ok(sra_protocol::negotiate(&local, &peer)?)
 }
 
+/// Keep at most one pending replacement while QUIC finishes a framed write.
+/// Never cancel a partial write on a clipboard change.
+#[derive(Default)]
+pub struct ClipboardOutbox {
+    latest: std::sync::Mutex<Option<sra_protocol::ClipboardSync>>,
+    ready: tokio::sync::Notify,
+}
+
+impl ClipboardOutbox {
+    pub fn replace(&self, value: Option<sra_protocol::ClipboardSync>) {
+        *self.latest.lock().unwrap() = value;
+        self.ready.notify_one();
+    }
+
+    pub async fn forward(&self, tx: &mut sra_transport::Sender) -> Result<()> {
+        loop {
+            self.ready.notified().await;
+            let next = self.latest.lock().unwrap().take();
+            if let Some(content) = next {
+                tx.send(Body::ClipboardSync(content)).await?;
+            }
+        }
+    }
+}
+
 fn valid_clipboard(value: &sra_protocol::ClipboardSync) -> Result<()> {
     ensure!(
         value.mime == "text/plain" && value.data.len() <= 1024 * 1024,

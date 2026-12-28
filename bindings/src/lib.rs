@@ -1374,6 +1374,39 @@ pub unsafe extern "C" fn sra_get_peer_policy(
 }
 
 /// # Safety
+/// Handle must be live and bytes readable for len bytes during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sra_client_send_clipboard(
+    handle: *const SraHandle,
+    bytes: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    if bytes.is_null() || len == 0 || len > 1_048_576 {
+        return -1;
+    }
+    let Ok(text) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }) else {
+        return -1;
+    };
+    let command = client::Command::Clipboard {
+        text: text.to_owned(),
+    };
+    if handle
+        .client
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|tx| tx.submit(command))
+    {
+        0
+    } else {
+        -1
+    }
+}
+
+/// # Safety
 /// Handle must be live and command_json a NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sra_client_send(

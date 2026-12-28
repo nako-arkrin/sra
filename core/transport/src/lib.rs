@@ -103,7 +103,9 @@ fn transport(idle: Duration, keep_alive: Duration) -> Arc<TransportConfig> {
         .max_concurrent_bidi_streams(5u32.into())
         .max_concurrent_uni_streams(0u32.into())
         .datagram_receive_buffer_size(Some(1024 * 1024))
-        .datagram_send_buffer_size(64 * 1024)
+        // Ten 1079-byte video shards plus Quinn bookkeeping leave room
+        // for a short Opus burst before the next full shard can be queued.
+        .datagram_send_buffer_size(12_000)
         .stream_receive_window((8u32 * 1024 * 1024).into())
         .max_idle_timeout(Some(idle.try_into().unwrap()))
         .keep_alive_interval(Some(keep_alive));

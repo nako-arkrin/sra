@@ -7,10 +7,10 @@ use serde::de::DeserializeOwned;
 use sra_graphics::{EncodedVideo, Image, VideoDecoder, VideoEncoder};
 use sra_input::InputState;
 use sra_platform_api::{
-    AppDiscovery, AppLauncher, AudioCapture, CaptureUpdate, ClipboardProvider, FileHandler,
-    IncomingFile, InputInjector, InputTargetUnavailable, LaunchResult, LocalInputActive,
-    ManagedWindow, PermissionManager, ScreenRecordingDenied, VirtualDisplayUnavailable,
-    WindowCapture, WindowManager,
+    AppDiscovery, AppLauncher, AudioCapture, CaptureUpdate, ClipboardChange, ClipboardProvider,
+    FileHandler, IncomingFile, InputInjector, InputTargetUnavailable, LaunchResult,
+    LocalInputActive, ManagedWindow, PermissionManager, ScreenRecordingDenied,
+    VirtualDisplayUnavailable, WindowCapture, WindowManager,
 };
 use sra_protocol::{
     AUDIO_PCM_BYTES, App, AppId, Capability, ClipboardSync, InputEvent, VideoCodec, VideoFrame,
@@ -26,7 +26,8 @@ use tokio::sync::oneshot;
 
 // Deferred callbacks use opaque IDs, never a borrowed Vec address. Removing a
 // cancelled ticket makes a late completion harmless even after session teardown.
-type Replies = std::collections::HashMap<usize, oneshot::Sender<Result<Vec<u8>>>>;
+type Completion = Box<dyn FnOnce(Result<&[u8]>) -> bool + Send>;
+type Replies = std::collections::HashMap<usize, Completion>;
 static REPLIES: LazyLock<Mutex<Replies>> = LazyLock::new(Default::default);
 #[unsafe(no_mangle)]
 pub extern "C" fn sra_platform_request_active(token: usize) -> bool {
@@ -45,12 +46,12 @@ extern "C" fn complete(ctx: *mut c_void, bytes: *const u8, len: usize) -> i32 {
     let value = if len > 4096 * 2160 * 4 + 8 || bytes.is_null() && len != 0 {
         Err(anyhow::anyhow!("invalid platform reply"))
     } else if len == 0 {
-        Ok(Vec::new())
+        Ok(&[][..])
     } else {
         // The platform owns this buffer for the duration of this callback.
-        Ok(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec())
+        Ok(unsafe { std::slice::from_raw_parts(bytes, len) })
     };
-    if tx.send(value).is_ok() { 0 } else { -1 }
+    if tx(value) { 0 } else { -1 }
 }
 
 #[derive(Clone, Copy)]
@@ -65,14 +66,32 @@ impl NativePlatform {
     }
 
     fn begin(&self, operation: &str, input: &impl Serialize) -> PlatformReply<Vec<u8>> {
-        static NEXT: AtomicUsize = AtomicUsize::new(1);
         let data = match serde_json::to_vec(input) {
             Ok(b) => b,
             Err(e) => return Box::pin(async move { Err(e.into()) }),
         };
+        self.begin_bytes(operation, &data)
+    }
+
+    fn begin_bytes(&self, operation: &str, data: &[u8]) -> PlatformReply<Vec<u8>> {
+        self.begin_parsed(operation, data, |bytes| Ok(bytes.to_vec()))
+    }
+
+    // Consume the borrowed callback buffer synchronously. Only the owned
+    // payload crosses the oneshot, so capture headers never need a second copy.
+    fn begin_parsed<T: Send + 'static>(
+        &self,
+        operation: &str,
+        data: &[u8],
+        parse: impl FnOnce(&[u8]) -> Result<T> + Send + 'static,
+    ) -> PlatformReply<T> {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
         let ticket = Ticket(NEXT.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
-        REPLIES.lock().unwrap().insert(ticket.0, tx);
+        REPLIES.lock().unwrap().insert(
+            ticket.0,
+            Box::new(move |bytes| tx.send(bytes.and_then(parse)).is_ok()),
+        );
         let result = (self.callback.unwrap())(
             self.context as *mut c_void,
             operation.as_ptr(),
@@ -187,7 +206,7 @@ extern "C" fn reply(context: *mut c_void, bytes: *const u8, len: usize) -> i32 {
     0
 }
 
-fn parse_capture(bytes: Vec<u8>, allow_video: bool) -> Result<CaptureUpdate> {
+fn parse_capture(bytes: &[u8], allow_video: bool) -> Result<CaptureUpdate> {
     if bytes.is_empty() {
         return Ok(CaptureUpdate::Unavailable);
     }
@@ -211,6 +230,7 @@ fn parse_capture(bytes: Vec<u8>, allow_video: bool) -> Result<CaptureUpdate> {
         let width = u32::from_be_bytes(bytes[3..7].try_into().unwrap());
         let height = u32::from_be_bytes(bytes[7..11].try_into().unwrap());
         let encode_us = u32::from_be_bytes(bytes[11..15].try_into().unwrap());
+        let media_us = u64::from_be_bytes(bytes[15..23].try_into().unwrap());
         return Ok(CaptureUpdate::Encoded {
             width,
             height,
@@ -220,7 +240,7 @@ fn parse_capture(bytes: Vec<u8>, allow_video: bool) -> Result<CaptureUpdate> {
                 data: bytes[23..].to_vec(),
             },
             encode_us,
-            media_us: u64::from_be_bytes(bytes[15..23].try_into().unwrap()),
+            media_us,
         });
     }
     ensure!(bytes.len() >= 8, "invalid platform RGBA image header");
@@ -261,7 +281,7 @@ impl WindowCapture for NativePlatform {
                 "bitrate_percent": bitrate_percent,
             }),
         )?;
-        parse_capture(bytes, allow_video)
+        parse_capture(&bytes, allow_video)
     }
 
     fn begin_capture(
@@ -271,9 +291,11 @@ impl WindowCapture for NativePlatform {
         allow_video: bool,
         bitrate_percent: u8,
     ) -> Option<PlatformReply<CaptureUpdate>> {
-        let reply=self.begin("async_capture",&serde_json::json!({"window":window,"refresh":refresh,"allow_video":allow_video,"bitrate_percent":bitrate_percent}));
-        Some(Box::pin(
-            async move { parse_capture(reply.await?, allow_video) },
+        let request = serde_json::json!({"window":window,"refresh":refresh,"allow_video":allow_video,"bitrate_percent":bitrate_percent});
+        Some(self.begin_parsed(
+            "async_capture",
+            request.to_string().as_bytes(),
+            move |bytes| parse_capture(bytes, allow_video),
         ))
     }
 
@@ -399,6 +421,18 @@ impl InputInjector for NativePlatform {
             async move { translate_input_response(reply.await?) },
         ))
     }
+    fn begin_window_context(
+        &self,
+        window: u64,
+        peer: &[u8; 32],
+    ) -> PlatformReply<Option<sra_protocol::WindowContext>> {
+        let reply = self.begin(
+            "async_window_context",
+            &serde_json::json!({"window":window,"peer":hex::encode(peer)}),
+        );
+        Box::pin(async move { Ok(serde_json::from_slice(&reply.await?)?) })
+    }
+
     fn window_context(
         &self,
         window: u64,
@@ -455,13 +489,55 @@ fn translate_input_response(response: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+fn parse_clipboard(mut bytes: Vec<u8>) -> Result<ClipboardChange> {
+    if bytes.is_empty() {
+        return Ok(ClipboardChange::Unchanged);
+    }
+    ensure!(
+        (8..=1_048_584).contains(&bytes.len()),
+        "invalid clipboard response"
+    );
+    let cursor = Some(u64::from_be_bytes(bytes[..8].try_into().unwrap()));
+    bytes.drain(..8);
+    let content = (!bytes.is_empty()).then(|| ClipboardSync {
+        mime: "text/plain".into(),
+        data: bytes,
+    });
+    Ok(ClipboardChange::Updated { cursor, content })
+}
+
 impl ClipboardProvider for NativePlatform {
     fn read(&self) -> Result<Option<ClipboardSync>> {
-        self.json("read_clipboard", &())
+        match parse_clipboard(self.request_bytes("read_clipboard_utf8", &u64::MAX.to_be_bytes())?)?
+        {
+            ClipboardChange::Unchanged => Ok(None),
+            ClipboardChange::Updated { content, .. } => Ok(content),
+        }
+    }
+
+    fn begin_clipboard_read(&self, cursor: Option<u64>) -> PlatformReply<ClipboardChange> {
+        let reply = self.begin_bytes(
+            "async_read_clipboard_utf8",
+            &cursor.unwrap_or(u64::MAX).to_be_bytes(),
+        );
+        Box::pin(async move { parse_clipboard(reply.await?) })
+    }
+
+    fn begin_clipboard_write(&self, content: &ClipboardSync) -> PlatformReply<()> {
+        if content.mime != "text/plain" || content.data.len() > 1_048_576 {
+            return Box::pin(async { anyhow::bail!("invalid clipboard") });
+        }
+        let reply = self.begin_bytes("async_write_clipboard_utf8", &content.data);
+        Box::pin(async move { reply.await.map(|_| ()) })
     }
 
     fn write(&self, content: &ClipboardSync) -> Result<()> {
-        self.request("write_clipboard", content).map(|_| ())
+        ensure!(
+            content.mime == "text/plain" && content.data.len() <= 1_048_576,
+            "invalid clipboard"
+        );
+        self.request_bytes("write_clipboard_utf8", &content.data)
+            .map(|_| ())
     }
 }
 
@@ -563,6 +639,33 @@ impl PermissionManager for NativePlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_changes_distinguish_empty_unchanged_and_large_text() {
+        assert!(matches!(
+            parse_clipboard(vec![]).unwrap(),
+            ClipboardChange::Unchanged
+        ));
+        let mut bytes = 17_u64.to_be_bytes().to_vec();
+        assert!(matches!(
+            parse_clipboard(bytes.clone()).unwrap(),
+            ClipboardChange::Updated {
+                cursor: Some(17),
+                content: None
+            }
+        ));
+        bytes.resize(8 + 1_048_576, b'x');
+        let ClipboardChange::Updated {
+            content: Some(text),
+            ..
+        } = parse_clipboard(bytes.clone()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(text.data.len(), 1_048_576);
+        bytes.push(1);
+        assert!(parse_clipboard(bytes).is_err());
+    }
 
     #[test]
     fn deferred_reply_cannot_write_after_cancellation() {

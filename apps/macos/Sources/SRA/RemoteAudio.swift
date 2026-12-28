@@ -87,7 +87,7 @@ final class RemotePCMQueue: @unchecked Sendable {
     }
 }
 
-private final class AppAudioOutput: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
+final class AppAudioOutput: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
     let queue = RemotePCMQueue()
     let ready: @Sendable () -> Void
     init(ready: @escaping @Sendable () -> Void) { self.ready = ready }
@@ -136,6 +136,48 @@ private final class AppAudioOutput: NSObject, SCStreamDelegate, SCStreamOutput, 
     }
 }
 
+// A short-lived routing snapshot. The Rust session checks peer permissions
+// and exact targets again before sending any returned PCM.
+final class HostAudioReader: @unchecked Sendable {
+    private let lock = NSLock()
+    private var request: Data?
+    private var outputs: [UInt64: AppAudioOutput] = [:]
+    private var expires = ContinuousClock.now
+
+    func invalidate() {
+        lock.withLock {
+            request = nil
+            outputs.removeAll()
+        }
+    }
+
+    func authorize(_ request: Data, outputs: [UInt64: AppAudioOutput]) {
+        lock.withLock {
+            self.request = request
+            self.outputs = outputs
+            expires = .now.advanced(by: .milliseconds(200))
+        }
+    }
+
+    func read(_ request: Data) -> Data? {
+        lock.withLock {
+            guard self.request == request, .now < expires else { return nil }
+            var bytes = Data()
+            for (id, output) in outputs where !output.isFailed {
+                for (pts, block) in output.queue.takeTimed() {
+                    var instance = id.littleEndian
+                    withUnsafeBytes(of: &instance) { bytes.append(contentsOf: $0) }
+                    var mediaUs = pts.littleEndian
+                    withUnsafeBytes(of: &mediaUs) { bytes.append(contentsOf: $0) }
+                    bytes.append(block)
+                }
+                if output.queue.hasBlock { output.ready() }
+            }
+            return bytes
+        }
+    }
+}
+
 @MainActor
 final class AppAudioCapture {
     private let stream: SCStream
@@ -181,15 +223,13 @@ final class AppAudioCapture {
         Task { try? await stream.stopCapture() }
     }
 
-    func take() -> [(UInt64, Data)] {
-        guard running else { return [] }
+    func reader() -> AppAudioOutput? {
+        guard running, !cancelled else { return nil }
         if output.isFailed {
             if retryAfter == nil { retryAfter = .now.advanced(by: .seconds(3)) }
-            return []
+            return nil
         }
-        let blocks = output.queue.takeTimed()
-        if output.queue.hasBlock { output.ready() }
-        return blocks
+        return output
     }
 }
 

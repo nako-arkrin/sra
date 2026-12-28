@@ -130,6 +130,27 @@ final class RemoteProxyTests: XCTestCase {
     }
 
     @MainActor
+    func testDesktopSkipsCaretQueryAndAppNavigationDoesNotWaitForIt() throws {
+        var events: [RemoteInput] = []
+        var requests = 0
+        let canvas = RemoteCanvas(id: 9, localIME: true) { events.append($0) }
+        canvas.requestTextContext = { _ in requests += 1 }
+        canvas.displayVideoImmediately = true
+        canvas.refreshTextContext()
+        XCTAssertTrue(canvas.editableText)
+        XCTAssertEqual(requests, 0)
+        canvas.displayVideoImmediately = false
+        canvas.refreshTextContext()
+        XCTAssertEqual(requests, 1)
+        let arrow = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 123))
+        canvas.keyDown(with: arrow)
+        canvas.keyUp(with: arrow)
+        XCTAssertEqual(events.compactMap(\.event.key).map(\.pressed), [true, false])
+    }
+
+    @MainActor
     func testClickHoldsKeyDownAndUpUntilMatchingContext() throws {
         var messages: [String] = []
         var events: [RemoteInput] = []
@@ -923,12 +944,12 @@ final class RemoteProxyTests: XCTestCase {
         XCTAssertEqual(canvas.bounds, canvas.imageRect)
     }
 
-    func testClipboardPayloadEncodesByteArrayForRust() throws {
-        let payload = MacHostBackend.ClipboardPayload(mime: "text/plain", data: Array("Hi".utf8))
-        let encoded = try JSONEncoder().encode(payload)
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        XCTAssertEqual(json["mime"] as? String, "text/plain")
-        XCTAssertEqual(json["data"] as? [Int], [72, 105])
+    func testClipboardUTF8Bounds() {
+        let text = String(repeating: "中文", count: 100_000)
+        XCTAssertEqual(MacHostBackend.clipboardText(Data(text.utf8)), text)
+        XCTAssertNotNil(MacHostBackend.clipboardText(Data(repeating: 65, count: 1_048_576)))
+        XCTAssertNil(MacHostBackend.clipboardText(Data(repeating: 65, count: 1_048_577)))
+        XCTAssertNil(MacHostBackend.clipboardText(Data([0xff])))
         XCTAssertEqual(HostPolicy().wireValue(for: "peer")["clipboard"] as? Bool, true)
     }
 

@@ -231,6 +231,14 @@ pub trait InputInjector: Send + Sync {
     fn inject_for_peer(&self, event: &InputEvent, _peer: &[u8; 32]) -> Result<()> {
         self.inject(event)
     }
+    fn begin_window_context(
+        &self,
+        window: u64,
+        peer: &[u8; 32],
+    ) -> PlatformReply<Option<WindowContext>> {
+        let result = self.window_context(window, peer);
+        Box::pin(async move { result })
+    }
     fn window_context(&self, _window: u64, _peer: &[u8; 32]) -> Result<Option<WindowContext>> {
         Ok(None)
     }
@@ -241,7 +249,28 @@ pub trait VirtualDisplay: Send + Sync {
     fn destroy(&self, display: u64) -> Result<()>;
 }
 
+pub enum ClipboardChange {
+    Unchanged,
+    Updated {
+        cursor: Option<u64>,
+        content: Option<ClipboardSync>,
+    },
+}
+
 pub trait ClipboardProvider: Send + Sync {
+    fn begin_clipboard_read(&self, _cursor: Option<u64>) -> PlatformReply<ClipboardChange> {
+        let value = self.read();
+        Box::pin(async move {
+            Ok(ClipboardChange::Updated {
+                cursor: None,
+                content: value?,
+            })
+        })
+    }
+    fn begin_clipboard_write(&self, content: &ClipboardSync) -> PlatformReply<()> {
+        let result = self.write(content);
+        Box::pin(async move { result })
+    }
     fn read(&self) -> Result<Option<ClipboardSync>>;
     fn write(&self, content: &ClipboardSync) -> Result<()>;
 }
@@ -344,6 +373,7 @@ struct Memory {
     local_input: bool,
     screen_recording_denied: bool,
     input_target_unavailable: bool,
+    input_ack: Option<PlatformReply<()>>,
     video_encoder: Option<Arc<dyn HardwareEncoder>>,
     next: u64,
 }
@@ -352,6 +382,10 @@ struct Memory {
 pub struct MockPlatform(Mutex<Memory>);
 
 impl MockPlatform {
+    pub fn defer_next_input_ack(&self, reply: PlatformReply<()>) {
+        self.0.lock().unwrap().input_ack = Some(reply);
+    }
+
     pub fn set_wallpaper_preview(&self, preview: Vec<u8>) {
         self.0.lock().unwrap().wallpaper = preview;
     }
@@ -602,6 +636,15 @@ impl WindowCapture for MockPlatform {
 }
 
 impl InputInjector for MockPlatform {
+    fn begin_input(&self, event: &InputEvent, _: &[u8; 32]) -> Option<PlatformReply<()>> {
+        let ack = self.0.lock().unwrap().input_ack.take()?;
+        let result = self.inject(event);
+        Some(Box::pin(async move {
+            result?;
+            ack.await
+        }))
+    }
+
     fn inject(&self, event: &InputEvent) -> Result<()> {
         let mut state = self.0.lock().unwrap();
         if state.input_target_unavailable {

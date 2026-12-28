@@ -206,8 +206,6 @@ final class MacHostBackend {
     private var compositedChildIDs: [UInt64: Set<CGWindowID>] = [:]
     private var audioStreams: [UInt64: AppAudioCapture] = [:]
     private var audioTargetPIDs: [UInt64: Set<pid_t>] = [:]
-    private var lastClipboardChangeCount: Int?
-    private var lastClipboardEncoded: Data = Data("null".utf8)
     private let fileOpener: FileOpener?
     private var stopped = false
     private var cachedIcons: [String: Data] = [:]
@@ -274,7 +272,7 @@ final class MacHostBackend {
     private var nextDisplayRecovery: ContinuousClock.Instant?
     private var adoptedWindows: [CGWindowID: (app: InstalledApp, instance: UInt64)] = [:]
     private let windowCaptures = WindowCapturePool()
-    private let videoCodec = VideoToolboxCodec()
+    var audioReader = HostAudioReader()
     var audioReady: @Sendable () -> Void = {}
     var frameReady: @Sendable () -> Void = {}
     private var inputTarget: (pid: pid_t, windowID: CGWindowID, launchDate: Date, bounds: CGRect)?
@@ -420,11 +418,13 @@ final class MacHostBackend {
             prepareWallpaper()
             // A slow wallpaper provider must not block the session control loop.
             return wallpaperBytes ?? Data()
-        case "read_clipboard": return readClipboard()
-        case "write_clipboard":
-            writeClipboard(body)
-            return Data()
-        case "audio": return audioBlocks(body)
+        case "read_clipboard_utf8": return readClipboard(body)
+        case "write_clipboard_utf8":
+            guard let text = Self.clipboardText(body) else { return nil }
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            return pasteboard.setString(text, forType: .string) ? Data() : nil
+        case "audio": return await audioBlocks(body)
         case "remote_input_allowed":
             return Data((remoteEventSource != nil && AXIsProcessTrusted() && screenRecordingAllowed() ? "true" : "false").utf8)
         case "local_input_active":
@@ -509,7 +509,6 @@ final class MacHostBackend {
         HostLocalInput.stopMonitoring()
         stopAudio()
         windowCaptures.retain(windows: [])
-        videoCodec.resetAll()
         releaseInput()
         restoreMigratedDesktopWindows()
         desktopSession = nil
@@ -540,7 +539,7 @@ final class MacHostBackend {
 
     func setHostPeers(_ peers: Set<String>) {
         let wasEmpty = connectedPeers.isEmpty
-        if connectedPeers != peers { placements.removeAll() }
+        if connectedPeers != peers { placements.removeAll(); stopAudio() }
         connectedPeers = peers
         if !peers.isEmpty { prepareWallpaper() }
         if peers.isEmpty {
@@ -628,6 +627,7 @@ final class MacHostBackend {
     }
 
     private func stopDesktopSession() {
+        audioReader.invalidate()
         restoreMigratedDesktopWindows()
         if let ds = desktopSession {
             windowCaptures.stop(window: ds.windowID)
@@ -843,49 +843,31 @@ final class MacHostBackend {
     }
 
     func stopAudio() {
+        audioReader.invalidate()
         for stream in audioStreams.values { stream.stop() }
         audioStreams.removeAll()
         audioTargetPIDs.removeAll()
     }
 
-    struct ClipboardPayload: Codable, Equatable {
-        let mime: String
-        let data: [UInt8]
+    nonisolated static func clipboardText(_ data: Data) -> String? {
+        guard data.count <= 1_048_576 else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
-    private func readClipboard() -> Data {
+    private func readClipboard(_ cursor: Data) -> Data? {
+        guard cursor.count == 8 else { return nil }
         let pasteboard = NSPasteboard.general
-        let changeCount = pasteboard.changeCount
-        if lastClipboardChangeCount == changeCount {
-            return lastClipboardEncoded
+        var count = UInt64(pasteboard.changeCount).bigEndian
+        var result = withUnsafeBytes(of: &count) { Data($0) }
+        guard cursor != result else { return Data() }
+        if let text = pasteboard.string(forType: .string), text.utf8.count <= 1_048_576 {
+            result.append(contentsOf: text.utf8)
         }
-        lastClipboardChangeCount = changeCount
-        guard let text = pasteboard.string(forType: .string), !text.isEmpty else {
-            lastClipboardEncoded = Data("null".utf8)
-            return lastClipboardEncoded
-        }
-        let utf8 = Array(text.utf8)
-        guard utf8.count <= 1_048_576,
-              let encoded = try? JSONEncoder().encode(ClipboardPayload(mime: "text/plain", data: utf8)) else {
-            lastClipboardEncoded = Data("null".utf8)
-            return lastClipboardEncoded
-        }
-        lastClipboardEncoded = encoded
-        return encoded
+        return result
     }
 
-    private func writeClipboard(_ body: Data) {
-        guard let payload = try? JSONDecoder().decode(ClipboardPayload.self, from: body),
-              payload.mime == "text/plain", payload.data.count <= 1_048_576,
-              let text = String(bytes: payload.data, encoding: .utf8) else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        lastClipboardChangeCount = pasteboard.changeCount
-        lastClipboardEncoded = body
-    }
-
-    private func audioBlocks(_ body: Data) -> Data {
+    private func audioBlocks(_ body: Data) async -> Data {
+        audioReader.invalidate()
         struct Request: Decodable { let peer: String; let windows: [UInt64] }
         guard let request = try? JSONDecoder().decode(Request.self, from: body),
               !stopped, !request.windows.isEmpty, request.windows.count <= 8,
@@ -899,8 +881,9 @@ final class MacHostBackend {
                canLaunchDesktop(for: request.peer),
                let resolved = resolveDesktopDisplay(for: ds, in: audioDisplays) {
                 let ownPID = ProcessInfo.processInfo.processIdentifier
-                targets[ds.instance] = (pids: [ownPID], display: resolved.display, systemWide: true)
-                continue
+                // The authorized desktop already includes all other apps.
+                targets = [ds.instance: (pids: [ownPID], display: resolved.display, systemWide: true)]
+                break
             }
             guard let surface = windows[id], currentPolicy.shares(surface.app.id),
                   let owner = surface.window.owningApplication, owner.processID == surface.pid,
@@ -922,7 +905,7 @@ final class MacHostBackend {
                 audioTargetPIDs.removeValue(forKey: id)
             }
         }
-        var bytes = Data()
+        var outputs: [UInt64: AppAudioOutput] = [:]
         for (id, target) in targets {
             guard let capture = audioStreams[id] else {
                 let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -935,15 +918,12 @@ final class MacHostBackend {
                 Task { await capture.start() }
                 continue
             }
-            for (pts, block) in capture.take() {
-                var instance = id.littleEndian
-                withUnsafeBytes(of: &instance) { bytes.append(contentsOf: $0) }
-                var mediaUs = pts.littleEndian
-                withUnsafeBytes(of: &mediaUs) { bytes.append(contentsOf: $0) }
-                bytes.append(block)
-            }
+            outputs[id] = capture.reader()
         }
-        return bytes
+        let reader = audioReader
+        guard !outputs.isEmpty else { return Data() }
+        reader.authorize(body, outputs: outputs)
+        return await Task.detached { reader.read(body) ?? Data() }.value
     }
 
     /// Renders a distinct SRA-branded Remote Desktop icon (deep indigo-blue squircle with desktop frame,
@@ -1092,6 +1072,7 @@ final class MacHostBackend {
                 captureDisplayIDs.removeValue(forKey: previous.windowID)
                 captureExcludedIDs.removeValue(forKey: previous.windowID)
                 displayFilters.removeValue(forKey: previous.windowID)
+                audioReader.invalidate()
                 audioStreams.removeValue(forKey: previous.instance)?.stop()
                 audioTargetPIDs.removeValue(forKey: previous.instance)
             }
@@ -1877,10 +1858,9 @@ final class MacHostBackend {
         let size = WindowCaptureSize(filter: filter, fallbackFrame: liveFrame, sourceRect: sourceRect,
                                      opaque: !isCustomPopover, useVideo: useZeroCopyVideo,
                                      stripOpaqueCorners: isNativeMenuPopover)
-        let codec = self.videoCodec
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh,
                                                bitratePercent: request.bitratePercent, makeSource: {
-            ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useZeroCopyVideo ? codec : nil,
+            ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useZeroCopyVideo ? VideoToolboxCodec() : nil,
                                      frameReady: self.frameReady)
         }, screenshot: {
             do {
@@ -1948,10 +1928,9 @@ final class MacHostBackend {
         let size = WindowCaptureSize(filter: filter, fallbackFrame: display.frame, sourceRect: nil,
                                      opaque: true, useVideo: useVideo, stripOpaqueCorners: false,
                                      includeChildWindows: true, desktop: true)
-        let codec = self.videoCodec
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh,
                                                bitratePercent: request.bitratePercent, makeSource: {
-            ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useVideo ? codec : nil,
+            ScreenCaptureFrameSource(filter: filter, window: id, videoCodec: useVideo ? VideoToolboxCodec() : nil,
                                      frameReady: self.frameReady)
         }, screenshot: {
             do {

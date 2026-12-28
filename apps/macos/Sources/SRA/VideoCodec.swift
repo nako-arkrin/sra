@@ -49,12 +49,39 @@ final class VideoToolboxCodec: @unchecked Sendable {
         return status == noErr
     }
 
+    struct CaptureTiming {
+        private var previous: Int64?
+        private var interval: Double = 1_000_000 / 60
+        private var lastRateChange: Int64 = 0
+        private var expectedFPS = 60
+
+        mutating func advance(_ mediaUs: UInt64) -> (pts: CMTime, duration: CMTime, rate: Int?) {
+            let raw = Int64(clamping: mediaUs)
+            let pts = max(raw, (previous ?? -1) + 1)
+            let delta = previous.map { pts - $0 } ?? 0
+            previous = pts
+            // Ignore repeats, forced refreshes and long idle gaps for rate estimation.
+            if (4_000...100_000).contains(delta) {
+                interval += (Double(delta) - interval) * 0.15
+            }
+            let rate = min(120, max(10, Int((1_000_000 / interval).rounded())))
+            let update = pts - lastRateChange >= 500_000 && abs(rate - expectedFPS) >= 3
+            if update {
+                lastRateChange = pts
+                expectedFPS = rate
+            }
+            return (CMTime(value: pts, timescale: 1_000_000),
+                    CMTime(value: (4_000...100_000).contains(delta) ? delta : Int64(interval), timescale: 1_000_000),
+                    update ? rate : nil)
+        }
+    }
+
     private final class EncoderState {
         let session: VTCompressionSession
         let width: Int
         let height: Int
         let codec: UInt8
-        var frameIndex: Int64 = 0
+        var timing = CaptureTiming()
         var lastRequestedBitrate: Int?
 
         init(session: VTCompressionSession, width: Int, height: Int, codec: UInt8) {
@@ -226,9 +253,10 @@ final class VideoToolboxCodec: @unchecked Sendable {
             return nil
         }
 
-        let pts = CMTime(value: state.frameIndex, timescale: 30)
-        let duration = CMTime(value: 1, timescale: 30)
-        state.frameIndex += 1
+        let (pts, duration, rate) = state.timing.advance(DispatchTime.now().uptimeNanoseconds / 1_000)
+        if let rate {
+            VTSessionSetProperty(state.session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: rate))
+        }
 
         let properties: CFDictionary? = forceKeyframe
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)
@@ -331,6 +359,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
         width: Int,
         height: Int,
         forceKeyframe: Bool,
+        mediaUs: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000,
         preferHEVC: Bool = true,
         bitratePercent: Int = 100,
         desktop: Bool = false
@@ -357,9 +386,10 @@ final class VideoToolboxCodec: @unchecked Sendable {
 
         Self.applyBitrate(to: state, percent: bitratePercent, desktop: desktop)
         let start = CFAbsoluteTimeGetCurrent()
-        let pts = CMTime(value: state.frameIndex, timescale: 60)
-        let duration = CMTime(value: 1, timescale: 60)
-        state.frameIndex += 1
+        let (pts, duration, rate) = state.timing.advance(mediaUs)
+        if let rate {
+            VTSessionSetProperty(state.session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: rate))
+        }
 
         let properties: CFDictionary? = needKeyframe
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)
@@ -672,14 +702,14 @@ final class VideoToolboxCodec: @unchecked Sendable {
                 }
                 if let start = naluStart, i > start {
                     guard nalus.count < maxNALUCount else { return nil }
-                    nalus.append(Data(bytes[start..<i]))
+                    nalus.append(data[(data.startIndex + start)..<(data.startIndex + i)])
                 }
                 i += startCodeLen
                 naluStart = i
             }
             if let start = naluStart, count > start {
                 guard nalus.count < maxNALUCount else { return nil }
-                nalus.append(Data(bytes[start..<count]))
+                nalus.append(data[(data.startIndex + start)..<data.endIndex])
             }
             return nalus
         }
@@ -690,14 +720,14 @@ final class VideoToolboxCodec: @unchecked Sendable {
         var slices: [Data] = []
         for nalu in nalus where !nalu.isEmpty {
             if codec == codecH264 {
-                let naluType = nalu[0] & 0x1f
+                let naluType = nalu[nalu.startIndex] & 0x1f
                 if naluType == 7 || naluType == 8 {
                     params.append(nalu)
                 } else {
                     slices.append(nalu)
                 }
             } else {
-                let naluType = (nalu[0] >> 1) & 0x3f
+                let naluType = (nalu[nalu.startIndex] >> 1) & 0x3f
                 if naluType == 32 || naluType == 33 || naluType == 34 {
                     params.append(nalu)
                 } else {
@@ -762,7 +792,10 @@ final class VideoToolboxCodec: @unchecked Sendable {
             guard codec == codecH264 || codec == codecHEVC, let nalus = parseAnnexB(data) else { return nil }
             let (parameters, slices) = partitionNALUs(nalus, codec: codec)
             guard let block = makeBlock(slices) else { return nil }
-            self.parameters = parameters
+            // Retain only the small decoder parameters beyond this frame.
+            self.parameters = parameters.map { parameter in
+                parameter.withUnsafeBytes { Data($0) }
+            }
             self.block = block
         }
     }

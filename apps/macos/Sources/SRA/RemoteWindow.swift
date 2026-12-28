@@ -1712,6 +1712,14 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     private func route(_ event: NSEvent, as route: KeyRoute) {
         guard acceptsRemoteInteraction, !observeOnly else { return }
         if let request = pendingTextContext {
+            // Do not let shortcuts or navigation wait for a caret query.
+            // Once a text key is held, preserve the entire sequence.
+            if heldKeys.isEmpty && (event.modifierFlags.contains(.command)
+                || event.modifierFlags.contains(.control) || forwardedKeys.contains(event.keyCode)
+                || (!hasMarkedText() && Self.nonTextKeys.contains(event.keyCode))) {
+                dispatchKey(event, as: route)
+                return
+            }
             if heldKeys.count < 64 {
                 heldKeys.append((event, route))
                 return
@@ -1734,11 +1742,17 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     }
 
     func refreshTextContext() {
-        guard localIME, !inputPaused, acceptsRemoteInteraction, let requestTextContext else { return }
+        guard localIME, !inputPaused, acceptsRemoteInteraction else { return }
+        if displayVideoImmediately {
+            // Desktop sessions always advertise an editable context.
+            editableText = true
+            return
+        }
+        guard let requestTextContext else { return }
         let request = UUID().uuidString
         pendingTextContext = request
         requestTextContext(request)
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(65)) { [weak self] in
             self?.finishTextContext(request)
         }
     }
@@ -1761,11 +1775,12 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
         for (event, route) in events { dispatchKey(event, as: route) }
     }
 
+    private static let nonTextKeys = [UInt16(36), 48, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126]
+
     private func routeKeyDown(_ event: NSEvent) {
         let flags = event.modifierFlags
-        let nonText = [UInt16(36), 48, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126]
         if !localIME || !editableText || inputPaused || flags.contains(.command) || flags.contains(.control)
-            || forwardedKeys.contains(event.keyCode) || (!hasMarkedText() && nonText.contains(event.keyCode)) {
+            || forwardedKeys.contains(event.keyCode) || (!hasMarkedText() && Self.nonTextKeys.contains(event.keyCode)) {
             forwardKeyDown(event)
         } else {
             interpretedEvent = event

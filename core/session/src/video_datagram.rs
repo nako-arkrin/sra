@@ -167,9 +167,7 @@ pub(crate) async fn send(
     let l = packets.layout;
     let start = tokio::time::Instant::now();
     let mut paced = Duration::ZERO;
-    // Shorten the FIFO ahead of Opus while sound is actually flowing.
     // Yield between half-batches without introducing another pacing timer.
-    let queue_limit = if audio_active { 8 } else { 16 };
     for i in 0..l.total() {
         if audio_active && i % 4 == 2 {
             tokio::task::yield_now().await;
@@ -177,17 +175,15 @@ pub(crate) async fn send(
         if i > 0 && i % 4 == 0 {
             let before = tokio::time::Instant::now();
             let at = start + span * i as u32 / l.total() as u32;
-            if at > before {
+            if at > before + Duration::from_millis(1) {
                 tokio::time::sleep_until(at).await;
                 paced += before.elapsed();
             } else {
                 tokio::task::yield_now().await;
             }
         }
+        // Quinn wakes this task as soon as the bounded FIFO has room.
         // The writer enforces one deadline across all waits.
-        while conn.datagram_send_buffer_space() < 64 * 1024 - queue_limit * SIZE {
-            tokio::time::sleep(Duration::from_micros(200)).await;
-        }
         conn.send_datagram_wait(packets.packet(i).into())
             .await
             .ok()?;

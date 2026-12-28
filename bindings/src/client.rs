@@ -104,7 +104,58 @@ pub(crate) enum Command {
     Disconnect,
 }
 
+// Keep ordered input and its focus barriers independent of feedback/files.
+// Only adjacent absolute moves are replaceable, never a button edge or key.
+#[derive(Default)]
+struct InputQueue {
+    queue: Mutex<std::collections::VecDeque<Command>>,
+    ready: tokio::sync::Notify,
+}
+
+impl InputQueue {
+    fn push(&self, command: Command) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if let (Some(Command::Input { event: last }), Command::Input { event: next }) =
+            (queue.back_mut(), &command)
+            && last.window == next.window
+            && last.modifiers == next.modifiers
+            && let (
+                Some(sra_protocol::input_event::Event::Pointer(a)),
+                Some(sra_protocol::input_event::Event::Pointer(b)),
+            ) = (&last.event, &next.event)
+            && a.click_count.is_none()
+            && b.click_count.is_none()
+            && a.buttons == b.buttons
+        {
+            *last = next.clone();
+            return true;
+        }
+        if queue.len() >= 128 {
+            return false;
+        }
+        queue.push_back(command);
+        self.ready.notify_one();
+        true
+    }
+
+    async fn receive(&self, control: &mut mpsc::Receiver<Command>) -> Option<Command> {
+        loop {
+            tokio::select! {
+                value = control.recv() => return value,
+                _ = self.ready.notified() => {
+                    let mut queue = self.queue.lock().unwrap();
+                    if let Some(value) = queue.pop_front() {
+                        if !queue.is_empty() { self.ready.notify_one(); }
+                        return Some(value);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct Commands {
+    input: Arc<InputQueue>,
     tx: mpsc::Sender<Command>,
     disconnect: watch::Sender<bool>,
     connected: Arc<Mutex<bool>>,
@@ -113,6 +164,7 @@ pub(crate) struct Commands {
 }
 
 pub(crate) struct CommandReceiver {
+    input: Arc<InputQueue>,
     rx: mpsc::Receiver<Command>,
     disconnect: watch::Receiver<bool>,
     connected: Arc<Mutex<bool>>,
@@ -122,11 +174,13 @@ pub(crate) struct CommandReceiver {
 impl Commands {
     pub fn new(host: DeviceId, tailscale: Option<SocketAddrV4>) -> (Self, CommandReceiver) {
         let (tx, rx) = mpsc::channel(64);
+        let input = Arc::new(InputQueue::default());
         let (disconnect, stop) = watch::channel(false);
         let (tailscale, endpoints) = watch::channel(tailscale);
         let connected = Arc::new(Mutex::new(false));
         (
             Self {
+                input: input.clone(),
                 tx,
                 disconnect,
                 connected: connected.clone(),
@@ -134,6 +188,7 @@ impl Commands {
                 host,
             },
             CommandReceiver {
+                input,
                 rx,
                 disconnect: stop,
                 connected,
@@ -161,7 +216,14 @@ impl Commands {
             self.disconnect.send(true).is_ok()
         } else {
             let connected = self.connected.lock().unwrap();
-            *connected && !*self.disconnect.borrow() && self.tx.try_send(command).is_ok()
+            *connected
+                && !*self.disconnect.borrow()
+                && match command {
+                    Command::Input { .. }
+                    | Command::Focus { .. }
+                    | Command::WindowContext { .. } => self.input.push(command),
+                    _ => self.tx.try_send(command).is_ok(),
+                }
         }
     }
 }
@@ -171,6 +233,7 @@ impl CommandReceiver {
         let mut connected = self.connected.lock().unwrap();
         *connected = ready;
         if !ready {
+            self.input.queue.lock().unwrap().clear();
             while self.rx.try_recv().is_ok() {}
         }
     }
@@ -512,6 +575,7 @@ impl Node {
             }
         };
 
+        let clipboard_out = sra_session::ClipboardOutbox::default();
         let main_loop = async {
             loop {
                 if commands.disconnect.has_changed().unwrap_or(true) {
@@ -596,7 +660,10 @@ impl Node {
                                     }
                                 }
                             }
-                            Body::ClipboardPermission(permission) => clipboard_allowed = permission.allowed,
+                            Body::ClipboardPermission(permission) => {
+                                clipboard_allowed = permission.allowed;
+                                if !clipboard_allowed { clipboard_out.replace(None); }
+                            }
                             Body::FilePermission(permission) => files_allowed = permission.allowed,
                             _ => {}
                         }
@@ -640,11 +707,12 @@ impl Node {
                     }
                     event = clipboard.rx.receive() => {
                         let Body::ClipboardSync(content) = event? else { anyhow::bail!("unexpected clipboard message"); };
-                        if clipboard_allowed && content.mime == "text/plain" && content.data.len() <= 1024 * 1024 {
-                            self.callbacks.event("clipboard", json!(String::from_utf8(content.data)?));
+                        if clipboard_allowed && content.mime == "text/plain" && content.data.len() <= 1024 * 1024
+                            && let Ok(text) = String::from_utf8(content.data) {
+                            self.callbacks.event("clipboard", Value::String(text));
                         }
                     }
-                    command = commands.rx.recv() => {
+                    command = commands.input.receive(&mut commands.rx) => {
                         let Some(command) = command else { return Ok(()); };
                         let control = &mut control.tx;
                         match command {
@@ -720,7 +788,7 @@ impl Node {
                                 if !clipboard_allowed {
                                     self.callbacks.error("clipboard sharing is off");
                                 } else if text.len() <= 1024 * 1024 {
-                                    clipboard.tx.send(Body::ClipboardSync(ClipboardSync { mime: "text/plain".into(), data: text.into_bytes() })).await?;
+                                    clipboard_out.replace(Some(ClipboardSync { mime: "text/plain".into(), data: text.into_bytes() }));
                                 } else {
                                     self.callbacks.error("clipboard text exceeds limit");
                                 }
@@ -772,6 +840,7 @@ impl Node {
         };
         let result = tokio::select! {
             result = main_loop => result,
+            result = clipboard_out.forward(&mut clipboard.tx) => result,
             _ = upload_loop => Ok(()),
             _ = workers.join_next(), if !workers.is_empty() => Err(anyhow::anyhow!("media receiver closed")),
         };
@@ -1052,6 +1121,37 @@ mod tests {
         assert_eq!(report.window.unwrap().value, 7);
         assert_eq!(report.queue_p90_us, 8031);
     }
+    #[test]
+    fn input_survives_full_control_queue_and_keeps_click_edges() {
+        let (commands, mut worker) = Commands::new([0; 32], None);
+        worker.set_connected(true);
+        for _ in 0..64 {
+            assert!(commands.submit(Command::ListApps));
+        }
+        let pointer = |x, buttons, click_count| Command::Input {
+            event: InputEvent {
+                event: Some(sra_protocol::input_event::Event::Pointer(
+                    sra_protocol::Pointer {
+                        x,
+                        y: 0.5,
+                        buttons,
+                        click_count,
+                    },
+                )),
+                ..Default::default()
+            },
+        };
+        for _ in 0..300 {
+            assert!(commands.submit(pointer(0.2, 0, None)));
+        }
+        assert!(commands.submit(pointer(0.3, 1, Some(1))));
+        assert!(commands.submit(pointer(0.4, 1, None)));
+        assert!(commands.submit(pointer(0.5, 0, Some(1))));
+        assert_eq!(worker.input.queue.lock().unwrap().len(), 4);
+        worker.set_connected(false);
+        assert!(worker.input.queue.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn setup_rejects_application_commands_but_accepts_disconnect() {
         let (commands, mut worker) = Commands::new([0; 32], None);

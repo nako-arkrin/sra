@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use sra_graphics::{Encoder, VideoEncoder};
 use sra_input::InputState;
-use sra_platform_api::{CaptureUpdate, FileAction, HostPlatform, ManagedWindow};
+use sra_platform_api::{
+    CaptureUpdate, ClipboardChange, FileAction, HostPlatform, ManagedWindow, PlatformReply,
+};
 use sra_protocol::{
     AppId, AppInstanceId, AppList, AppStateChanged, Body, Capability, ClipboardPermission,
     ClipboardSync, Compression, FilePermission, FileTransfer, FileTransferAction,
@@ -78,7 +80,7 @@ const MAX_PENDING_HANDSHAKES: usize = 8;
 const MAX_PENDING_APPROVALS: usize = 2;
 const MAX_SUSPENDED_SESSIONS: usize = 16;
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
-const IDLE_CAPTURE_INTERVAL: Duration = Duration::from_millis(80);
+const IDLE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct CaptureCadence {
@@ -348,7 +350,7 @@ impl Host {
         } else {
             Compression::None
         };
-        let (frames, mut frame_queue) = mpsc::channel::<PendingFrame>(1);
+        let (frames, mut frame_queue) = mpsc::channel::<PendingFrame>(2);
         let mut graphics_tx = channels.graphics.tx;
         let feedback = Arc::new(Mutex::new(VideoFeedback::default()));
         let sender_feedback = feedback.clone();
@@ -498,10 +500,11 @@ impl Host {
             windows: BTreeMap::new(),
             encoders: BTreeMap::new(),
             capture_cursor: None,
-            capture_job: None,
+            capture_jobs: Vec::new(),
+            pending_input: None,
             window_scan: None,
             scan_live: Arc::new(Mutex::new(true)),
-            capture_live: Arc::new(Mutex::new(true)),
+            capture_live: Arc::new(std::sync::RwLock::new(true)),
             retired_video: BTreeSet::new(),
             capture_refresh: BTreeSet::new(),
             stale: BTreeMap::new(),
@@ -514,6 +517,7 @@ impl Host {
             active_input_windows: BTreeSet::new(),
             suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
+            clipboard_cursor: None,
             clipboard_enabled: false,
             files_enabled: false,
             file_staging: FileStaging::new(&id),
@@ -527,6 +531,7 @@ impl Host {
             clipboard_cap: caps(Capability::Clipboard),
             window_context_cap: caps(Capability::WindowContext),
             window_resize_cap: caps(Capability::WindowResizeSync),
+            pending_context: None,
             last_window_context: None,
             window_context_refresh_budget: (Instant::now(), 0),
             audio_live: Arc::new(Mutex::new(true)),
@@ -729,10 +734,14 @@ struct Runtime<'a> {
     windows: BTreeMap<u64, ManagedWindow>,
     encoders: BTreeMap<u64, Encoder>,
     capture_cursor: Option<u64>,
-    capture_job: Option<CaptureJob>,
+    capture_jobs: Vec<CaptureJob>,
+    pending_input: Option<(
+        sra_protocol::InputEvent,
+        sra_platform_api::PlatformReply<()>,
+    )>,
     window_scan: Option<WindowScan>,
     scan_live: Arc<Mutex<bool>>,
-    capture_live: Arc<Mutex<bool>>,
+    capture_live: Arc<std::sync::RwLock<bool>>,
     retired_video: BTreeSet<u64>,
     capture_refresh: BTreeSet<u64>,
     // A scan can temporarily omit a window without closing it on the host.
@@ -745,6 +754,7 @@ struct Runtime<'a> {
     active_input_windows: BTreeSet<u64>,
     suppressed_keys: BTreeSet<u32>,
     last_clipboard: Option<ClipboardSync>,
+    clipboard_cursor: Option<u64>,
     clipboard_enabled: bool,
     files_enabled: bool,
     file_staging: FileStaging,
@@ -757,6 +767,7 @@ struct Runtime<'a> {
     clipboard_cap: bool,
     window_context_cap: bool,
     window_resize_cap: bool,
+    pending_context: Option<ContextRequest>,
     last_window_context: Option<Instant>,
     window_context_refresh_budget: (Instant, u8),
     audio_live: Arc<Mutex<bool>>,
@@ -946,6 +957,28 @@ async fn input_allowed(platform: &dyn HostPlatform) -> bool {
     }
 }
 
+// Each job owns its window encoder and one reserved sender slot. Poll both
+// handles without detaching either when a different select branch wins.
+async fn next_capture_done(
+    jobs: &mut [CaptureJob],
+) -> (usize, Result<Option<Captured>, tokio::task::JoinError>) {
+    std::future::poll_fn(|cx| {
+        for (index, job) in jobs.iter_mut().enumerate() {
+            if let std::task::Poll::Ready(result) = std::pin::Pin::new(&mut job.task).poll(cx) {
+                return std::task::Poll::Ready((index, result));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+struct ContextRequest {
+    window: u64,
+    request_id: Option<String>,
+    reply: PlatformReply<Option<sra_protocol::WindowContext>>,
+}
+
 struct CaptureJob {
     window: u64,
     disposition: CaptureDisposition,
@@ -961,12 +994,21 @@ enum CaptureDisposition {
 
 impl Drop for Runtime<'_> {
     fn drop(&mut self) {
-        if let Some(job) = &self.capture_job {
+        for job in &self.capture_jobs {
             job.task.abort();
         }
         *self.audio_live.lock().unwrap_or_else(|e| e.into_inner()) = false;
         if self.audio_enabled {
             let _ = self.host.platform.audio_blocks(&self.peer, &[]);
+        }
+        // Swift queues reset behind the submitted event even if the session
+        // closes before its reply. Include a potential down in that reset.
+        if let Some((event, _)) = self.pending_input.take() {
+            if matches!(&event.event, Some(input_event::Event::Key(k)) if k.pressed)
+                || matches!(&event.event, Some(input_event::Event::Pointer(p)) if p.buttons != 0)
+            {
+                self.record_input(&event);
+            }
         }
         self.release_input();
         // Keep the native platform context alive through the last in-flight scan.
@@ -974,18 +1016,18 @@ impl Drop for Runtime<'_> {
         // Stop queued work and let any running platform callback return before resetting codecs.
         *self
             .capture_live
-            .lock()
+            .write()
             .unwrap_or_else(|err| err.into_inner()) = false;
         for window in self
             .encoders
             .keys()
             .copied()
-            .chain(self.capture_job.as_ref().map(|job| job.window))
+            .chain(self.capture_jobs.iter().map(|job| job.window))
         {
             self.host.platform.stop_capture(window);
         }
         if let Some(video) = &self.video_encoder {
-            let running = self.capture_job.iter().map(|job| job.window);
+            let running = self.capture_jobs.iter().map(|job| job.window);
             for window in self
                 .encoders
                 .keys()
@@ -1000,6 +1042,19 @@ impl Drop for Runtime<'_> {
 }
 
 impl Runtime<'_> {
+    fn input_permission(&self) -> sra_platform_api::PlatformReply<bool> {
+        if !self.input_cap {
+            return Box::pin(async { Ok(false) });
+        }
+        self.host
+            .platform
+            .begin_input_permission()
+            .unwrap_or_else(|| {
+                let allowed = self.host.platform.remote_input_allowed();
+                Box::pin(async move { Ok(allowed) })
+            })
+    }
+
     fn policy(&self) -> Result<PeerPolicy> {
         ensure!(
             self.host.trust.knows_for(&self.peer, Direction::Inbound),
@@ -1016,6 +1071,11 @@ impl Runtime<'_> {
         clipboard: &mut sra_transport::Stream,
         file: &mut sra_transport::Stream,
     ) -> Result<()> {
+        let clipboard_out = crate::ClipboardOutbox::default();
+        let clipboard_writer = clipboard_out.forward(&mut clipboard.tx);
+        tokio::pin!(clipboard_writer);
+        let mut clipboard_read: Option<PlatformReply<ClipboardChange>> = None;
+        let mut clipboard_write: Option<(ClipboardSync, PlatformReply<()>)> = None;
         let mut maintenance = Instant::now();
         let mut active_until = maintenance + Duration::from_secs(1);
         let mut audio_setting = self.host.audio_allowed.subscribe();
@@ -1050,6 +1110,12 @@ impl Runtime<'_> {
         let mut input_during_capture = false;
         let frames = self.frames.clone();
         let mut last_input_rejection = None;
+        // One input at a time preserves press/release and context barriers.
+        // Maintenance can request the same permission check without a payload.
+        let mut checking: Option<(
+            Option<sra_protocol::InputEvent>,
+            sra_platform_api::PlatformReply<bool>,
+        )> = None;
         let refresh_ready = self.feedback.lock().unwrap().refresh_ready.clone();
         loop {
             tokio::select! {
@@ -1069,13 +1135,13 @@ impl Runtime<'_> {
                         capturing_audio = false;
                     }
                 }
-                message = input.rx.receive() => {
-                    let policy = self.policy()?;
+                message = input.rx.receive(), if checking.is_none() && self.pending_input.is_none() => {
+                    self.policy()?;
                     let event = match message? {
                         Body::InputEvent(event) => event,
                         Body::WindowContextRefresh(refresh) => {
                             if refresh.request_id.len() == 36 {
-                                self.send_window_context(refresh.window, Some(refresh.request_id), &mut control.tx).await?;
+                                self.request_window_context(refresh.window, Some(refresh.request_id))?;
                             }
                             continue;
                         }
@@ -1089,8 +1155,22 @@ impl Runtime<'_> {
                     {
                         continue;
                     }
-                    let allowed = self.input_cap && input_allowed(self.host.platform.as_ref()).await;
+                    checking = Some((Some(event),self.input_permission()));
+                }
+                result = async { checking.as_mut().unwrap().1.as_mut().await }, if checking.is_some() => {
+                    let (event,_) = checking.take().unwrap();
+                    let policy = self.policy()?;
+                    let allowed = self.input_cap && result.unwrap_or(false);
                     let local = allowed && self.host.platform.local_input_active();
+                    let Some(event) = event else {
+                        if local { self.interrupt_for_local_input(); }
+                        else if !allowed { self.release_input(); }
+                        self.set_local_input_pause(local, &policy, &mut control.tx).await?;
+                        continue;
+                    };
+                    if event.requires_window_context() && !event.window.is_some_and(|id| self.active_input_windows.contains(&id.value)) {
+                        continue;
+                    }
                     self.set_local_input_pause(local, &policy, &mut control.tx).await?;
                     if local {
                         self.drop_paused_input(&event);
@@ -1113,39 +1193,11 @@ impl Runtime<'_> {
                     if allowed
                         && event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|window| self.visible(window, &policy)) && !self.paused.contains(&id.value))
                     {
-                        let injection=match self.host.platform.begin_input(&event,&self.peer){
-                            Some(reply)=>reply.await,
-                            None=>self.host.platform.inject_for_peer(&event,&self.peer)
-                        };
-                        match injection {
-                            Ok(()) => {
-                                self.record_input(&event);
-                                active_until=Instant::now()+Duration::from_secs(1);
-                                if !matches!(&event.event, Some(input_event::Event::Pointer(p)) if p.buttons == 0) {
-                                    self.feedback.lock().unwrap().control(event.window.unwrap().value).input(Instant::now());
-                                }
-                                next_capture = next_capture.min((Instant::now() + INPUT_REPAINT_DELAY).max(earliest_capture));
-                                input_during_capture |= self.capture_job.is_some();
-                            }
-                            Err(error) if error.is::<sra_platform_api::LocalInputActive>() => {
-                                self.set_local_input_pause(true, &policy, &mut control.tx).await?;
-                                self.drop_paused_input(&event);
-                            }
-                            Err(error) if error.is::<sra_platform_api::InputTargetUnavailable>() => {
-                                self.release_input();
-                                if let Some(input_event::Event::Pointer(pointer)) = &event.event {
-                                    self.interrupted_buttons = pointer.buttons;
-                                }
-                                let now = Instant::now();
-                                if last_input_rejection.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2)) {
-                                    let reason = error.downcast_ref::<sra_platform_api::InputTargetUnavailable>().and_then(|error| error.0);
-                                    let message = reason.map(|reason| format!("input_target_unavailable:{reason}"));
-                                    reject(&mut control.tx, message.as_deref().unwrap_or("input_target_unavailable")).await?;
-                                    last_input_rejection = Some(now);
-                                }
-                            }
-                            Err(error) => return Err(error),
-                        }
+                        let reply = self.host.platform.begin_input(&event,&self.peer).unwrap_or_else(|| {
+                            let result = self.host.platform.inject_for_peer(&event,&self.peer);
+                            Box::pin(async move {result})
+                        });
+                        self.pending_input=Some((event,reply));
                     } else if allowed && let Some(window) = event.window {
                         // A final event for an already dismissed popup can arrive
                         // after the next window's mouse-down.
@@ -1154,13 +1206,85 @@ impl Runtime<'_> {
                         self.release_input();
                     }
                 }
-                message = clipboard.rx.receive() => {
+                injection = async { self.pending_input.as_mut().unwrap().1.as_mut().await }, if self.pending_input.is_some() => {
+                    let policy = self.policy()?;
+                    let (event,_) = self.pending_input.take().unwrap();
+                    match injection {
+                        Ok(()) => {
+                            self.record_input(&event);
+                            if self.local_input_paused || !event.window.is_some_and(|id| self.windows.get(&id.value).is_some_and(|w| self.visible(w,&policy)) && !self.paused.contains(&id.value)) {
+                                self.release_input();
+                                continue;
+                            }
+                            active_until=Instant::now()+Duration::from_secs(1);
+                            if !matches!(&event.event, Some(input_event::Event::Pointer(p)) if p.buttons == 0) {
+                                self.feedback.lock().unwrap().control(event.window.unwrap().value).input(Instant::now());
+                            }
+                            next_capture = next_capture.min((Instant::now() + INPUT_REPAINT_DELAY).max(earliest_capture));
+                            input_during_capture |= !self.capture_jobs.is_empty();
+                        }
+                        Err(error) if error.is::<sra_platform_api::LocalInputActive>() => {
+                            self.set_local_input_pause(true, &policy, &mut control.tx).await?;
+                            self.drop_paused_input(&event);
+                        }
+                        Err(error) if error.is::<sra_platform_api::InputTargetUnavailable>() => {
+                            self.release_input();
+                            if let Some(input_event::Event::Pointer(pointer)) = &event.event {
+                                self.interrupted_buttons = pointer.buttons;
+                            }
+                            let now = Instant::now();
+                            if last_input_rejection.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2)) {
+                                let reason = error.downcast_ref::<sra_platform_api::InputTargetUnavailable>().and_then(|error| error.0);
+                                let message = reason.map(|reason| format!("input_target_unavailable:{reason}"));
+                                reject(&mut control.tx, message.as_deref().unwrap_or("input_target_unavailable")).await?;
+                                last_input_rejection = Some(now);
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                result = async { self.pending_context.as_mut().unwrap().reply.as_mut().await }, if self.pending_context.is_some() => {
+                    let ContextRequest {window,request_id,..} = self.pending_context.take().unwrap();
+                    let policy = self.policy()?;
+                    if let Ok(Some(mut context)) = result
+                        && self.active_input_windows.contains(&window)
+                        && self.windows.get(&window).is_some_and(|entry| self.visible(entry, &policy))
+                    {
+                        context.window = Some(WindowId { value: window });
+                        context.request_id = request_id;
+                        control.tx.send(Body::WindowContext(context)).await?;
+                    }
+                }
+                result = &mut clipboard_writer => return result,
+                message = clipboard.rx.receive(), if clipboard_write.is_none() => {
                     let policy = self.policy()?;
                     let Body::ClipboardSync(value) = message? else { anyhow::bail!("not a clipboard message"); };
-                    if self.clipboard_cap && policy.clipboard {
-                        valid_clipboard(&value)?;
-                        self.host.platform.write(&value)?;
+                    if self.clipboard_cap && policy.clipboard && valid_clipboard(&value).is_ok() {
+                        clipboard_read = None;
+                        clipboard_out.replace(None);
+                        let reply = self.host.platform.begin_clipboard_write(&value);
+                        clipboard_write = Some((value,reply));
+                    }
+                }
+                result = async {clipboard_write.as_mut().unwrap().1.as_mut().await}, if clipboard_write.is_some() => {
+                    let (value,_) = clipboard_write.take().unwrap();
+                    if result.is_ok() {
                         self.last_clipboard = Some(value);
+                    } else {
+                        reject(&mut control.tx, "clipboard_unavailable").await?;
+                    }
+                }
+                result = async {clipboard_read.as_mut().unwrap().as_mut().await}, if clipboard_read.is_some() => {
+                    clipboard_read = None;
+                    if let Ok(ClipboardChange::Updated {cursor,content}) = result
+                        && self.clipboard_enabled && self.policy()?.clipboard {
+                        self.clipboard_cursor = cursor;
+                        if content != self.last_clipboard {
+                            if let Some(value) = &content && valid_clipboard(value).is_ok() {
+                                clipboard_out.replace(Some(value.clone()));
+                            }
+                            self.last_clipboard = content;
+                        }
                     }
                 }
                 _ = audio_setting.changed() => {
@@ -1208,13 +1332,13 @@ impl Runtime<'_> {
                     self.handle_file_chunk(chunk, &policy, &mut control.tx).await?;
                 }
                 _ = self.host.frame_ready.notified(),
-                    if self.capture_job.is_none() && capture_order.is_empty() && self.has_capturable_window() =>
+                    if self.capture_jobs.is_empty() && capture_order.is_empty() && self.has_capturable_window() =>
                 {
                     cadence.notified = true;
                     next_capture = next_capture.min(round_started + READY_COALESCE_INTERVAL).max(frame_limit);
                 }
                 _ = tokio::time::sleep_until(next_capture.into()),
-                    if self.capture_job.is_none() && capture_order.is_empty() && self.has_capturable_window() =>
+                    if self.capture_jobs.is_empty() && capture_order.is_empty() && self.has_capturable_window() =>
                 {
                     round_started = Instant::now();
                     capture_order = self.capture_order().into();
@@ -1229,7 +1353,7 @@ impl Runtime<'_> {
                     }
                     waiting_for_slot = (frames.capacity() == 0).then(Instant::now);
                 }
-                slot = frames.clone().reserve_owned(), if self.capture_job.is_none() && !capture_order.is_empty() => {
+                slot = frames.clone().reserve_owned(), if self.capture_jobs.len() < 2 && !capture_order.is_empty() => {
                     let slot = slot.context("graphics sender closed")?;
                     while let Some(window) = capture_order.pop_front() {
                         if self.can_capture(window) {
@@ -1243,9 +1367,9 @@ impl Runtime<'_> {
                         }
                     }
                 }
-                captured = async { (&mut self.capture_job.as_mut().unwrap().task).await }, if self.capture_job.is_some() => {
+                (index, captured) = next_capture_done(&mut self.capture_jobs), if !self.capture_jobs.is_empty() => {
+                    let job = self.capture_jobs.swap_remove(index);
                     let captured = captured?.context("graphics worker stopped")?;
-                    let job = self.capture_job.take().unwrap();
                     if self.video_encoder.is_some() && matches!(&captured.1,Ok(Some(_))){
                         self.feedback.lock().unwrap().schedule(job.window,round_started);
                     }
@@ -1255,7 +1379,7 @@ impl Runtime<'_> {
                     self.reset_retired_video();
                     let now = Instant::now();
                     waiting_for_slot = (frames.capacity() == 0).then_some(now);
-                    if capture_order.is_empty() {
+                    if capture_order.is_empty() && self.capture_jobs.is_empty() {
                         // Limit the next encoding round, including early wakes from
                         // ScreenCaptureKit. Unchanged pulls should never delay fresh pixels.
                         frame_limit = if round_changed { round_started + frame_interval } else { now };
@@ -1272,7 +1396,7 @@ impl Runtime<'_> {
                     self.apply_windows(windows, &self.policy()?, &mut control.tx).await?;
                 }
                 _ = tokio::time::sleep_until(maintenance.into()) => {
-                    let period=if Instant::now()<active_until || !self.pointer_buttons.is_empty() || self.local_input_paused {100}else{500};
+                    let period=if Instant::now()<active_until || !self.pointer_buttons.is_empty() || self.local_input_paused {200}else{500};
                     maintenance=Instant::now()+Duration::from_millis(period);
                     if self.video_encoder.is_some() && last_sample.elapsed() >= Duration::from_millis(500) {
                         let path = connection.stats().path;
@@ -1307,18 +1431,19 @@ impl Runtime<'_> {
                         }
                     }
                     let policy = self.policy()?;
-                    let allowed = self.input_cap && input_allowed(self.host.platform.as_ref()).await;
-                    let local = allowed && self.host.platform.local_input_active();
-                    if local {
-                        self.interrupt_for_local_input();
-                    } else if !allowed {
-                        self.release_input();
+                    if checking.is_none() && self.pending_input.is_none() {
+                        checking = Some((None,self.input_permission()));
                     }
                     self.schedule_window_scan();
-                    self.set_local_input_pause(local, &policy, &mut control.tx).await?;
                     self.update_clipboard_permission(policy.clipboard, &mut control.tx, false).await?;
                     self.update_file_permission(policy.files, &mut control.tx, false).await?;
-                    self.sync_clipboard(&mut clipboard.tx).await?;
+                    if !self.clipboard_enabled {
+                        clipboard_write = None;
+                        clipboard_read = None;
+                        clipboard_out.replace(None);
+                    } else if clipboard_read.is_none() && clipboard_write.is_none() {
+                        clipboard_read = Some(self.host.platform.begin_clipboard_read(self.clipboard_cursor));
+                    }
                 }
                 _ = app_ticks.tick() => {
                     self.policy()?;
@@ -1655,7 +1780,7 @@ impl Runtime<'_> {
                 }
             }
             Body::WindowContextRequest(reference) => {
-                self.send_window_context(reference.window, None, tx).await?;
+                self.request_window_context(reference.window, None)?;
             }
             Body::WindowResizeRequest(request) if self.window_resize_cap => {
                 self.discard_previous_scan().await;
@@ -1767,11 +1892,10 @@ impl Runtime<'_> {
         .await
     }
 
-    async fn send_window_context(
+    fn request_window_context(
         &mut self,
         window: Option<WindowId>,
         request_id: Option<String>,
-        tx: &mut Sender,
     ) -> Result<()> {
         let Some(id) = window.map(|id| id.value) else {
             return Ok(());
@@ -1800,8 +1924,6 @@ impl Runtime<'_> {
                 return Ok(());
             }
             *count += 1;
-            // Give the target app time to handle the mouse event posted before this request.
-            tokio::time::sleep(Duration::from_millis(25)).await;
         } else {
             if self
                 .last_window_context
@@ -1811,25 +1933,14 @@ impl Runtime<'_> {
             }
             self.last_window_context = Some(Instant::now());
         }
-        let policy = self.policy()?;
-        if !self
-            .windows
-            .get(&id)
-            .is_some_and(|entry| self.visible(entry, &policy))
-        {
-            return Ok(());
-        }
-        if let Ok(Some(mut context)) = self.host.platform.window_context(id, &self.peer) {
-            let policy = self.policy()?;
-            if self
-                .windows
-                .get(&id)
-                .is_some_and(|entry| self.visible(entry, &policy))
-            {
-                context.window = window;
-                context.request_id = request_id;
-                tx.send(Body::WindowContext(context)).await?;
-            }
+        // An explicit caret refresh supersedes an older query. Background
+        // menu refreshes must not displace a pending text request.
+        if request_id.is_some() || self.pending_context.is_none() {
+            self.pending_context = Some(ContextRequest {
+                window: id,
+                request_id,
+                reply: self.host.platform.begin_window_context(id, &self.peer),
+            });
         }
         Ok(())
     }
@@ -2119,7 +2230,7 @@ impl Runtime<'_> {
             tokio::spawn(async move {
                 let update = reply.await;
                 tokio::task::spawn_blocking(move || {
-                    let active = live.lock().unwrap();
+                    let active = live.read().unwrap();
                     active.then(|| {
                         work.encode_update(
                             update,
@@ -2136,11 +2247,11 @@ impl Runtime<'_> {
             })
         } else {
             tokio::task::spawn_blocking(move || {
-                let live = live.lock().unwrap();
+                let live = live.read().unwrap();
                 live.then(|| work.capture(platform.as_ref(), video.as_deref(), compression))
             })
         };
-        self.capture_job = Some(CaptureJob {
+        self.capture_jobs.push(CaptureJob {
             window,
             disposition: CaptureDisposition::Commit,
             task,
@@ -2214,8 +2325,10 @@ impl Runtime<'_> {
             encoder.resync();
             self.capture_refresh.insert(window);
         }
-        if let Some(job) = &mut self.capture_job
-            && job.window == window
+        if let Some(job) = self
+            .capture_jobs
+            .iter_mut()
+            .find(|job| job.window == window)
             && job.disposition != CaptureDisposition::Remove
         {
             job.disposition = CaptureDisposition::Resync;
@@ -2228,8 +2341,10 @@ impl Runtime<'_> {
             self.host.platform.stop_capture(window);
         }
         self.capture_refresh.remove(&window);
-        if let Some(job) = &mut self.capture_job
-            && job.window == window
+        if let Some(job) = self
+            .capture_jobs
+            .iter_mut()
+            .find(|job| job.window == window)
         {
             job.disposition = CaptureDisposition::Remove;
         }
@@ -2240,7 +2355,7 @@ impl Runtime<'_> {
     }
 
     fn reset_retired_video(&mut self) {
-        if self.capture_job.is_none()
+        if self.capture_jobs.is_empty()
             && let Some(video) = &self.video_encoder
         {
             for window in std::mem::take(&mut self.retired_video) {
@@ -2258,11 +2373,15 @@ impl Runtime<'_> {
         let allowed = self.clipboard_cap && allowed;
         if initial || allowed != self.clipboard_enabled {
             self.clipboard_enabled = allowed;
-            self.last_clipboard = if allowed {
-                self.host.platform.read()?
-            } else {
-                None
-            };
+            self.clipboard_cursor = None;
+            self.last_clipboard = None;
+            if allowed
+                && let Ok(ClipboardChange::Updated { cursor, content }) =
+                    self.host.platform.begin_clipboard_read(None).await
+            {
+                self.clipboard_cursor = cursor;
+                self.last_clipboard = content;
+            }
             tx.send(Body::ClipboardPermission(ClipboardPermission { allowed }))
                 .await?;
         }
@@ -2414,22 +2533,6 @@ impl Runtime<'_> {
         }
         self.sync_windows(&policy, tx).await?;
         file_result(tx, transfer_id, true, "", Some(AppInstanceId { value: id })).await
-    }
-
-    async fn sync_clipboard(&mut self, tx: &mut Sender) -> Result<()> {
-        if !self.clipboard_enabled {
-            return Ok(());
-        }
-        let content = self.host.platform.read()?;
-        if content != self.last_clipboard {
-            if let Some(value) = &content
-                && valid_clipboard(value).is_ok()
-            {
-                tx.send(Body::ClipboardSync(value.clone())).await?;
-            }
-            self.last_clipboard = content;
-        }
-        Ok(())
     }
 }
 
@@ -2636,10 +2739,11 @@ mod tests {
                 .map(|window| (*window, Encoder::default()))
                 .collect(),
             capture_cursor: None,
-            capture_job: None,
+            capture_jobs: Vec::new(),
+            pending_input: None,
             window_scan: None,
             scan_live: Arc::new(Mutex::new(true)),
-            capture_live: Arc::new(Mutex::new(true)),
+            capture_live: Arc::new(std::sync::RwLock::new(true)),
             retired_video: BTreeSet::new(),
             capture_refresh: BTreeSet::new(),
             stale: BTreeMap::new(),
@@ -2652,6 +2756,7 @@ mod tests {
             active_input_windows: BTreeSet::new(),
             suppressed_keys: BTreeSet::new(),
             last_clipboard: None,
+            clipboard_cursor: None,
             clipboard_enabled: false,
             files_enabled: false,
             file_staging: FileStaging::new(&SessionId { value: vec![1; 32] }),
@@ -2663,6 +2768,7 @@ mod tests {
             clipboard_cap: false,
             window_context_cap: false,
             window_resize_cap: false,
+            pending_context: None,
             last_window_context: None,
             window_context_refresh_budget: (Instant::now(), 0),
             audio_live: Arc::new(Mutex::new(true)),
@@ -2952,6 +3058,78 @@ mod tests {
         .await?;
         assert_eq!(platform.inputs(), [event]);
         release.send(()).unwrap();
+        harness.stop().await
+    }
+
+    #[tokio::test]
+    async fn ready_window_finishes_while_first_encoder_is_blocked() -> Result<()> {
+        let (release, gate) = oneshot::channel::<()>();
+        let mut jobs = vec![
+            CaptureJob {
+                window: 1,
+                disposition: CaptureDisposition::Commit,
+                task: tokio::spawn(async move {
+                    gate.await.ok()?;
+                    None
+                }),
+            },
+            CaptureJob {
+                window: 2,
+                disposition: CaptureDisposition::Commit,
+                task: tokio::spawn(async { None }),
+            },
+        ];
+        let (index, result) =
+            tokio::time::timeout(Duration::from_secs(2), next_capture_done(&mut jobs)).await?;
+        assert!(result?.is_none());
+        assert_eq!(jobs.swap_remove(index).window, 2);
+        release.send(()).unwrap();
+        assert!(next_capture_done(&mut jobs).await.1?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_input_ack_allows_video_but_preserves_key_order() -> Result<()> {
+        let platform = Arc::new(MockPlatform::default());
+        let (release, waiting) = oneshot::channel();
+        platform.defer_next_input_ack(Box::pin(async move {
+            waiting.await?;
+            Ok(())
+        }));
+        let mut harness =
+            CaptureHarness::start(platform.clone(), None, Image::new(1, 1, vec![0; 4])?).await?;
+        harness.next_frame().await?;
+        for pressed in [true, false] {
+            harness
+                .channels
+                .input
+                .tx
+                .send(Body::InputEvent(sra_protocol::InputEvent {
+                    window: Some(WindowId {
+                        value: harness.window,
+                    }),
+                    event: Some(input_event::Event::Key(sra_protocol::Key {
+                        usage: 4,
+                        pressed,
+                    })),
+                    ..Default::default()
+                }))
+                .await?;
+        }
+        let wait_count = |count| {
+            let source = platform.clone();
+            tokio::time::timeout(Duration::from_secs(3), async move {
+                while source.inputs().len() < count {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+        };
+        wait_count(1).await?;
+        platform.set_image(harness.window, Image::new(1, 1, vec![255; 4])?);
+        harness.next_frame().await?;
+        assert_eq!(platform.inputs().len(), 1);
+        release.send(()).unwrap();
+        wait_count(2).await?;
         harness.stop().await
     }
 

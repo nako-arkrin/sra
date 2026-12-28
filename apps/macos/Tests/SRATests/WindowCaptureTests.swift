@@ -200,6 +200,47 @@ final class WindowCaptureTests: XCTestCase {
         XCTAssertEqual(capture.sourceCount, 1)
     }
 
+    func testFailedStreamRetriesWithFreshSourceAfterCooldown() async {
+        var clock = ContinuousClock.now
+        let pool = WindowCapturePool(now: { clock })
+        let first = Fixture(pool: pool)
+        _ = await first.poll(size)
+        await first.source.waitForStart()
+        first.source.failed = true
+        _ = await first.poll(size)
+        let next = Fixture(pool: pool)
+        let fallback = await next.poll(size)
+        XCTAssertEqual(fallback, .frame(Data([9])))
+        XCTAssertEqual(next.sourceCount, 0)
+        clock = clock.advanced(by: .seconds(1))
+        _ = await next.poll(size)
+        await next.source.waitForStart()
+        XCTAssertEqual(next.sourceCount, 1)
+        XCTAssertEqual(next.screenshots, 1)
+        pool.stop(window: 1)
+        await next.source.waitForStop()
+    }
+
+    func testCaptureTimingUsesVariableIntervalsAndMonotonicRefresh() {
+        var timing = VideoToolboxCodec.CaptureTiming()
+        let start = timing.advance(500_000)
+        let frame = timing.advance(533_333)
+        XCTAssertEqual(frame.pts.value - start.pts.value, 33_333)
+        XCTAssertEqual(frame.duration.value, 33_333)
+        XCTAssertGreaterThan(timing.advance(533_333).pts.value, frame.pts.value)
+        XCTAssertGreaterThan(timing.advance(500_000).pts.value, frame.pts.value)
+    }
+
+    func testAudioReaderInvalidatesOnPeerOrPolicyChange() {
+        let reader = HostAudioReader()
+        let request = Data([1, 2])
+        reader.authorize(request, outputs: [:])
+        XCTAssertEqual(reader.read(request), Data())
+        XCTAssertNil(reader.read(Data([1, 3])))
+        reader.invalidate()
+        XCTAssertNil(reader.read(request))
+    }
+
     func testPaddedBGRAConvertsToPackedRGBAWithDimensions() throws {
         var pixelBuffer: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(nil, 2, 1, kCVPixelFormatType_32BGRA, nil, &pixelBuffer), kCVReturnSuccess)
