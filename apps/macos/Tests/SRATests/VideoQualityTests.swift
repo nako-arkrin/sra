@@ -19,10 +19,33 @@ final class VideoQualityTests: XCTestCase {
         }
     }
 
+    func testSparseStalledFramesStillReportQueuePressure() throws {
+        var meter = VideoQualityMeter()
+        XCTAssertNil(meter.sample(arrival: 0, now: 40_000_000, deadline: 4_000_000, presented: true, rendererBusy: false))
+        let report = try XCTUnwrap(meter.sample(arrival: 600_000_000, now: 640_000_000,
+                                                deadline: 604_000_000, presented: true, rendererBusy: false))
+        XCTAssertEqual(report.received, 2)
+        XCTAssertEqual(report.queueP90Us, 40_000)
+    }
+
     func testIdleAndSparseWindowsDoNotThrottlePlayback() {
         var meter = VideoQualityMeter()
         for now: UInt64 in [100, 600_000_000, 4_000_000_000, 5_000_000_000] {
             XCTAssertNil(meter.sample(arrival: now, now: now, deadline: now, presented: true, rendererBusy: false))
+        }
+    }
+
+    func testCaptureResolutionWaitsForSustainedPressureAndRecoversSlowly() {
+        let start = ContinuousClock.now
+        let rect = CGRect(x: 120, y: 80, width: 1920, height: 1080)
+        let size = WindowCaptureSize(width: 3840, height: 2160, sourceRect: rect, useVideo: true, desktop: true)
+        var state = CaptureResolution()
+        for second in 0...10 {
+            let result = state.adjusted(size, percent: second < 3 ? 30 : 80, now: start + .seconds(second))
+            XCTAssertEqual(result.width, (2..<9).contains(second) ? 2880 : 3840)
+            XCTAssertEqual(result.height, (2..<9).contains(second) ? 1620 : 2160)
+            XCTAssertEqual(result.sourceRect, rect)
+            XCTAssertTrue(result.desktop)
         }
     }
 

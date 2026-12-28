@@ -40,7 +40,9 @@ struct VideoQualityMeter {
         guard duration >= 500 else { return nil }
         defer { self = Self(); start = now }
         let n = samples.count
-        guard n >= 6 else { return nil }
+        // A quiet desktop is normal. Sparse arrivals with real renderer pressure still matter.
+        guard n >= 6 || late > 0 || backlogged > 0 || submitted < n ||
+              samples.contains(where: { $0 >= 25_000 }) else { return nil }
         return VideoQualityReport(durationMs: duration, received: n, submitted: submitted,
                                   late: late, backlogged: backlogged,
                                   queueP90Us: samples.sorted()[(n * 9 - 1) / 10])

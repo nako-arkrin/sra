@@ -11,6 +11,8 @@ pub(crate) struct VideoControl {
     last_report: Option<Instant>,
     pressure: Option<u8>,
     input: Option<Instant>,
+    last_refresh: Option<Instant>,
+    blocked: Duration,
 }
 
 impl VideoControl {
@@ -21,6 +23,22 @@ impl VideoControl {
     pub fn interactive(&self, now: Instant) -> bool {
         self.input
             .is_some_and(|last| now.duration_since(last) < Duration::from_millis(350))
+    }
+
+    pub fn blocked(&mut self, wait: Duration) {
+        self.blocked = self.blocked.max(wait);
+    }
+
+    // Only repeated recovery requests indicate a sustained problem.
+    pub fn refresh(&mut self, now: Instant) {
+        if self
+            .last_refresh
+            .replace(now)
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            self.pressure = Some(2);
+            self.last_report = Some(now);
+        }
     }
 
     pub fn fps(&self) -> u8 {
@@ -42,7 +60,12 @@ impl VideoControl {
     pub fn observe(&mut self, q: &VideoQuality, now: Instant) -> bool {
         let n = q.received;
         if !(350..=1500).contains(&q.duration_ms)
-            || !(6..=240).contains(&n)
+            || !(1..=240).contains(&n)
+            || (n < 6
+                && q.submitted == n
+                && q.late == 0
+                && q.backlogged == 0
+                && q.queue_p90_us < 25_000)
             || q.submitted > n
             || q.late > n
             || q.backlogged > n
@@ -66,12 +89,14 @@ impl VideoControl {
         } else {
             0
         };
+        let score = if n < 6 { score.min(1) } else { score };
         self.pressure = Some(self.pressure.unwrap_or(0).max(score));
         self.last_report = Some(now);
         true
     }
 
     pub fn sample(&mut self, now: Instant, write_wait: Duration, reduced: bool) {
+        let write_wait = write_wait.max(std::mem::take(&mut self.blocked));
         let report = self.pressure.take();
         let pressure = if write_wait >= Duration::from_millis(80) {
             2
@@ -91,6 +116,7 @@ impl VideoControl {
             return;
         };
         if pressure != 0 {
+            self.last_report = Some(now);
             self.healthy = 0;
             self.bad += 1;
             if pressure == 2 || self.bad >= 2 {
@@ -186,6 +212,29 @@ mod tests {
         ));
         control.sample(now + Duration::from_secs(4), Duration::ZERO, false);
         assert_eq!(control.fps(), 36);
+    }
+
+    #[test]
+    fn repeated_recovery_and_sparse_backpressure_throttle_only_affected_stream() {
+        let mut c = VideoControl::default();
+        let now = Instant::now();
+        c.refresh(now);
+        c.refresh(now + Duration::from_millis(250));
+        c.sample(now, Duration::ZERO, false);
+        assert_eq!(c.fps(), 48);
+        for _ in 0..2 {
+            assert!(c.observe(
+                &VideoQuality {
+                    received: 2,
+                    submitted: 2,
+                    queue_p90_us: 40_000,
+                    ..report()
+                },
+                now
+            ));
+            c.sample(now, Duration::ZERO, false);
+        }
+        assert_eq!(c.fps(), 36);
     }
 
     #[test]

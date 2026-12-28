@@ -332,7 +332,8 @@ final class VideoToolboxCodec: @unchecked Sendable {
         height: Int,
         forceKeyframe: Bool,
         preferHEVC: Bool = true,
-        bitratePercent: Int = 100
+        bitratePercent: Int = 100,
+        desktop: Bool = false
     ) -> (codec: UInt8, keyframe: Bool, data: Data, encodeUs: UInt32)? {
         guard width >= 2, height >= 2, width <= Self.maxWidth, height <= Self.maxHeight else {
             return nil
@@ -354,7 +355,7 @@ final class VideoToolboxCodec: @unchecked Sendable {
             needKeyframe = true
         }
 
-        Self.applyBitrate(to: state, percent: bitratePercent)
+        Self.applyBitrate(to: state, percent: bitratePercent, desktop: desktop)
         let start = CFAbsoluteTimeGetCurrent()
         let pts = CMTime(value: state.frameIndex, timescale: 60)
         let duration = CMTime(value: 1, timescale: 60)
@@ -445,14 +446,15 @@ final class VideoToolboxCodec: @unchecked Sendable {
         return state
     }
 
-    static func targetBitrate(width: Int, height: Int, hevc: Bool, percent: Int) -> Int {
-        let normal = max(4_000_000, min(40_000_000, width * height * (hevc ? 8 : 10)))
+    static func targetBitrate(width: Int, height: Int, hevc: Bool, percent: Int, desktop: Bool = false) -> Int {
+        let ceiling = desktop ? 32_000_000 : 25_000_000
+        let normal = max(4_000_000, min(ceiling, width * height * (hevc ? 6 : 8)))
         return max(1_000_000, normal * min(100, max(10, percent)) / 100)
     }
 
-    private static func applyBitrate(to state: EncoderState, percent: Int) {
+    private static func applyBitrate(to state: EncoderState, percent: Int, desktop: Bool = false) {
         let bitrate = targetBitrate(width: state.width, height: state.height,
-                                    hevc: state.codec == codecHEVC, percent: percent)
+                                    hevc: state.codec == codecHEVC, percent: percent, desktop: desktop)
         guard state.lastRequestedBitrate != bitrate else { return }
         // Keep the reference chain intact even when a codec rejects live changes.
         let status = VTSessionSetProperty(state.session, key: kVTCompressionPropertyKey_AverageBitRate,

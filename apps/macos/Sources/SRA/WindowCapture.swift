@@ -34,6 +34,42 @@ struct WindowCaptureRequest: Decodable {
     }
 }
 
+// Resize the captured pixels only. Input coordinates and the remote desktop mode stay unchanged.
+struct CaptureResolution {
+    private var reduced = false
+    private var since: ContinuousClock.Instant?
+    private var lastSample: ContinuousClock.Instant?
+
+    mutating func adjusted(_ size: WindowCaptureSize, percent: Int,
+                           now: ContinuousClock.Instant = .now) -> WindowCaptureSize {
+        if let lastSample, now - lastSample > .seconds(1) { since = nil }
+        lastSample = now
+        guard size.useVideo, size.width * size.height > 1_920 * 1_080 else {
+            since = nil
+            reduced = false
+            return size
+        }
+        let change = reduced ? percent >= 72 : percent <= 42
+        if change {
+            if let since {
+                if now - since >= (reduced ? .seconds(6) : .seconds(2)) {
+                    reduced.toggle()
+                    self.since = nil
+                }
+            } else {
+                since = now
+            }
+        } else {
+            since = nil
+        }
+        guard reduced else { return size }
+        return WindowCaptureSize(width: size.width * 3 / 4, height: size.height * 3 / 4,
+                                 sourceRect: size.sourceRect, opaque: size.opaque, useVideo: true,
+                                 stripOpaqueCorners: size.stripOpaqueCorners,
+                                 includeChildWindows: size.includeChildWindows, desktop: size.desktop)
+    }
+}
+
 struct WindowCaptureSize: Equatable {
     let width: Int
     let height: Int
@@ -42,10 +78,11 @@ struct WindowCaptureSize: Equatable {
     let useVideo: Bool
     let stripOpaqueCorners: Bool
     let includeChildWindows: Bool
+    let desktop: Bool
 
     init(width: Int, height: Int, sourceRect: CGRect? = nil, opaque: Bool = true,
          useVideo: Bool = false, stripOpaqueCorners: Bool = false,
-         includeChildWindows: Bool = false) {
+         includeChildWindows: Bool = false, desktop: Bool = false) {
         if useVideo {
             self.width = max(2, width & ~1)
             self.height = max(2, height & ~1)
@@ -58,6 +95,7 @@ struct WindowCaptureSize: Equatable {
         self.useVideo = useVideo
         self.stripOpaqueCorners = stripOpaqueCorners
         self.includeChildWindows = includeChildWindows
+        self.desktop = desktop
     }
 
     static let maxWidth = 4096
@@ -65,18 +103,18 @@ struct WindowCaptureSize: Equatable {
 
     init(contentSize: CGSize, fallbackFrame: CGRect = .zero, pointPixelScale: CGFloat,
          sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false,
-         stripOpaqueCorners: Bool = false, includeChildWindows: Bool = false) {
+         stripOpaqueCorners: Bool = false, includeChildWindows: Bool = false, desktop: Bool = false) {
         let size = (contentSize.width >= 1 && contentSize.height >= 1) ? contentSize : fallbackFrame.size
         let pixelScale = pointPixelScale > 0 ? pointPixelScale : 1
         let scale = min(pixelScale, CGFloat(Self.maxWidth) / max(1, size.width), CGFloat(Self.maxHeight) / max(1, size.height))
         self.init(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)),
                   sourceRect: sourceRect, opaque: opaque, useVideo: useVideo,
-                  stripOpaqueCorners: stripOpaqueCorners, includeChildWindows: includeChildWindows)
+                  stripOpaqueCorners: stripOpaqueCorners, includeChildWindows: includeChildWindows, desktop: desktop)
     }
 
     init(filter: SCContentFilter, fallbackFrame: CGRect = .zero,
          sourceRect: CGRect? = nil, opaque: Bool = true, useVideo: Bool = false,
-         stripOpaqueCorners: Bool = false, includeChildWindows: Bool = false) {
+         stripOpaqueCorners: Bool = false, includeChildWindows: Bool = false, desktop: Bool = false) {
         let contentSize = sourceRect?.size ?? filter.contentRect.size
         self.init(
             contentSize: contentSize,
@@ -86,7 +124,7 @@ struct WindowCaptureSize: Equatable {
             opaque: opaque,
             useVideo: useVideo,
             stripOpaqueCorners: stripOpaqueCorners,
-            includeChildWindows: includeChildWindows
+            includeChildWindows: includeChildWindows, desktop: desktop
         )
     }
 
@@ -251,6 +289,7 @@ private final class WindowCapture {
     private let source: any WindowFrameSource
     private let window: UInt64
     private var size: WindowCaptureSize
+    private var resolution = CaptureResolution()
     private var started = false
     private var stopped = false
     private var fallback = false
@@ -266,6 +305,7 @@ private final class WindowCapture {
         guard !stopped else { return .unavailable }
         if !fallback {
             if transition != nil { return .unchanged }
+            let size = resolution.adjusted(size, percent: bitratePercent)
             if !started || size != self.size {
                 self.size = size
                 transition = Task {
@@ -449,7 +489,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
         let encoded = videoCodec.encodePixelBuffer(window: window, pixelBuffer: pixel,
                                                   width: size.width, height: size.height,
-                                                  forceKeyframe: force, bitratePercent: bitratePercent)
+                                                  forceKeyframe: force, bitratePercent: bitratePercent, desktop: size.desktop)
         return lock.withLock {
             guard generation == epoch, !failed else { return .unchanged }
             guard let encoded, !force || encoded.keyframe else { return .failed }

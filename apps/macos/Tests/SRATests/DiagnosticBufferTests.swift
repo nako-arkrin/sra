@@ -30,9 +30,12 @@ final class DiagnosticBufferTests: XCTestCase {
         for i in 0...50 {
             let time = UInt64(10_000_000_000 + i * 100_000_000)
             report = meter.sample(arrival: time, now: time + (i == 7 ? 60_000_000 : 0),
-                                  submitted: i != 7, latency: i == 7 ? latency : nil)
+                                  submitted: i != 7, latency: i == 7 ? latency : nil, rendererUs: i == 7 ? 12_345 : 0)
         }
-        let flow = try XCTUnwrap(report)
+        var flow = try XCTUnwrap(report)
+        flow.desktop = true
+        flow.displayFPS = 48
+        flow.rendererDrops = 2
         XCTAssertEqual(flow.received, 51)
         XCTAssertEqual(flow.submitted, 50)
         XCTAssertEqual(flow.maxArrivalMs, 100)
@@ -40,6 +43,7 @@ final class DiagnosticBufferTests: XCTestCase {
         let buffer = DiagnosticBuffer()
         buffer.append(.client, .videoFlow, window: 987654321, flow: flow)
         let text = buffer.report(role: .client)
+        XCTAssertTrue(text.contains("mode=desktop display_fps=48 renderer_drops=2 peak_renderer_us=12345"))
         XCTAssertTrue(text.contains("peak_client_queue_us=60000"))
         XCTAssertTrue(text.contains("peak_rtt_us=35000"))
         XCTAssertFalse(text.contains("987654321"))

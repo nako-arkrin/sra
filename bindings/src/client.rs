@@ -526,7 +526,10 @@ impl Node {
                 }
                 if dg && video_report.elapsed() >= Duration::from_secs(5) {
                     if video_rx.delivered + video_rx.resyncs > 0 {
-                        self.callbacks.event("video_recovery",json!({"frames":video_rx.delivered,"recovered":video_rx.recovered,"resyncs":video_rx.resyncs}));
+                        self.callbacks.event("video_recovery",json!({"frames":video_rx.delivered,"recovered":video_rx.recovered,"resyncs":video_rx.resyncs,
+                            "delayed":std::mem::take(&mut video_rx.delayed),
+                            "partial_timeouts":std::mem::take(&mut video_rx.partial_timeouts),
+                            "retries":std::mem::take(&mut video_rx.retries)}));
                         video_rx.delivered = 0;
                         video_rx.recovered = 0;
                         video_rx.resyncs = 0;
@@ -658,8 +661,7 @@ impl Node {
                             Command::Minimize { window } => control.send(Body::WindowMinimize(window_ref(window))).await?,
                             Command::Restore { window } => control.send(Body::WindowRestore(window_ref(window))).await?,
                             Command::Resync { window } => {
-                                if windows.windows.contains_key(&window) {
-                                    video_rx.requested(window,std::time::Instant::now());
+                                if windows.windows.contains_key(&window) && video_rx.requested(window,std::time::Instant::now()) {
                                     if let Some(video) = &self.video_decoder {
                                         video.reset(window);
                                     }
@@ -931,7 +933,9 @@ impl Node {
                 }
                 FrameStatus::Stale => {}
                 FrameStatus::Resync => {
-                    video_rx.requested(window_id, std::time::Instant::now());
+                    if !video_rx.requested(window_id, std::time::Instant::now()) {
+                        return Ok(());
+                    }
                     if let Some(video) = &self.video_decoder {
                         video.reset(window_id);
                     }
@@ -965,7 +969,9 @@ impl Node {
             }
             FrameStatus::Stale => {}
             FrameStatus::Resync => {
-                video_rx.requested(window_id, std::time::Instant::now());
+                if !video_rx.requested(window_id, std::time::Instant::now()) {
+                    return Ok(());
+                }
                 if let Some(video) = &self.video_decoder {
                     video.reset(window_id);
                 }

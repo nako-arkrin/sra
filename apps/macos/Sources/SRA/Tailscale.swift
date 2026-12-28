@@ -41,15 +41,15 @@ enum Tailscale {
         return Set(peers.flatMap { $0.TailscaleIPs ?? [] }.filter { isIPv4($0) && !own.contains($0) }).sorted()
     }
 
-    static func onlinePeerIPv4s(executables: [String] = cliPaths) -> [String] {
+    static func onlinePeerIPv4s(executables: [String] = cliPaths, timeoutMs: Int = 650) -> [String] {
         for path in executables where FileManager.default.isExecutableFile(atPath: path) {
-            if let data = statusJSON(executable: path), let peers = parsePeerIPv4s(from: data) { return peers }
+            if let data = statusJSON(executable: path, timeoutMs: timeoutMs), let peers = parsePeerIPv4s(from: data) { return peers }
         }
         return []
     }
 
-    private static func statusJSON(executable: String) -> Data? {
-        runCLI(executable: executable, arguments: ["status", "--json"], timeoutMs: 650, requireZeroExit: true)
+    private static func statusJSON(executable: String, timeoutMs: Int = 650) -> Data? {
+        runCLI(executable: executable, arguments: ["status", "--json"], timeoutMs: timeoutMs, requireZeroExit: true)
     }
 
     static func probeDirectPath(peerIP: String, executables: [String] = cliPaths) async -> TailscalePath {
@@ -117,8 +117,12 @@ enum Tailscale {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
         var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        while let timeout = remainingMilliseconds(until: deadline), poll(&descriptor, 1, timeout) > 0 {
+        while let timeout = remainingMilliseconds(until: deadline) {
+            let ready = poll(&descriptor, 1, timeout)
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0 else { break }
             let count = read(fd, &buffer, buffer.count)
+            if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
             if count == 0 {
                 let finished = exited.wait(timeout: deadline) == .success
                 if requireZeroExit {

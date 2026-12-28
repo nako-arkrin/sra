@@ -296,9 +296,10 @@ struct Track {
     fenced: u64,
     // A fence covers the numbers since the previous fence (including gaps).
     // Remember the first deadline covering each range, not one per window.
-    fences: BTreeMap<u64, Instant>,
+    fences: BTreeMap<u64, (Instant, Instant)>,
     last_rtt: Option<Duration>,
     jitter: Duration,
+    tail: Duration,
     deadline: Option<Instant>,
     waiting_key: bool,
     retries: u8,
@@ -307,11 +308,17 @@ struct Track {
 }
 impl Track {
     fn advance(&mut self, number: u64) {
+        if let Some(&(start, _)) = self.fences.get(&number) {
+            let observed = start.elapsed().min(Duration::from_millis(80));
+            self.tail = observed.max(self.tail * 7 / 8);
+        } else {
+            self.tail = self.tail * 7 / 8;
+        }
         self.last = number;
         self.pending.retain(|&n, _| n > number);
         self.reliable.retain(|&n, _| n > number);
         self.fences.retain(|&end, _| end > number);
-        self.deadline = self.fences.first_key_value().map(|(_, &at)| at);
+        self.deadline = self.fences.first_key_value().map(|(_, &(_, at))| at);
     }
 }
 #[derive(Default)]
@@ -320,6 +327,9 @@ pub struct Receiver {
     pub recovered: u64,
     pub delivered: u64,
     pub resyncs: u64,
+    pub delayed: u64,
+    pub retries: u64,
+    pub partial_timeouts: u64,
 }
 impl Receiver {
     pub fn open(&mut self, id: u64) {
@@ -368,8 +378,12 @@ impl Receiver {
         self.reliable(&f);
         Some(f)
     }
-    pub fn requested(&mut self, id: u64, now: Instant) {
+    // Let the independent retry timer own the request until a keyframe arrives.
+    pub fn requested(&mut self, id: u64, now: Instant) -> bool {
         if let Some(t) = self.tracks.get_mut(&id) {
+            if t.waiting_key && t.deadline.is_some() {
+                return false;
+            }
             t.waiting_key = true;
             t.fences.clear();
             t.retries = 0;
@@ -377,6 +391,7 @@ impl Receiver {
             t.reliable.clear();
             t.pending.retain(|&n, _| n > t.fenced);
         }
+        true
     }
     pub fn is_video(data: &[u8]) -> bool {
         data.starts_with(&MAGIC)
@@ -444,6 +459,9 @@ impl Receiver {
                 return Some(frame);
             }
             if let Some(frame) = track.pending.get_mut(&next).and_then(|p| p.frame.take()) {
+                if track.fences.contains_key(&next) {
+                    self.delayed += 1;
+                }
                 track.advance(next);
                 self.delivered += 1;
                 return Some(frame);
@@ -471,16 +489,28 @@ impl Receiver {
                 t.jitter =
                     (t.jitter * 3 + previous.abs_diff(rtt).min(Duration::from_millis(50))) / 4;
             }
-            let wait = (rtt / 2 + t.jitter * 2)
-                .clamp(Duration::from_millis(20), Duration::from_millis(50));
+            // A fence rides the reliable stream and can overtake the UDP tail.
+            // Allow extra slack for an in-progress frame, without moving an existing deadline.
+            let partial = t.pending.contains_key(&t.last.saturating_add(1));
+            let margin = if partial {
+                Duration::from_millis(16)
+            } else {
+                // A reliable hint can also arrive before the very first shard.
+                (rtt / 2)
+                    .saturating_sub(Duration::from_millis(15))
+                    .min(Duration::from_millis(16))
+            };
+            let wait = (rtt / 2 + t.jitter * 2 + margin)
+                .max(t.tail + Duration::from_millis(10))
+                .clamp(Duration::from_millis(20), Duration::from_millis(80));
             // Five pending datagrams and two ordered frames fit this window.
             // Merge excess hints without ever extending the oldest gap.
             let at = if t.fences.len() >= 8 {
-                t.fences.pop_last().unwrap().1
+                t.fences.pop_last().unwrap().1.1
             } else {
                 now + wait
             };
-            t.fences.insert(number, at);
+            t.fences.insert(number, (now, at));
             t.deadline.get_or_insert(at);
         }
     }
@@ -491,7 +521,13 @@ impl Receiver {
         for (&id, t) in &mut self.tracks {
             if t.deadline.is_some_and(|d| now >= d) {
                 if t.waiting_key {
+                    self.retries += 1;
                     t.retries += 1;
+                } else {
+                    if t.pending.contains_key(&t.last.saturating_add(1)) {
+                        self.partial_timeouts += 1;
+                    }
+                    t.tail = (t.tail + Duration::from_millis(12)).min(Duration::from_millis(70));
                 }
                 t.deadline = (t.retries < 3).then(|| now + Duration::from_millis(300 << t.retries));
                 t.reliable.clear();
@@ -557,6 +593,28 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn delayed_tail_survives_without_repeated_refresh() {
+        let mut r = rx();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let f = frame(2, 64 * BLOCK);
+        let all = packets(&f, (8, 1));
+        for p in &all[..63] {
+            r.push(p);
+        }
+        r.fence(7, 2, now, ms(53));
+        assert_eq!(r.expire(now + ms(35)), None);
+        for p in &all[63..] {
+            r.push(p);
+        }
+        assert_eq!(r.pop_ready(), Some(f));
+        assert_eq!(r.resyncs, 0);
+        assert!(r.requested(7, now));
+        assert!(!r.requested(7, now + ms(50)));
+        assert_eq!(r.deadline(), Some(now + ms(300)));
+    }
+
     #[test]
     fn complete_frames_wait_for_reference_and_ignore_stale_parity() {
         let mut r = rx();
@@ -625,9 +683,9 @@ mod tests {
                 r.fence(7, n, now, Duration::from_secs(1));
             }
             assert!(r.expire(now).is_none());
-            assert_eq!(r.expire(now + Duration::from_millis(51)), Some(7));
+            assert_eq!(r.expire(now + Duration::from_millis(81)), Some(7));
             assert!(r.expire(now + Duration::from_millis(250)).is_none());
-            assert_eq!(r.expire(now + Duration::from_millis(352)), Some(7));
+            assert_eq!(r.expire(now + Duration::from_millis(382)), Some(7));
             let f = frame(6, 91);
             for p in packets(&f, (8, 1)) {
                 r.push(&p)

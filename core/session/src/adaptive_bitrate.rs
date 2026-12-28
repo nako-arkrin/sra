@@ -5,7 +5,7 @@ use std::time::Duration;
 pub(crate) struct AdaptiveBitrate {
     previous: quinn::PathStats,
     percent: u8,
-    congested: bool,
+    pressure_history: u8,
     healthy: u8,
 }
 
@@ -14,7 +14,7 @@ impl AdaptiveBitrate {
         Self {
             previous,
             percent: 100,
-            congested: false,
+            pressure_history: 0,
             healthy: 0,
         }
     }
@@ -42,20 +42,22 @@ impl AdaptiveBitrate {
         // Waiting longer than a 60 Hz frame twice in a row is already
         // visible, even if BBR keeps RTT flat and there is no packet loss.
         let pressure = blocked >= Duration::from_millis(17) || (busy && delay >= 25) || loss >= 1;
-        if stalled || severe || (pressure && self.congested) {
+        // Two busy intervals out of three include intermittent stalls when a
+        // refresh temporarily drains the queue between missed frames.
+        let repeated = pressure && self.pressure_history != 0;
+        self.pressure_history = ((self.pressure_history << 1) | u8::from(pressure)) & 3;
+        if stalled || severe || repeated {
             let retain = if severe { 60 } else { 80 };
             self.percent = ((u16::from(self.percent) * retain / 100) as u8).max(10);
             self.healthy = 0;
-            self.congested = false;
+            self.pressure_history = 0;
         } else if !pressure && busy && delay < 15 && lost == 0 {
-            self.congested = false;
             self.healthy += 1;
             if self.healthy >= 4 {
                 self.percent = (self.percent + 5).min(100);
                 self.healthy = 2;
             }
         } else {
-            self.congested = pressure;
             self.healthy = 0;
         }
     }
@@ -64,6 +66,17 @@ impl AdaptiveBitrate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intermittent_deadlines_reduce_rate() {
+        let mut path = quinn::PathStats::default();
+        let mut rate = AdaptiveBitrate::new(path);
+        for wait in [32, 2, 32] {
+            path.sent_packets += 500;
+            rate.sample(path, Duration::from_millis(wait));
+        }
+        assert_eq!(rate.percent(), 80);
+    }
 
     #[test]
     fn isolated_long_queue_stalls_reduce_rate_with_flat_rtt() {

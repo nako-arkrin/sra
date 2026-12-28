@@ -38,7 +38,12 @@ final class VideoBacklog: @unchecked Sendable {
                  resync: @escaping () -> Void) -> Ticket? {
         var request = false
         let ticket: Ticket? = lock.withLock {
-            let lane = lanes[window] ?? Lane()
+            var lane = lanes[window] ?? Lane()
+            // A fresh keyframe supersedes a broken chain even while old consumers unwind.
+            // Their tickets are invalidated by identity and cannot request another refresh.
+            if keyframe && (lane.broken || lane.count >= limit) {
+                lane = Lane()
+            }
             lanes[window] = lane
             if lane.count == limit { lane.broken = true }
             if lane.broken {

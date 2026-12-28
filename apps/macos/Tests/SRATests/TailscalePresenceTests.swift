@@ -39,8 +39,10 @@ final class TailscalePresenceTests: XCTestCase {
         [ "$TAILSCALE_BE_CLI" = 1 ] && [ "$1 $2" = "status --json" ] || exit 1
         echo '{"Peer":{"host":{"Online":true,"TailscaleIPs":["100.64.0.3"]}}}'
         """)
-        XCTAssertEqual(Tailscale.onlinePeerIPv4s(executables: [invalid, cli]), ["100.64.0.3"])
-        XCTAssertTrue(Tailscale.onlinePeerIPv4s(executables: [invalid]).isEmpty)
+        // Cold launches of freshly written scripts can exceed the production discovery budget.
+        // Test command-line behavior independently of machine load.
+        XCTAssertEqual(Tailscale.onlinePeerIPv4s(executables: [invalid, cli], timeoutMs: 4_000), ["100.64.0.3"])
+        XCTAssertTrue(Tailscale.onlinePeerIPv4s(executables: [invalid], timeoutMs: 4_000).isEmpty)
     }
 
     func testLoopbackPresenceAndReleaseOfOccupiedPort() async throws {

@@ -487,6 +487,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
             if requestResize != nil { applyHostSize() }
             updateLatency(nil)
             videoMeter = VideoFlowMeter()
+            lastMetrics = nil
             qualityMeter = VideoQualityMeter()
             canvas.caret = nil
             canvas.editableText = false
@@ -909,6 +910,29 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         didSet { canvas.reportFlow = reportFlow }
     }
     var videoMeter = VideoFlowMeter()
+    private var lastMetrics: (at: UInt64, frames: Int, dropped: Int)?
+    func reportVideoFlow(_ report: FrameFlow) {
+        var flow = report
+        flow.desktop = isRemoteDesktop
+        guard #available(macOS 14.4, *) else { reportFlow?(flow); return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let metrics = await canvas.renderer.videoPerformanceMetrics {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let frames = metrics.totalNumberOfFrames
+                let dropped = metrics.numberOfDroppedFrames
+                if let lastMetrics, now > lastMetrics.at, now - lastMetrics.at < 8_000_000_000,
+                   frames >= lastMetrics.frames, dropped >= lastMetrics.dropped {
+                    let drops = dropped - lastMetrics.dropped
+                    let shown = max(0, frames - lastMetrics.frames - drops)
+                    flow.displayFPS = Int((Double(shown) * 1e9 / Double(now - lastMetrics.at)).rounded())
+                    flow.rendererDrops = drops
+                }
+                lastMetrics = (now, frames, dropped)
+            }
+            reportFlow?(flow)
+        }
+    }
     var qualityMeter = VideoQualityMeter()
     var videoRendererBusy: Bool { canvas.videoRendererBusy }
     var videoQueueUs: UInt32?
@@ -1027,10 +1051,18 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     private var pendingVideo: [PendingVideo] = []
     private var videoRetry: Task<Void, Never>?
+    private var rendererRequest = 0
+
+    private func stopRendererWait() {
+        guard let timer = videoRetry else { return }
+        rendererRequest &+= 1
+        timer.cancel()
+        videoRetry = nil
+        canvas.renderer.stopRequestingMediaData()
+    }
 
     private func cancelVideoRetry() {
-        videoRetry?.cancel()
-        videoRetry = nil
+        stopRendererWait()
         let cancelled = pendingVideo
         pendingVideo.removeAll()
         for frame in cancelled { frame.complete(false) }
@@ -1038,21 +1070,25 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
 
     private func retryVideoWhenReady() {
         guard videoRetry == nil else { return }
+        let request = rendererRequest
+        let renderer = canvas.renderer
+        // Only subscribe under pressure. Keep an independent watchdog for a stalled decoder.
         videoRetry = Task { @MainActor [weak self] in
-            let timeout = ContinuousClock.now.advanced(by: .milliseconds(45))
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(5)) } catch { return }
-                guard let self, !Task.isCancelled else { return }
+            do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+            guard let self else { renderer.stopRequestingMediaData(); return }
+            guard request == self.rendererRequest else { return }
+            self.stopRendererWait()
+            self.drainVideo()
+            if !self.pendingVideo.isEmpty {
+                self.cancelVideoRetry()
+                self.canvas.resetVideoChain()
+            }
+        }
+        renderer.requestMediaDataWhenReady(on: .main) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, request == self.rendererRequest else { return }
                 self.drainVideo()
-                if self.pendingVideo.isEmpty {
-                    self.videoRetry = nil
-                    return
-                }
-                if ContinuousClock.now >= timeout {
-                    self.cancelVideoRetry()
-                    self.canvas.resetVideoChain()
-                    return
-                }
+                if self.pendingVideo.isEmpty { self.stopRendererWait() }
             }
         }
     }
@@ -1083,7 +1119,7 @@ final class RemoteWindow: NSWindowController, NSWindowDelegate {
         pendingVideo.append(PendingVideo(packet: packet, width: width, height: height, codec: codec,
                                          keyframe: keyframe, decodeOnly: decodeOnly, deadline: deadlineNs, complete: complete))
         drainVideo()
-        if !pendingVideo.isEmpty { retryVideoWhenReady() }
+        if pendingVideo.isEmpty { stopRendererWait() } else { retryVideoWhenReady() }
     }
 
     private func correction(for pixels: CGSize) -> CGSize? {
@@ -1397,6 +1433,7 @@ final class RemoteCanvas: NSView, @preconcurrency NSTextInputClient {
     var compositionView: NSView { composition }
 
     private let videoLayer = AVSampleBufferDisplayLayer()
+    var renderer: AVSampleBufferVideoRenderer { videoLayer.sampleBufferRenderer }
     var videoRendererBusy: Bool {
         let renderer = videoLayer.sampleBufferRenderer
         return renderer.status != .failed && !renderer.isReadyForMoreMediaData

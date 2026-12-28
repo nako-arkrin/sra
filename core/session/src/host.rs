@@ -377,6 +377,15 @@ impl Host {
                     Body::FrameUpdate(f) => f.window.map(|id| id.value),
                     _ => None,
                 };
+                if let Body::FrameUpdate(f) = &frame.body
+                    && let Some(id) = window
+                    && sender_feedback
+                        .lock()
+                        .unwrap()
+                        .skip_dependent(id, f.full || f.video.as_ref().is_some_and(|v| v.keyframe))
+                {
+                    continue;
+                }
                 let started = Instant::now();
                 // Keep the first picture and explicit resyncs responsive.
                 let span = video_bytes
@@ -404,10 +413,13 @@ impl Host {
                         )
                     };
                     if crate::video_datagram::eligible(f) {
-                        // Never retransmit a partially sent delta on the graphics stream.
-                        // The fence also covers a completely abandoned frame.
-                        let budget =
-                            Duration::from_millis(32).saturating_sub(frame.queued_at.elapsed());
+                        let path = connection.stats().path;
+                        let budget = delta_budget(
+                            video_bytes.unwrap(),
+                            path.cwnd,
+                            path.rtt,
+                            frame.queued_at.elapsed(),
+                        );
                         let sent = if budget.is_zero() {
                             None
                         } else {
@@ -425,18 +437,21 @@ impl Host {
                             .ok()
                             .flatten()
                         };
+                        let Some(sent) = sent else {
+                            // A local expiry cannot be repaired by waiting for a remote timeout.
+                            // Drop dependent deltas and request a fresh capture on this host.
+                            sender_feedback
+                                .lock()
+                                .unwrap()
+                                .expired(window.unwrap(), frame.queued_at.elapsed());
+                            continue;
+                        };
                         graphics_tx
                             .send(Body::VideoFence(sra_protocol::VideoFence {
                                 window: f.window,
                                 number: f.number,
                             }))
                             .await?;
-                        let Some(sent) = sent else {
-                            let mut feedback = sender_feedback.lock().unwrap();
-                            feedback.stats.expired_frames += 1;
-                            feedback.peak_wait = feedback.peak_wait.max(frame.queued_at.elapsed());
-                            continue;
-                        };
                         let mut feedback = sender_feedback.lock().unwrap();
                         feedback.stats.datagram_frames += 1;
                         feedback.stats.video_shards += sent.shards;
@@ -458,11 +473,14 @@ impl Host {
                         feedback.stats.paced_frames += 1;
                         feedback.stats.pacing_us += pacing.as_micros() as u64;
                     }
-                    feedback.record(
-                        bytes,
-                        started.duration_since(frame.queued_at),
-                        started.elapsed().saturating_sub(pacing),
-                    );
+                    let elapsed = started.elapsed().saturating_sub(pacing);
+                    if let Some(id) = window {
+                        feedback.active.insert(id, started);
+                        feedback
+                            .control(id)
+                            .blocked(elapsed.max(started.duration_since(frame.queued_at)));
+                    }
+                    feedback.record(bytes, started.duration_since(frame.queued_at), elapsed);
                 }
                 if let Some(refreshed) = frame.refreshed {
                     refreshed.store(true, Ordering::Release);
@@ -749,8 +767,20 @@ struct Runtime<'a> {
     compression: Compression,
 }
 
+// Approximate the serialization cost using the QUIC congestion window. Include
+// time already queued, and never hold the shared writer beyond four 60 Hz frames.
+fn delta_budget(bytes: usize, cwnd: u64, rtt: Duration, queued: Duration) -> Duration {
+    let cost = rtt.as_secs_f64() * bytes as f64 / cwnd.max(1) as f64;
+    let limit = Duration::from_secs_f64((0.020 + 1.5 * cost).clamp(0.032, 0.064));
+    limit.saturating_sub(queued)
+}
+
 #[derive(Default)]
 struct VideoFeedback {
+    active: BTreeMap<u64, Instant>,
+    broken: BTreeSet<u64>,
+    refresh_needed: BTreeSet<u64>,
+    refresh_ready: Arc<tokio::sync::Notify>,
     fec: crate::video_datagram::AdaptiveFec,
     last_audio: Option<Instant>,
     datagrams: bool,
@@ -761,6 +791,22 @@ struct VideoFeedback {
 }
 
 impl VideoFeedback {
+    fn expired(&mut self, id: u64, elapsed: Duration) {
+        self.stats.expired_frames += 1;
+        self.peak_wait = self.peak_wait.max(elapsed);
+        self.control(id).blocked(elapsed);
+        self.control(id).refresh(Instant::now());
+        self.broken.insert(id);
+        self.refresh_needed.insert(id);
+        self.refresh_ready.notify_one();
+    }
+    fn skip_dependent(&mut self, id: u64, independent: bool) -> bool {
+        if independent {
+            self.broken.remove(&id);
+            self.refresh_needed.remove(&id);
+        }
+        self.broken.contains(&id)
+    }
     fn control(&mut self, id: u64) -> &mut crate::video_quality::VideoControl {
         self.controls.entry(id).or_default()
     }
@@ -769,6 +815,16 @@ impl VideoFeedback {
             .controls
             .get(&id)
             .map_or(network, |c| network.min(c.bitrate_limit()));
+        // Divide the shared budget among recently moving video surfaces only.
+        let now = Instant::now();
+        let others = self
+            .active
+            .iter()
+            .filter(|&(&other, &at)| {
+                other != id && now.duration_since(at) < Duration::from_millis(750)
+            })
+            .count();
+        let limit = limit.min((usize::from(network) / (1 + others)).max(10) as u8);
         if !self.datagrams {
             return limit;
         }
@@ -780,6 +836,9 @@ impl VideoFeedback {
         self.next_due.insert(id, now + interval);
     }
     fn remove(&mut self, id: u64) {
+        self.active.remove(&id);
+        self.broken.remove(&id);
+        self.refresh_needed.remove(&id);
         self.controls.remove(&id);
         self.next_due.remove(&id);
     }
@@ -991,8 +1050,18 @@ impl Runtime<'_> {
         let mut input_during_capture = false;
         let frames = self.frames.clone();
         let mut last_input_rejection = None;
+        let refresh_ready = self.feedback.lock().unwrap().refresh_ready.clone();
         loop {
             tokio::select! {
+                _ = refresh_ready.notified() => {
+                    let pending = std::mem::take(&mut self.feedback.lock().unwrap().refresh_needed);
+                    for id in pending {
+                        if self.windows.contains_key(&id) {
+                            self.resync_capture(id);
+                            next_capture = Instant::now();
+                        }
+                    }
+                }
                 request = control.rx.receive() => {
                     self.handle_control(request?, &mut control.tx).await?;
                     if !self.audio_enabled {
@@ -1634,9 +1703,14 @@ impl Runtime<'_> {
                     self.host
                         .platform
                         .window_stage("stream_resync_requested", window.value);
-                    // Decoder and renderer resets also request refreshes. Only
-                    // transport loss samples should change the shared FEC level.
-                    self.resync_capture(window.value);
+                    self.feedback
+                        .lock()
+                        .unwrap()
+                        .control(window.value)
+                        .refresh(Instant::now());
+                    if !self.capture_refresh.contains(&window.value) {
+                        self.resync_capture(window.value);
+                    }
                 }
             }
             _ => return reject(tx, "message is not supported on the control channel").await,
@@ -2406,6 +2480,36 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[test]
+    fn local_expiry_recovers_only_the_broken_reference_chain() {
+        let mut f = VideoFeedback::default();
+        let ms = Duration::from_millis;
+        assert_eq!(delta_budget(4096, 100_000, ms(50), ms(2)), ms(30));
+        assert_eq!(delta_budget(128_000, 100_000, ms(50), ms(10)), ms(54));
+        assert_eq!(
+            delta_budget(128_000, 100_000, ms(50), ms(70)),
+            Duration::ZERO
+        );
+        f.expired(1, ms(50));
+        assert!(f.refresh_needed.contains(&1));
+        assert!(f.skip_dependent(1, false));
+        assert!(!f.skip_dependent(2, false));
+        assert!(!f.skip_dependent(1, true));
+        assert!(!f.skip_dependent(1, false));
+        assert!(f.refresh_needed.is_empty());
+    }
+
+    #[test]
+    fn only_recently_active_streams_share_capacity() {
+        let mut f = VideoFeedback::default();
+        f.active.insert(1, Instant::now());
+        f.active.insert(2, Instant::now());
+        assert_eq!(f.bitrate(1, 90), 45);
+        assert_eq!(f.bitrate(2, 90), 45);
+        f.active.insert(2, Instant::now() - Duration::from_secs(2));
+        assert_eq!(f.bitrate(1, 90), 90);
+    }
 
     #[test]
     fn slow_window_does_not_lower_its_neighbors_budget() {

@@ -1947,7 +1947,7 @@ final class MacHostBackend {
         let useVideo = request.allowVideo && VideoToolboxCodec.isAvailable
         let size = WindowCaptureSize(filter: filter, fallbackFrame: display.frame, sourceRect: nil,
                                      opaque: true, useVideo: useVideo, stripOpaqueCorners: false,
-                                     includeChildWindows: true)
+                                     includeChildWindows: true, desktop: true)
         let codec = self.videoCodec
         let frame = await windowCaptures.frame(window: id, size: size, refresh: request.refresh,
                                                bitratePercent: request.bitratePercent, makeSource: {

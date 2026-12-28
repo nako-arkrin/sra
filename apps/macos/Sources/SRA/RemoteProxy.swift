@@ -488,8 +488,8 @@ enum RemoteProxyHelper {
                         channel.send(.init(kind: .videoQuality, id: message.id, quality: quality))
                     }
                     if let report = window.videoMeter.sample(arrival: arrival, now: finished, submitted: submitted,
-                                                            latency: window.stageLatency) {
-                        window.reportFlow?(report)
+                                                            latency: window.stageLatency, rendererUs: (finished - now) / 1_000) {
+                        window.reportVideoFlow(report)
                     }
                 }
             case .focus:

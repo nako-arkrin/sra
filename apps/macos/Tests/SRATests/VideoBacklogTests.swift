@@ -26,6 +26,15 @@ final class VideoBacklogTests: XCTestCase {
         XCTAssertNotNil(reserve())
     }
 
+    func testRecoveryFrameReplacesFullQueueWithoutRequestingAnother() throws {
+        let queue = VideoBacklog(limit: 1)
+        let old = try XCTUnwrap(queue.reserve(window: 1, keyframe: false) { XCTFail() })
+        let recovery = try XCTUnwrap(queue.reserve(window: 1, keyframe: true) { XCTFail() })
+        XCTAssertFalse(old.valid)
+        XCTAssertTrue(recovery.valid)
+        withExtendedLifetime(old) {}
+    }
+
     func testClosingWindowCancelsOldRefreshWithoutAffectingReusedID() {
         let queue = VideoBacklog(limit: 1)
         var old = queue.reserve(window: 7, keyframe: true) { XCTFail() }

@@ -1186,12 +1186,15 @@ async fn graphics_session(datagrams: bool) -> Result<()> {
     receiver.open(window);
     let mut saw_video = false;
     let mut last_video_image = None;
+    // Use a producer cadence independent of the preceding frame's round trip.
+    // Notify the host just as ScreenCaptureKit does when new pixels are ready.
+    let mut ticks = tokio::time::interval(Duration::from_millis(35));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     for phase in 1..=12 {
-        if phase > 1 {
-            tokio::time::sleep(Duration::from_millis(35)).await;
-        }
         let img = make_video(phase)?;
+        ticks.tick().await;
         platform.set_image(window, img.clone());
+        host.notify_frame_ready();
         let Body::FrameUpdate(frame) =
             tokio::time::timeout(WAIT, client.channels.graphics.rx.receive()).await??
         else {

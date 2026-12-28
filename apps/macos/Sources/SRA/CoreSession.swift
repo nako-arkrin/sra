@@ -119,6 +119,15 @@ private final class EventContext {
     let audio = RemoteAudioPlayer()
     let mediaClock = MediaClock()
     let outgoingVideo = VideoBacklog()
+    let desktopVideoQueue = DispatchQueue(label: "SRA.DesktopVideoPrepare", qos: .userInteractive)
+    private var desktops = Set<UInt64>()
+    func isDesktop(_ id: UInt64) -> Bool { frameLock.withLock { desktops.contains(id) } }
+    func setDesktop(_ id: UInt64, active: Bool) {
+        frameLock.withLock {
+            if active { desktops.insert(id) } else { desktops.remove(id) }
+        }
+    }
+    func clearDesktops() { frameLock.withLock { desktops.removeAll() } }
     let videoCodec = VideoToolboxCodec()
 
     init(_ session: CoreSession, generation: UUID, trust: CoreTrust) {
@@ -259,7 +268,6 @@ final class CoreSession: ObservableObject {
     private var resizeRequests: [UInt64: UInt64] = [:]
     private var proxies: [String: (token: UUID, proxy: RemoteProxy)] = [:]
     private var desktopWindows: [UInt64: RemoteWindow] = [:]
-    private let desktopVideoQueue = DispatchQueue(label: "SRA.DesktopVideoPrepare", qos: .userInteractive)
     private var desktopCursorPollTask: Task<Void, Never>?
     private var desktopPointerMoved = false
     private final class HostHandleBox: @unchecked Sendable {
@@ -531,10 +539,21 @@ final class CoreSession: ObservableObject {
                                        deallocator: .custom { pointer, length in
                         sra_release_video(pointer.assumingMemoryBound(to: UInt8.self), UInt(length))
                     })
-                    DispatchQueue.main.async {
-                        guard ticket.valid, let session = owner.session, session.generation == owner.generation else { return }
-                        session.displayRemoteVideo(payload, ticket: ticket, window: window, width: Int(width), height: Int(height),
-                                                   codec: codec, keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
+                    let submit: @Sendable (VideoToolboxCodec.DisplayPacket?) -> Void = { packet in
+                        DispatchQueue.main.async {
+                            guard ticket.valid, let session = owner.session, session.generation == owner.generation else { return }
+                            session.displayRemoteVideo(payload, prepared: packet, ticket: ticket, window: window,
+                                                       width: Int(width), height: Int(height), codec: codec,
+                                                       keyframe: keyframe, receivedNs: receivedNs, deadlineNs: deadline)
+                        }
+                    }
+                    if owner.isDesktop(window) {
+                        owner.desktopVideoQueue.async {
+                            guard ticket.valid else { return }
+                            submit(VideoToolboxCodec.DisplayPacket(payload, codec: codec))
+                        }
+                    } else {
+                        submit(nil)
                     }
                 }
                 sra_set_audio_callback(handle) { context, instance, pcm, count in
@@ -1697,7 +1716,7 @@ final class CoreSession: ObservableObject {
         }
     }
 
-    private func displayRemoteVideo(_ data: Data, ticket: VideoBacklog.Ticket, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64, deadlineNs deadline: UInt64) {
+    private func displayRemoteVideo(_ data: Data, prepared: VideoToolboxCodec.DisplayPacket?, ticket: VideoBacklog.Ticket, window: UInt64, width: Int, height: Int, codec: UInt8, keyframe: Bool, receivedNs: UInt64, deadlineNs deadline: UInt64) {
         #if DEBUG || SRA_EXPERIMENTAL_TRIAL
         guard connected != nil, !disconnecting, reconnectSnapshot?.missing.contains(window) != true else { return }
         if remoteWindows[window] == nil, pendingWindows[window] != nil {
@@ -1705,33 +1724,30 @@ final class CoreSession: ObservableObject {
         }
         if let desktop = desktopWindows[window] {
             if launchWatch.end(window: window) { recordFirstFrame(window) }
-            desktopVideoQueue.async { [weak self, weak desktop] in
-                guard ticket.valid, let packet = VideoToolboxCodec.DisplayPacket(data, codec: codec) else {
-                    return
+            // The first packet may arrive before WindowCreate has registered the desktop.
+            guard let packet = prepared ?? VideoToolboxCodec.DisplayPacket(data, codec: codec) else {
+                desktop.requestResync?()
+                return
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let arrival = min(now, receivedNs)
+            let lateUs = UInt32(clamping: (now - min(now, deadline)) / 1_000)
+            let behind = ProxyChannel.shouldCatchUp(queuedUs: lateUs, hasNewer: ticket.hasNewer)
+            let busy = desktop.videoRendererBusy
+            desktop.displayVideo(packet, width: width, height: height, codec: codec, keyframe: keyframe,
+                                 decodeOnly: behind, deadlineNs: deadline) { [weak self, weak desktop] submitted in
+                _ = ticket
+                guard let self, let desktop, self.desktopWindows[window] === desktop else { return }
+                let finished = DispatchTime.now().uptimeNanoseconds
+                desktop.videoQueueUs = UInt32(clamping: (finished - arrival) / 1_000)
+                if let quality = desktop.qualityMeter.sample(arrival: arrival, now: finished, deadline: deadline,
+                                                             presented: submitted, rendererBusy: busy),
+                   !self.reconnecting, !self.disconnecting {
+                    self.sendRemoteCommand(quality.command(window: window))
                 }
-                DispatchQueue.main.async {
-                    guard ticket.valid, let self, let desktop, self.desktopWindows[window] === desktop else { return }
-                    let now = DispatchTime.now().uptimeNanoseconds
-                    let arrival = min(now, receivedNs)
-                    let lateUs = UInt32(clamping: (now - min(now, deadline)) / 1_000)
-                    let behind = ProxyChannel.shouldCatchUp(queuedUs: lateUs, hasNewer: ticket.hasNewer)
-                    let busy = desktop.videoRendererBusy
-                    desktop.displayVideo(packet, width: width, height: height, codec: codec, keyframe: keyframe,
-                                         decodeOnly: behind, deadlineNs: deadline) { [weak self, weak desktop] submitted in
-                        _ = ticket
-                        guard let self, let desktop, self.desktopWindows[window] === desktop else { return }
-                        let finished = DispatchTime.now().uptimeNanoseconds
-                        desktop.videoQueueUs = UInt32(clamping: (finished - arrival) / 1_000)
-                        if let quality = desktop.qualityMeter.sample(arrival: arrival, now: finished, deadline: deadline,
-                                                                     presented: submitted, rendererBusy: busy),
-                           !self.reconnecting, !self.disconnecting {
-                            self.sendRemoteCommand(quality.command(window: window))
-                        }
-                        if let report = desktop.videoMeter.sample(arrival: arrival, now: finished, submitted: submitted,
-                                                                  latency: desktop.stageLatency) {
-                            StageDiagnostics.buffer.append(.client, .videoFlow, window: window, flow: report)
-                        }
-                    }
+                if let report = desktop.videoMeter.sample(arrival: arrival, now: finished, submitted: submitted,
+                                                          latency: desktop.stageLatency, rendererUs: (finished - now) / 1_000) {
+                    desktop.reportVideoFlow(report)
                 }
             }
             return
@@ -2048,6 +2064,7 @@ final class CoreSession: ObservableObject {
         desktop.didClose = closeDesktop
 
         desktopWindows[id] = desktop
+        mediaContext?.setDesktop(id, active: true)
         remoteWindows[id] = app.id
         StageDiagnostics.record(.client, .proxyOpened, window: id)
         if latency != nil {
@@ -2129,6 +2146,7 @@ final class CoreSession: ObservableObject {
         windowLatencyThrottles.removeValue(forKey: id)
         deactivateProxy(id)
         if let desktop = desktopWindows.removeValue(forKey: id) {
+            mediaContext?.setDesktop(id, active: false)
             desktop.didClose = nil
             desktop.requestClose = nil
             desktop.close()
@@ -2358,6 +2376,7 @@ final class CoreSession: ObservableObject {
         desktopPointerMoved = false
         let activeDesktops = desktopWindows
         desktopWindows.removeAll()
+        mediaContext?.clearDesktops()
         for win in activeDesktops.values {
             win.didClose = nil
             win.requestClose = nil
@@ -2843,6 +2862,12 @@ final class CoreSession: ObservableObject {
             StageDiagnostics.record(.client, .datagramFrames, count: (payload["frames"] as? NSNumber)?.intValue)
             StageDiagnostics.record(.client, .recoveredShards, count: (payload["recovered"] as? NSNumber)?.intValue)
             StageDiagnostics.record(.client, .videoResyncs, count: (payload["resyncs"] as? NSNumber)?.intValue)
+            for (field, event) in [("delayed", StageDiagnostics.Event.delayedFrames),
+                                   ("partial_timeouts", .partialTimeouts), ("retries", .refreshRetries)] {
+                if let count = payload[field] as? Int, count > 0 {
+                    StageDiagnostics.record(.client, event, count: count)
+                }
+            }
         case "audio_flow":
             if let owner = mediaContext {
                 let state = owner.mediaClock.report()

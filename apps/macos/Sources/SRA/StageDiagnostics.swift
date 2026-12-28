@@ -20,6 +20,8 @@ enum StageDiagnostics {
         case audioFlow = "audio_flow"
         case datagramFrames = "datagram_frames", recoveredShards = "recovered_shards", videoResyncs = "video_resyncs"
         case videoSend = "video_send"
+        case delayedFrames = "frames_after_fence", partialTimeouts = "partial_frame_timeouts"
+        case refreshRetries = "refresh_retries"
         case videoFlow = "video_flow", dragFlow = "drag_flow"
         case bitrateRejected = "bitrate_rejected"
         case streamStarted = "scstream_start_ok", streamError = "scstream_failed", streamStopped = "scstream_stopped"
@@ -76,12 +78,19 @@ struct FrameFlow: Codable {
     var maxArrivalMs: UInt64 = 0
     var maxGapMs: UInt64 = 0
     var dragSent: Int?
+    var displayFPS: Int?
+    var rendererDrops: Int?
+    var peakRendererUs: UInt64?
+    var desktop: Bool?
     var peak = StageLatency(captureUs: nil, encodeUs: nil, rttUs: 0, decodeUs: nil)
 
     var fields: String {
         var text = " duration_ms=\(durationMs) submitted=\(submitted) max_gap_ms=\(maxGapMs)"
         if let dragSent { text += " drag_sent=\(dragSent)" }
         else { text += " received=\(received) max_arrival_gap_ms=\(maxArrivalMs)" }
+        if let desktop { text += desktop ? " mode=desktop" : " mode=app" }
+        if let displayFPS, let rendererDrops { text += " display_fps=\(displayFPS) renderer_drops=\(rendererDrops)" }
+        if let peakRendererUs { text += " peak_renderer_us=\(peakRendererUs)" }
         let prefix = dragSent == nil ? "peak_" : ""
         for (key, value) in [("rtt", Optional(peak.rttUs)), ("capture", peak.captureUs),
                              ("encode", peak.encodeUs), ("send_queue", peak.sendQueueUs),
@@ -123,13 +132,14 @@ struct VideoFlowMeter {
     private var lastSubmission: UInt64?
     private var flow = FrameFlow()
 
-    mutating func sample(arrival: UInt64, now: UInt64, submitted: Bool, latency: StageLatency?) -> FrameFlow? {
+    mutating func sample(arrival: UInt64, now: UInt64, submitted: Bool, latency: StageLatency?, rendererUs: UInt64 = 0) -> FrameFlow? {
         guard now >= arrival else { return nil }
         if let previous = lastArrival, arrival < previous || arrival - previous > 2_000_000_000 {
             self = Self() // A static window produces no frames.
         }
         if start == nil { start = now }
         flow.received += 1
+        flow.peakRendererUs = max(flow.peakRendererUs ?? 0, rendererUs)
         flow.maxArrivalMs = max(flow.maxArrivalMs, (arrival - (lastArrival ?? arrival)) / 1_000_000)
         lastArrival = arrival
         flow.maxGapMs = max(flow.maxGapMs, (now - (lastSubmission ?? start ?? now)) / 1_000_000)
